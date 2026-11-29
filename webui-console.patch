@@ -61,10 +61,10 @@ index 9e90f0e..d04aea0 100644
  var webUI embed.FS
  
 diff --git a/integration/webui_artwork_sync.go b/integration/webui_artwork_sync.go
-index 7450537..5a398e8 100644
+index 7450537..7a42265 100644
 --- a/integration/webui_artwork_sync.go
 +++ b/integration/webui_artwork_sync.go
-@@ -97,7 +97,10 @@ func (d *Deps) handleWebUIArtworkConfig(w stdhttp.ResponseWriter, r *stdhttp.Req
+@@ -97,7 +97,11 @@ func (d *Deps) handleWebUIArtworkConfig(w stdhttp.ResponseWriter, r *stdhttp.Req
  }
  
  func (d *Deps) installWebUIHooks() {
@@ -72,6 +72,7 @@ index 7450537..5a398e8 100644
 +	d.applyStoredCFSolver()
 +	d.applyStoredIAAuth()
 +	d.InstallXboxIndexHooks()
++	d.installCompletedCleanup()
 +	app.AddWebUIFTPCompleteHook(func(gameName, titleID, xboxIP string) {
  		config := d.readArtworkConfig()
  		if !config.Enabled || !strings.EqualFold(config.XboxIP, xboxIP) || !artworkTitleIDPattern.MatchString(titleID) {
@@ -838,6 +839,210 @@ index 0000000..7bab79a
 +		t.Errorf("drives status %d, want 500", recorder.Code)
 +	}
 +}
+diff --git a/integration/webui_cleanup.go b/integration/webui_cleanup.go
+new file mode 100644
+index 0000000..373d0a3
+--- /dev/null
++++ b/integration/webui_cleanup.go
+@@ -0,0 +1,90 @@
++package http
++
++import (
++	"sync"
++	"time"
++
++	"godsend/app"
++	"godsend/models"
++)
++
++// Finished-upload cleanup.
++//
++// After a configurable delay, a finished upload's row leaves the job queue and
++// the files kept for "Retry upload" are deleted with it. The two go together:
++// the retry button lives on that row, so once it is gone the files cannot be
++// reached from the UI anyway. -1 never removes anything (kept files are still
++// capped by GODSEND_RETAIN_GB); 0 removes it as soon as the upload finishes.
++
++// completedAt tracks when each job last finished, for rows that have no kept
++// files to carry their own timestamp. Process-local: the queue itself does not
++// survive a restart either.
++var completedAt sync.Map // map[string]time.Time
++
++const cleanupSweepInterval = 30 * time.Second
++
++func (d *Deps) installCompletedCleanup() {
++	app.AddWebUIFTPCompleteHook(func(gameName, _, _ string) {
++		completedAt.Store(gameName, time.Now())
++		// 0 means immediately, not "within the next sweep".
++		if d.readWebUISettings().cleanupMinutes() == 0 {
++			d.removeFinishedJob(gameName)
++		}
++	})
++	go func() {
++		for {
++			time.Sleep(cleanupSweepInterval)
++			d.sweepFinishedJobs(time.Now())
++		}
++	}()
++}
++
++// removeFinishedJob drops a finished job's queue row and kept files. A row
++// that is no longer "Ready" - because the same game was queued again - is left
++// alone, so a cleanup never hides a job that is running.
++func (d *Deps) removeFinishedJob(gameName string) {
++	if d.App == nil {
++		return
++	}
++	if v, ok := d.App.JobQueue.Load(gameName); ok {
++		if status, isStatus := v.(models.GameStatus); isStatus && status.State != "Ready" {
++			return
++		}
++		d.App.JobQueue.Delete(gameName)
++	}
++	if d.FTP != nil {
++		d.FTP.DeleteCompletedUpload(gameName)
++	}
++	completedAt.Delete(gameName)
++	d.App.Logf("CLEANUP: removed finished job %q", gameName)
++}
++
++func (d *Deps) sweepFinishedJobs(now time.Time) {
++	if d.App == nil {
++		return
++	}
++	minutes := d.readWebUISettings().cleanupMinutes()
++	if minutes < 0 {
++		return
++	}
++	cutoff := now.Add(-time.Duration(minutes) * time.Minute)
++	due := map[string]bool{}
++	completedAt.Range(func(k, v interface{}) bool {
++		if !v.(time.Time).After(cutoff) {
++			due[k.(string)] = true
++		}
++		return true
++	})
++	// Kept files remember their own completion time, so a delay longer than
++	// the server's uptime still expires them after a restart.
++	if d.FTP != nil {
++		for _, record := range d.FTP.ListCompletedUploads() {
++			if !record.CompletedAt.After(cutoff) {
++				due[record.Job.GameName] = true
++			}
++		}
++	}
++	for game := range due {
++		d.removeFinishedJob(game)
++	}
++}
+diff --git a/integration/webui_cleanup_test.go b/integration/webui_cleanup_test.go
+new file mode 100644
+index 0000000..38cae5c
+--- /dev/null
++++ b/integration/webui_cleanup_test.go
+@@ -0,0 +1,102 @@
++package http
++
++import (
++	stdhttp "net/http"
++	"net/http/httptest"
++	"os"
++	"strings"
++	"testing"
++	"time"
++
++	"godsend/app"
++	"godsend/infrastructure/ftp"
++	"godsend/models"
++)
++
++func newCleanupDeps(t *testing.T) *Deps {
++	t.Helper()
++	t.Setenv("GODSEND_RETAIN_GB", "")
++	completedAt.Range(func(k, _ interface{}) bool { completedAt.Delete(k); return true })
++	d := &Deps{App: &app.App{ToolsDir: t.TempDir()}, FTP: &ftp.Service{}}
++	d.FTP.App = d.App
++	return d
++}
++
++func finishJob(d *Deps, game string, ago time.Duration, state string) {
++	d.App.JobQueue.Store(game, models.GameStatus{State: state, Message: "FTP Transfer Complete!"})
++	completedAt.Store(game, time.Now().Add(-ago))
++}
++
++func queued(d *Deps, game string) bool {
++	_, ok := d.App.JobQueue.Load(game)
++	return ok
++}
++
++// Never set must mean never delete - a zero value here would wipe everything.
++func TestCleanupDefaultsToNever(t *testing.T) {
++	d := newCleanupDeps(t)
++	if got := d.readWebUISettings().cleanupMinutes(); got != -1 {
++		t.Fatalf("unset delay = %d, want -1", got)
++	}
++	finishJob(d, "Old Game", 48*time.Hour, "Ready")
++	d.sweepFinishedJobs(time.Now())
++	if !queued(d, "Old Game") {
++		t.Error("with no setting, nothing should be removed")
++	}
++}
++
++func TestCleanupSettingValidation(t *testing.T) {
++	d := newCleanupDeps(t)
++	for body, want := range map[string]int{
++		`{"completed_cleanup_minutes":-2}`:     400,
++		`{"completed_cleanup_minutes":525601}`: 400,
++		`{"completed_cleanup_minutes":-1}`:     200,
++		`{"completed_cleanup_minutes":0}`:      200,
++		`{"completed_cleanup_minutes":30}`:     200,
++	} {
++		rec := httptest.NewRecorder()
++		d.handleWebUISettings(rec, httptest.NewRequest(stdhttp.MethodPost, "/webui/settings", strings.NewReader(body)))
++		if rec.Code != want {
++			t.Errorf("%s: status %d, want %d", body, rec.Code, want)
++		}
++	}
++	if !strings.Contains(postSettings(t, d, `{"completed_cleanup_minutes":0}`).Body.String(), `"completed_cleanup_minutes":0`) {
++		t.Error("an explicit 0 must persist as 0, not be dropped as unset")
++	}
++}
++
++func TestCleanupRemovesOnlyExpiredFinishedJobs(t *testing.T) {
++	d := newCleanupDeps(t)
++	postSettings(t, d, `{"completed_cleanup_minutes":5}`)
++	finishJob(d, "Expired", 10*time.Minute, "Ready")
++	finishJob(d, "Recent", 1*time.Minute, "Ready")
++	finishJob(d, "Queued Again", 10*time.Minute, "Processing")
++
++	d.sweepFinishedJobs(time.Now())
++
++	if queued(d, "Expired") {
++		t.Error("a job past the delay should be removed")
++	}
++	if !queued(d, "Recent") {
++		t.Error("a job inside the delay should stay")
++	}
++	if !queued(d, "Queued Again") {
++		t.Error("a job that is running again must never be removed")
++	}
++}
++
++// Removing the row also deletes the files kept for Retry upload.
++func TestCleanupDeletesKeptFiles(t *testing.T) {
++	d := newCleanupDeps(t)
++	src := d.App.ToolsDir + "/Temp/x"
++	os.MkdirAll(src, 0755)
++	os.WriteFile(src+"/f", []byte("data"), 0644)
++	d.FTP.CompleteTransfer(ftp.PendingFTPJob{GameName: "Kept", Type: "content", SourceDir: src})
++	if _, ok := d.FTP.LoadCompletedUpload("Kept"); !ok {
++		t.Fatal("precondition: upload should be kept")
++	}
++	d.removeFinishedJob("Kept")
++	if _, ok := d.FTP.LoadCompletedUpload("Kept"); ok {
++		t.Error("kept files should be deleted with the row")
++	}
++}
 diff --git a/integration/webui_paths.go b/integration/webui_paths.go
 index c5deb8d..e6a4ca5 100644
 --- a/integration/webui_paths.go
@@ -1008,10 +1213,10 @@ index 0000000..0f52886
 +}
 diff --git a/integration/webui_settings.go b/integration/webui_settings.go
 new file mode 100644
-index 0000000..62b912e
+index 0000000..f7a113d
 --- /dev/null
 +++ b/integration/webui_settings.go
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,294 @@
 +package http
 +
 +import (
@@ -1036,6 +1241,10 @@ index 0000000..62b912e
 +	// DlxbEnabled shows dlxbgame.com as a catalog source. Off by default:
 +	// it is a third-party site, and the desktop app also keeps it opt-in.
 +	DlxbEnabled bool `json:"dlxb_enabled"`
++	// CompletedCleanupMinutes is how long a finished upload stays in the job
++	// queue, with its kept files, before both are removed. A pointer because
++	// an unset value must mean "never" (-1), not "instantly" (0).
++	CompletedCleanupMinutes *int `json:"completed_cleanup_minutes,omitempty"`
 +	// Internet Archive credentials. Stored server-side only and never
 +	// returned by GET - the API has no authentication, so anything it echoes
 +	// is readable by every device on the network.
@@ -1051,14 +1260,27 @@ index 0000000..62b912e
 +	Language           string `json:"language"`
 +	CFSolverURL        string `json:"cf_solver_url"`
 +	DlxbEnabled        bool   `json:"dlxb_enabled"`
++	CompletedCleanup   int    `json:"completed_cleanup_minutes"`
 +	IACookieSet        bool   `json:"ia_cookie_set"`
 +	IAAuthorizationSet bool   `json:"ia_authorization_set"`
++}
++
++// maxCleanupMinutes caps the removal delay at a year.
++const maxCleanupMinutes = 525600
++
++// cleanupMinutes resolves the removal delay: -1 never, 0 immediately.
++func (s webUISettings) cleanupMinutes() int {
++	if s.CompletedCleanupMinutes == nil {
++		return -1
++	}
++	return *s.CompletedCleanupMinutes
 +}
 +
 +func (s webUISettings) view() webUISettingsView {
 +	return webUISettingsView{
 +		XboxIP: s.XboxIP, AuroraRoot: s.AuroraRoot, Language: s.Language,
 +		CFSolverURL: s.CFSolverURL, DlxbEnabled: s.DlxbEnabled,
++		CompletedCleanup:   s.cleanupMinutes(),
 +		IACookieSet:        strings.TrimSpace(s.IACookie) != "",
 +		IAAuthorizationSet: strings.TrimSpace(s.IAAuthorization) != "",
 +	}
@@ -1068,13 +1290,14 @@ index 0000000..62b912e
 +// key leaves the stored value untouched while an explicit empty string clears
 +// it. That lets a page save one setting without clobbering the others.
 +type webUISettingsPatch struct {
-+	XboxIP          *string `json:"xbox_ip"`
-+	AuroraRoot      *string `json:"aurora_root"`
-+	Language        *string `json:"language"`
-+	CFSolverURL     *string `json:"cf_solver_url"`
-+	DlxbEnabled     *bool   `json:"dlxb_enabled"`
-+	IACookie        *string `json:"ia_cookie"`
-+	IAAuthorization *string `json:"ia_authorization"`
++	XboxIP           *string `json:"xbox_ip"`
++	AuroraRoot       *string `json:"aurora_root"`
++	Language         *string `json:"language"`
++	CFSolverURL      *string `json:"cf_solver_url"`
++	DlxbEnabled      *bool   `json:"dlxb_enabled"`
++	CompletedCleanup *int    `json:"completed_cleanup_minutes"`
++	IACookie         *string `json:"ia_cookie"`
++	IAAuthorization  *string `json:"ia_authorization"`
 +}
 +
 +// validIAHeaderValue rejects anything that could not be sent as a single HTTP
@@ -1236,6 +1459,10 @@ index 0000000..62b912e
 +		jsonError(w, stdhttp.StatusBadRequest, "cf_solver_url must be an http(s) URL or empty")
 +		return
 +	}
++	if patch.CompletedCleanup != nil && (*patch.CompletedCleanup < -1 || *patch.CompletedCleanup > maxCleanupMinutes) {
++		jsonError(w, stdhttp.StatusBadRequest, "completed_cleanup_minutes must be -1 (never), 0 (immediately) or up to 525600 (a year)")
++		return
++	}
 +	if patch.IACookie != nil && !validIAHeaderValue(*patch.IACookie, 8192) {
 +		jsonError(w, stdhttp.StatusBadRequest, "ia_cookie must be a single line of at most 8192 characters")
 +		return
@@ -1260,6 +1487,10 @@ index 0000000..62b912e
 +	}
 +	if patch.DlxbEnabled != nil {
 +		settings.DlxbEnabled = *patch.DlxbEnabled
++	}
++	if patch.CompletedCleanup != nil {
++		minutes := *patch.CompletedCleanup
++		settings.CompletedCleanupMinutes = &minutes
 +	}
 +	if patch.IACookie != nil {
 +		settings.IACookie = strings.TrimSpace(*patch.IACookie)
@@ -2324,7 +2555,7 @@ index 0000000..e0a18f8
 +	}
 +}
 diff --git a/scripts/integrate.mjs b/scripts/integrate.mjs
-index 47d60ee..37d8faa 100644
+index 47d60ee..1bb3d72 100644
 --- a/scripts/integrate.mjs
 +++ b/scripts/integrate.mjs
 @@ -45,6 +45,14 @@ try {
@@ -2347,7 +2578,7 @@ index 47d60ee..37d8faa 100644
    await cp(path.join(project, 'integration/serve_webui_test.go'), path.join(handlers, 'serve_webui_test.go'))
    await cp(path.join(project, 'integration/app_webui_events.go'), path.join(upstream, 'src/server/app/webui_events.go'))
 -  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go']) {
-+  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go', 'webui_settings.go', 'webui_aurora_cache.go', 'webui_aurora_cache_test.go', 'webui_xbox_index.go', 'webui_xbox_index_test.go', 'webui_settings_test.go', 'webui_retry.go', 'webui_retry_test.go']) {
++  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go', 'webui_settings.go', 'webui_aurora_cache.go', 'webui_aurora_cache_test.go', 'webui_xbox_index.go', 'webui_xbox_index_test.go', 'webui_settings_test.go', 'webui_retry.go', 'webui_retry_test.go', 'webui_cleanup.go', 'webui_cleanup_test.go']) {
      await cp(path.join(project, 'integration', file), path.join(handlers, file))
    }
    await cp(path.join(project, 'aurora-scripts/ArchiveFallback'), path.join(upstream, 'aurora-scripts-archive-fallback'), { recursive: true, force: true })
@@ -2569,7 +2800,7 @@ index b489b1f..78b7a23 100644
        {page === 'wishlist' && <Wishlist scheduler={scheduler} xboxIp={xboxIp} />}
  
 diff --git a/src/api.ts b/src/api.ts
-index 6a89686..63b561e 100644
+index 6a89686..0dcd8e0 100644
 --- a/src/api.ts
 +++ b/src/api.ts
 @@ -1,11 +1,13 @@
@@ -2589,7 +2820,7 @@ index 6a89686..63b561e 100644
  export type ContentManifest = { title_id: string; game_name?: string; dlcs?: ContentItem[]; title_updates?: ContentItem[] }
  export type SaveProfile = { profile_id: string; profile_name: string; save_count?: number; last_modified?: string }
  export type SaveEntry = { name: string; size: number }
-@@ -81,6 +83,19 @@ export async function getServerLogs(after = 0): Promise<ServerLog[]> {
+@@ -81,6 +83,21 @@ export async function getServerLogs(after = 0): Promise<ServerLog[]> {
  }
  export async function getArtworkSyncConfig(): Promise<ArtworkSyncConfig> { return (await request('/webui/artwork/config')).json() }
  export async function saveArtworkSyncConfig(config: ArtworkSyncConfig): Promise<ArtworkSyncConfig> { return jsonRequest('/webui/artwork/config', config) }
@@ -2598,6 +2829,8 @@ index 6a89686..63b561e 100644
 +export type WebUISettings = {
 +  xbox_ip?: string; aurora_root?: string; language?: string; cf_solver_url?: string
 +  dlxb_enabled?: boolean
++  /** Minutes before a finished upload leaves the queue with its kept files. -1 never, 0 immediately. */
++  completed_cleanup_minutes?: number
 +  ia_cookie?: string; ia_authorization?: string
 +  ia_cookie_set?: boolean; ia_authorization_set?: boolean
 +}
@@ -2609,7 +2842,7 @@ index 6a89686..63b561e 100644
  export async function syncAuroraArtwork(ip: string, root: string, titles: Array<{ title_id: string; name: string }>): Promise<number> {
    const data = await jsonRequest<{ queued: number }>('/webui/artwork/sync', { xbox_ip: ip, aurora_root: root, titles })
    return data.queued
-@@ -99,10 +114,28 @@ export async function getQueue(): Promise<Job[]> {
+@@ -99,10 +116,28 @@ export async function getQueue(): Promise<Job[]> {
      typeof item?.game === 'string' && typeof item?.state === 'string' && typeof item?.message === 'string') : []
  }
  
@@ -2640,7 +2873,7 @@ index 6a89686..63b561e 100644
      ...ftpJobs.map(job => ({
        game: job.name,
        state: job.state,
-@@ -123,6 +156,21 @@ export async function ftpBatch(ip: string, ops: Array<Record<string, unknown>>,
+@@ -123,6 +158,21 @@ export async function ftpBatch(ip: string, ops: Array<Record<string, unknown>>,
    return Array.isArray(data.results) ? data.results : []
  }
  
@@ -2662,7 +2895,7 @@ index 6a89686..63b561e 100644
  export async function uploadBrowserFiles(ip: string, remotePath: string, files: File[]): Promise<void> {
    const body = new FormData()
    body.set('ip', ip)
-@@ -198,15 +246,49 @@ function sqlQuery(db: import('sql.js').Database, sql: string): Array<Record<stri
+@@ -198,15 +248,49 @@ function sqlQuery(db: import('sql.js').Database, sql: string): Array<Record<stri
    return rows
  }
  
@@ -2720,7 +2953,7 @@ index 6a89686..63b561e 100644
    const [{ default: initSqlJs }, wasm] = await Promise.all([import('sql.js'), import('sql.js/dist/sql-wasm.wasm?url')])
    const SQL = await initSqlJs({ locateFile: () => wasm.default })
    const contentDb = new SQL.Database(fromBase64(contentResult.data))
-@@ -246,16 +328,35 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
+@@ -246,16 +330,35 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
          probes.push({ scanId, drive, expected: `/${drive}/${segments.join('/')}`.replace(/\/+$/, ''), resultIndex })
        }
      }
@@ -2763,7 +2996,7 @@ index 6a89686..63b561e 100644
        const id = Number(row.Id); const titleId = (Number(row.TitleId) >>> 0).toString(16).toUpperCase().padStart(8, '0')
        return {
          contentId: id, titleId, name: String(row.TitleName || titleId), description: String(row.Description || ''),
-@@ -265,6 +366,14 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
+@@ -265,6 +368,14 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
          sourceDrive: driveByScanId.get(Number(row.ScanPathId)) || '', gameDataDir: `${titleId}_${id.toString(16).toUpperCase().padStart(8, '0')}`,
        }
      })
@@ -2778,7 +3011,7 @@ index 6a89686..63b561e 100644
    } finally { contentDb.close(); settingsDb.close() }
  }
  
-@@ -426,6 +535,7 @@ export async function queueGame(args: {
+@@ -426,6 +537,7 @@ export async function queueGame(args: {
    }))).json()
    if (result.error) throw new Error(result.error)
    if (result.status === 'local_unavailable') throw new ApiError('localUnavailable')
@@ -2786,7 +3019,7 @@ index 6a89686..63b561e 100644
    return result.status || 'triggered'
  }
  
-@@ -523,6 +633,50 @@ export async function removeFtpJob(id: number): Promise<void> { await request(qu
+@@ -523,6 +635,50 @@ export async function removeFtpJob(id: number): Promise<void> { await request(qu
  export async function getContent(titleId: string, gameName: string, xboxIp: string, drive: string): Promise<ContentManifest> {
    return (await request(query('/content/discover', { title_id: titleId, game_name: gameName, xbox_ip: xboxIp, drive }))).json()
  }
@@ -2896,10 +3129,10 @@ index 0000000..6a30313
 +  return (settings && settings.aurora_root) || (artwork && artwork.aurora_root) || ''
 +}
 diff --git a/src/i18n.tsx b/src/i18n.tsx
-index 1e33419..b00936b 100644
+index 1e33419..da1b4a6 100644
 --- a/src/i18n.tsx
 +++ b/src/i18n.tsx
-@@ -10,7 +10,29 @@ const en = {
+@@ -10,7 +10,37 @@ const en = {
    brandDescriptor: 'WEB CONSOLE',
    catalog: 'Catalog',
    queue: 'Queue',
@@ -2925,12 +3158,20 @@ index 1e33419..b00936b 100644
 +  iaCleared: 'Internet Archive credentials cleared.',
 +  iaNothingToSave: 'Type a value first. Fields left empty keep what is already stored.',
 +  retryUpload: 'Retry upload',
++  cleanupTitle: 'Finished uploads',
++  cleanupHint: 'How long a finished upload stays in the job queue before it is removed, along with the files kept for Retry upload. -1 keeps it until you remove it yourself (kept files are still capped at 100 GB). 0 removes it as soon as the upload finishes, so Retry upload will not be available.',
++  cleanupMinutes: 'Remove after (minutes)',
++  cleanupSave: 'Save',
++  cleanupInvalid: 'Enter a whole number from -1 to 525600.',
++  cleanupSavedNever: 'Finished uploads stay until you remove them.',
++  cleanupSavedNow: 'Finished uploads are removed as soon as they finish.',
++  cleanupSavedDelay: 'Finished uploads are removed {minutes} minutes after they finish.',
 +  retryUploadHint: 'Send the kept files to the Xbox again ({size}) without downloading anything.',
 +  saveSolver: 'Save solver',
    server: 'SERVER',
    serverConnected: 'GODsend connected',
    noConnection: 'Disconnected',
-@@ -83,7 +105,7 @@ const en = {
+@@ -83,7 +113,7 @@ const en = {
    destination: 'DESTINATION',
    defaultDrive: 'Default drive: {drive}',
    configureConsole: 'Set your console address to send games.',
@@ -2939,7 +3180,7 @@ index 1e33419..b00936b 100644
    processingFtp: 'PROCESSING / FTP',
    workInProgress: 'Work in progress.',
    queueRefreshHint: 'The queue refreshes every five seconds.',
-@@ -105,11 +127,15 @@ const en = {
+@@ -105,11 +135,15 @@ const en = {
    sourceMinerva: 'Minerva',
    sourceIa: 'Internet Archive',
    sourceRom: 'Retro ROMs',
@@ -2955,7 +3196,7 @@ index 1e33419..b00936b 100644
    platformXbox360: 'Xbox 360',
    platformXbox: 'Original Xbox',
    platformXbla: 'XBLA',
-@@ -199,6 +225,14 @@ const en = {
+@@ -199,6 +233,14 @@ const en = {
    xboxLibraryDescription: 'Read Aurora’s game database over FTP, inspect title metadata, and move a game to another drive.',
    auroraRoot: 'Aurora root path',
    loadingLibrary: 'Loading Aurora library…',
@@ -2970,7 +3211,7 @@ index 1e33419..b00936b 100644
    chooseLocalFolder: 'Choose local folder',
    refreshLibrary: 'Load / refresh library',
    syncLibraryArtwork: 'Sync artwork for library',
-@@ -346,7 +380,29 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -346,7 +388,37 @@ const ptBr: Record<keyof typeof en, string> = {
    brandDescriptor: 'CONSOLE WEB',
    catalog: 'Catálogo',
    queue: 'Fila',
@@ -2996,12 +3237,20 @@ index 1e33419..b00936b 100644
 +  iaCleared: 'Credenciais do Internet Archive removidas.',
 +  iaNothingToSave: 'Digite um valor primeiro. Campos vazios mantêm o que já está salvo.',
 +  retryUpload: 'Reenviar',
++  cleanupTitle: 'Envios concluídos',
++  cleanupHint: 'Quanto tempo um envio concluído fica na fila antes de ser removido, junto com os arquivos guardados para Reenviar. -1 mantém até você remover (os arquivos guardados continuam limitados a 100 GB). 0 remove assim que o envio termina, então Reenviar não ficará disponível.',
++  cleanupMinutes: 'Remover após (minutos)',
++  cleanupSave: 'Salvar',
++  cleanupInvalid: 'Digite um número inteiro de -1 a 525600.',
++  cleanupSavedNever: 'Envios concluídos ficam até você removê-los.',
++  cleanupSavedNow: 'Envios concluídos são removidos assim que terminam.',
++  cleanupSavedDelay: 'Envios concluídos são removidos {minutes} minutos depois de terminar.',
 +  retryUploadHint: 'Enviar os arquivos guardados ao Xbox de novo ({size}) sem baixar nada.',
 +  saveSolver: 'Salvar solucionador',
    server: 'SERVIDOR',
    serverConnected: 'GODsend conectado',
    noConnection: 'Sem conexão',
-@@ -419,7 +475,7 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -419,7 +491,7 @@ const ptBr: Record<keyof typeof en, string> = {
    destination: 'DESTINO',
    defaultDrive: 'Unidade padrão: {drive}',
    configureConsole: 'Configure o endereço do console para enviar jogos.',
@@ -3010,7 +3259,7 @@ index 1e33419..b00936b 100644
    processingFtp: 'PROCESSAMENTO / FTP',
    workInProgress: 'Trabalhos em andamento.',
    queueRefreshHint: 'A fila é atualizada a cada cinco segundos.',
-@@ -441,11 +497,15 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -441,11 +513,15 @@ const ptBr: Record<keyof typeof en, string> = {
    sourceMinerva: 'Minerva',
    sourceIa: 'Internet Archive',
    sourceRom: 'ROMs retrô',
@@ -3026,7 +3275,7 @@ index 1e33419..b00936b 100644
    platformXbox360: 'Xbox 360',
    platformXbox: 'Xbox original',
    platformXbla: 'XBLA',
-@@ -535,6 +595,14 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -535,6 +611,14 @@ const ptBr: Record<keyof typeof en, string> = {
    xboxLibraryDescription: 'Leia o banco de jogos do Aurora por FTP, consulte os dados e mova jogos para outra unidade.',
    auroraRoot: 'Caminho raiz do Aurora',
    loadingLibrary: 'Carregando biblioteca Aurora…',
@@ -3233,7 +3482,7 @@ index 0313e66..69d1c5a 100644
  
  function errorText(error: unknown): string { return error instanceof Error ? error.message : 'Unknown error' }
 diff --git a/src/settings-tools.tsx b/src/settings-tools.tsx
-index 31d9f15..02165aa 100644
+index 31d9f15..383fce5 100644
 --- a/src/settings-tools.tsx
 +++ b/src/settings-tools.tsx
 @@ -1,6 +1,7 @@
@@ -3246,7 +3495,7 @@ index 31d9f15..02165aa 100644
  
  function errorText(cause: unknown): string { return cause instanceof Error ? cause.message : String(cause) }
  
-@@ -12,17 +13,31 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+@@ -12,17 +13,34 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
    const [notice, setNotice] = useState('')
    const [busy, setBusy] = useState(false)
    const [scriptsDir, setScriptsDir] = useState('')
@@ -3268,6 +3517,9 @@ index 31d9f15..02165aa 100644
 +  const [cfBusy, setCfBusy] = useState(false)
 +  const [cfMessage, setCfMessage] = useState('')
 +  const [dlxbEnabled, setDlxbEnabled] = useState(false)
++  const [cleanupMinutes, setCleanupMinutes] = useState('-1')
++  const [cleanupBusy, setCleanupBusy] = useState(false)
++  const [cleanupMessage, setCleanupMessage] = useState('')
 +  const [dlxbBusy, setDlxbBusy] = useState(false)
 +  // Credential inputs start empty every time: the server never sends stored
 +  // values back, only whether each one is set.
@@ -3280,7 +3532,7 @@ index 31d9f15..02165aa 100644
  
    const load = useCallback(async () => {
      try {
-@@ -35,7 +50,22 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+@@ -35,7 +53,22 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
      const url = new URL(serverUrl || window.location.origin)
      setServerIp(url.hostname); setServerPort(serverUrl ? url.port || '8080' : '8080')
    }, [serverUrl])
@@ -3304,7 +3556,7 @@ index 31d9f15..02165aa 100644
  
    async function perform(action: () => Promise<void>, success: string) {
      setBusy(true); setError(''); setNotice('')
-@@ -53,10 +83,68 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+@@ -53,10 +86,82 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
      finally { setTestingFtp(false) }
    }
  
@@ -3315,6 +3567,7 @@ index 31d9f15..02165aa 100644
 +        if (!active) return
 +        setCfSolver(stored.cf_solver_url || '')
 +        setDlxbEnabled(Boolean(stored.dlxb_enabled))
++        setCleanupMinutes(String(stored.completed_cleanup_minutes ?? -1))
 +        setIaCookieSet(Boolean(stored.ia_cookie_set))
 +        setIaAuthSet(Boolean(stored.ia_authorization_set))
 +      })
@@ -3331,6 +3584,19 @@ index 31d9f15..02165aa 100644
 +      setCfMessage(next ? t('cfSolverSaved') : t('cfSolverDisabled'))
 +    } catch (cause) { setCfMessage(errorText(cause)) }
 +    finally { setCfBusy(false) }
++  }
++
++  async function saveCleanup() {
++    const minutes = Number(cleanupMinutes)
++    if (!Number.isInteger(minutes) || minutes < -1 || minutes > 525600) { setCleanupMessage(t('cleanupInvalid')); return }
++    setCleanupBusy(true); setCleanupMessage('')
++    try {
++      const saved = await saveWebUISettings({ completed_cleanup_minutes: minutes })
++      const next = saved.completed_cleanup_minutes ?? minutes
++      setCleanupMinutes(String(next))
++      setCleanupMessage(next < 0 ? t('cleanupSavedNever') : next === 0 ? t('cleanupSavedNow') : t('cleanupSavedDelay', { minutes: next }))
++    } catch (cause) { setCleanupMessage(errorText(cause)) }
++    finally { setCleanupBusy(false) }
 +  }
 +
 +  async function toggleDlxb(next: boolean) {
@@ -3374,7 +3640,7 @@ index 31d9f15..02165aa 100644
        setArtworkMessage(t('artworkSyncSaved'))
      } catch (cause) { setArtworkMessage(errorText(cause)) }
      finally { setArtworkBusy(false) }
-@@ -74,16 +162,37 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+@@ -74,16 +179,43 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
      <section className="settings-panel scripts-panel">
        <div className="section-heading"><div><span className="eyebrow">AURORA</span><h2>{t('installAuroraScripts')}</h2></div></div>
        <p>{t('installAuroraScriptsHint')}</p>
@@ -3395,6 +3661,12 @@ index 31d9f15..02165aa 100644
 +      <p>{t('cfSolverHint')}</p>
 +      <div className="settings-form"><label className="field"><span>{t('cfSolverUrl')}</span><input type="url" inputMode="url" value={cfSolver} onChange={event => setCfSolver(event.target.value)} placeholder="http://127.0.0.1:8191/v1" /></label><button className="button primary" disabled={cfBusy} onClick={() => void saveSolver()}>{cfBusy ? t('connecting') : t('saveSolver')}</button></div>
 +      {cfMessage && <p className="connection-message">{cfMessage}</p>}
++    </section>
++    <section className="settings-panel cleanup-panel">
++      <div className="section-heading"><div><span className="eyebrow">QUEUE</span><h2>{t('cleanupTitle')}</h2></div></div>
++      <p>{t('cleanupHint')}</p>
++      <div className="settings-form"><label className="field"><span>{t('cleanupMinutes')}</span><input type="number" inputMode="numeric" min={-1} max={525600} step={1} value={cleanupMinutes} onChange={event => setCleanupMinutes(event.target.value)} /></label><button className="button primary" disabled={cleanupBusy} onClick={() => void saveCleanup()}>{t('cleanupSave')}</button></div>
++      {cleanupMessage && <p className="connection-message">{cleanupMessage}</p>}
 +    </section>
 +    <section className="settings-panel catalog-sources-panel">
 +      <div className="section-heading"><div><span className="eyebrow">SOURCES</span><h2>{t('catalogSourcesTitle')}</h2></div></div>

@@ -308,6 +308,26 @@ packages of different types into one job are not kept yet.
 
 ---
 
+### 16. Auto-remove finished uploads after a delay
+
+Configuration has a new "Finished uploads" box: minutes to wait after an
+upload finishes before GODsend removes the job from the queue and deletes the
+files kept for "Retry upload".
+
+- `-1` (the default) never removes anything, which is the old behaviour.
+- `0` removes the job the moment the upload is verified, so there is no Retry
+  upload for it.
+- Any other value (up to a year) removes it that many minutes after it
+  finished. A sweep runs every 30 seconds, and it uses the saved finish time,
+  so the timer survives a restart.
+
+Only jobs in the finished state are touched; anything queued, running or
+failed is left alone.
+
+→ `webui-console.patch`
+
+---
+
 ## Install
 
 ```sh
