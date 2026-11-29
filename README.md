@@ -125,7 +125,7 @@ to both the control and data connections. Transfers that are merely slow are
 unaffected: it bounds a single write call, not the transfer, and a chunk that
 cannot move in 60s means roughly half a KB/s.
 
-→ `godsend-upstream.patch`
+→ [ghostyshell/GODSend-360#8](https://github.com/ghostyshell/GODSend-360/issues/8) *·* `godsend-upstream.patch`
 
 ### 7. Failed content installs retry instead of vanishing
 
@@ -140,7 +140,7 @@ The retry machinery already had a `case "content"`. It was unreachable because
 reinstall DLC, never a title update. Adds a content type to the pending job and
 a post-transfer hook so a retried title update still ends up the active one.
 
-→ `godsend-upstream.patch`
+→ [ghostyshell/GODSend-360#9](https://github.com/ghostyshell/GODSend-360/issues/9) *·* `godsend-upstream.patch`
 
 ### 8. A failed install could corrupt a file on the console
 
@@ -159,7 +159,7 @@ used between directory lists for this reason; and a floor in the scanner, since
 anything below `0x400` bytes cannot hold a LIVE/PIRS/CON header and is debris
 from a failed transfer rather than installed content.
 
-→ `godsend-upstream.patch`
+→ [ghostyshell/GODSend-360#10](https://github.com/ghostyshell/GODSend-360/issues/10) *·* `godsend-upstream.patch` *·* likely cause of [#5](https://github.com/ghostyshell/GODSend-360/issues/5)
 
 ### 9. The library loads while a transfer is running
 
