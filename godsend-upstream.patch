@@ -1,8 +1,17 @@
 diff --git a/src/server/infrastructure/ftp/client.go b/src/server/infrastructure/ftp/client.go
-index 527eb38..5e5bd75 100644
+index 527eb38..c0a0b01 100644
 --- a/src/server/infrastructure/ftp/client.go
 +++ b/src/server/infrastructure/ftp/client.go
-@@ -95,6 +95,30 @@ func (s *Service) QuitConn(c *goftp.ServerConn) error {
+@@ -8,6 +8,8 @@ import (
+ 	"net"
+ 	"os"
+ 	"path/filepath"
++	"sort"
++	"strconv"
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
+@@ -95,6 +97,30 @@ func (s *Service) QuitConn(c *goftp.ServerConn) error {
  	return c.Quit()
  }
  
@@ -33,7 +42,7 @@ index 527eb38..5e5bd75 100644
  // ── Connection helpers ────────────────────────────────────────────────
  
  // keepAliveDialer dials with TCP keepalive enabled so a silently-dead Xbox
-@@ -105,6 +129,48 @@ var keepAliveDialer = net.Dialer{
+@@ -105,6 +131,48 @@ var keepAliveDialer = net.Dialer{
  	KeepAlive: 30 * time.Second,
  }
  
@@ -82,7 +91,7 @@ index 527eb38..5e5bd75 100644
  // ConnectToXboxFTP dials and logs into the Xbox Aurora FTP server.
  // Acquires a per-IP semaphore; release with QuitConn.
  func (s *Service) ConnectToXboxFTP(ip string) (*goftp.ServerConn, error) {
-@@ -128,7 +194,7 @@ func (s *Service) connectToXboxFTPLocked(ip string, blocking bool, lockWait time
+@@ -128,7 +196,7 @@ func (s *Service) connectToXboxFTPLocked(ip string, blocking bool, lockWait time
  	s.App.Logf("FTP: Connecting to %s:%d...", ip, app.FTPPort)
  	c, err := goftp.Dial(fmt.Sprintf("%s:%d", ip, app.FTPPort),
  		goftp.DialWithTimeout(app.FTPTimeout),
@@ -91,7 +100,7 @@ index 527eb38..5e5bd75 100644
  		goftp.DialWithDisabledEPSV(true),
  		goftp.DialWithDisabledUTF8(true))
  	if err != nil {
-@@ -240,11 +306,32 @@ func (s *Service) UploadFile(conn *goftp.ServerConn, localPath, remotePath, game
+@@ -240,11 +308,32 @@ func (s *Service) UploadFile(conn *goftp.ServerConn, localPath, remotePath, game
  	if err = conn.Stor(remotePath, rdr); err != nil {
  		return fmt.Errorf("STOR %s: %v", filepath.Base(localPath), err)
  	}
@@ -124,7 +133,7 @@ index 527eb38..5e5bd75 100644
  // UploadWithRetry uploads a file, reconnecting once on failure.
  func (s *Service) UploadWithRetry(conn *goftp.ServerConn, xboxIP, localPath, remotePath, gameName string,
  	transferred *int64, totalSize int64, fileNum, totalFiles int, overallStart time.Time) error {
-@@ -363,10 +450,12 @@ func (s *Service) watchUploadStall(conn *goftp.ServerConn, rdr *ftpProgressReade
+@@ -363,10 +452,12 @@ func (s *Service) watchUploadStall(conn *goftp.ServerConn, rdr *ftpProgressReade
  			}
  			if time.Since(lastChange) >= FTPUploadStallTimeout {
  				s.App.Logf("FTP STALL: no progress on %s for %s - closing conn to abort", fileName, FTPUploadStallTimeout)
@@ -141,7 +150,7 @@ index 527eb38..5e5bd75 100644
  				_ = conn.Quit()
  				return
  			}
-@@ -377,6 +466,29 @@ func (s *Service) watchUploadStall(conn *goftp.ServerConn, rdr *ftpProgressReade
+@@ -377,6 +468,29 @@ func (s *Service) watchUploadStall(conn *goftp.ServerConn, rdr *ftpProgressReade
  // ── GOD Transfer ──────────────────────────────────────────────────────
  
  // TransferGame uploads a GOD directory to the Xbox via FTP.
@@ -171,7 +180,7 @@ index 527eb38..5e5bd75 100644
  func (s *Service) TransferGame(godDir string, conn *models.XboxConnection, gameName, titleID, mediaID, resolvedName string) error {
  	fc, err := s.ConnectWithRetry(conn.IP)
  	if err != nil {
-@@ -389,14 +501,7 @@ func (s *Service) TransferGame(godDir string, conn *models.XboxConnection, gameN
+@@ -389,14 +503,7 @@ func (s *Service) TransferGame(godDir string, conn *models.XboxConnection, gameN
  		folderID = "Title"
  	}
  	folderID = helpers.SanitizeFilename(folderID)
@@ -187,7 +196,7 @@ index 527eb38..5e5bd75 100644
  	s.App.Logf("FTP GOD Dest: %s", base)
  	MkdirAll(fc, base)
  
-@@ -440,15 +545,23 @@ func (s *Service) TransferGame(godDir string, conn *models.XboxConnection, gameN
+@@ -440,15 +547,23 @@ func (s *Service) TransferGame(godDir string, conn *models.XboxConnection, gameN
  
  // TransferContent FTPs extracted content files to
  // {Drive}/Content/0000000000000000/{titleID}/00000002/ on the Xbox.
@@ -213,7 +222,7 @@ index 527eb38..5e5bd75 100644
  	s.App.Logf("FTP Content Dest: %s", base)
  	MkdirAll(fc, base)
  
-@@ -464,8 +577,9 @@ func (s *Service) TransferContent(contentDir string, conn *models.XboxConnection
+@@ -464,8 +579,9 @@ func (s *Service) TransferContent(contentDir string, conn *models.XboxConnection
  
  	var xferred int
  	var xferSize int64
@@ -224,7 +233,7 @@ index 527eb38..5e5bd75 100644
  		if err != nil {
  			return nil
  		}
-@@ -477,10 +591,33 @@ func (s *Service) TransferContent(contentDir string, conn *models.XboxConnection
+@@ -477,10 +593,33 @@ func (s *Service) TransferContent(contentDir string, conn *models.XboxConnection
  			return nil
  		}
  		xferred++
@@ -260,7 +269,7 @@ index 527eb38..5e5bd75 100644
  // TransferXEX uploads the contents of a XEX folder to /<drive>/<xexPath>/<folderName>/.
  func (s *Service) TransferXEX(xexFolder, folderName string, conn *models.XboxConnection, gameName string) error {
  	fc, err := s.ConnectWithRetry(conn.IP)
-@@ -529,18 +666,22 @@ func (s *Service) TransferXEX(xexFolder, folderName string, conn *models.XboxCon
+@@ -529,18 +668,22 @@ func (s *Service) TransferXEX(xexFolder, folderName string, conn *models.XboxCon
  
  // PendingFTPJob describes a game transfer that should be retried indefinitely.
  type PendingFTPJob struct {
@@ -295,7 +304,31 @@ index 527eb38..5e5bd75 100644
  }
  
  func (s *Service) pendingFTPJobPath(id string) string {
-@@ -598,7 +739,7 @@ func (s *Service) ExecutePendingFTPJob(job PendingFTPJob) error {
+@@ -585,8 +728,22 @@ func (s *Service) LoadAllPendingFTPJobs() []PendingFTPJob {
+ 	return jobs
+ }
+ 
+-// ExecutePendingFTPJob runs the actual FTP transfer for a pending job.
++// ExecutePendingFTPJob runs the actual FTP transfer for a pending job and, on
++// success, deletes its local files.
+ func (s *Service) ExecutePendingFTPJob(job PendingFTPJob) error {
++	if err := s.transferPendingJob(job); err != nil {
++		return err
++	}
++	os.RemoveAll(job.SourceDir)
++	if job.GameDir != "" {
++		os.RemoveAll(job.GameDir)
++	}
++	return nil
++}
++
++// transferPendingJob uploads a job's files without touching them afterwards.
++// Re-sending a retained upload uses this so the files survive for next time.
++func (s *Service) transferPendingJob(job PendingFTPJob) error {
+ 	conn := &models.XboxConnection{IP: job.XboxIP, Drive: job.Drive}
+ 	switch job.Type {
+ 	case "god":
+@@ -598,16 +755,12 @@ func (s *Service) ExecutePendingFTPJob(job PendingFTPJob) error {
  			return err
  		}
  	case "content":
@@ -304,6 +337,235 @@ index 527eb38..5e5bd75 100644
  			return err
  		}
  	default:
+ 		return fmt.Errorf("unknown pending FTP job type: %s", job.Type)
+ 	}
+-	os.RemoveAll(job.SourceDir)
+-	if job.GameDir != "" {
+-		os.RemoveAll(job.GameDir)
+-	}
+ 	return nil
+ }
+ 
+@@ -633,7 +786,7 @@ func (s *Service) RetryFTPJobForever(job PendingFTPJob) {
+ 
+ 		s.App.Logf("FTP PENDING: Retrying %s...", job.GameName)
+ 		s.App.LogStatus(job.GameName, "Processing", "FTP retry: reconnecting to Xbox...")
+-		if err := s.ExecutePendingFTPJob(job); err != nil {
++		if err := s.transferPendingJob(job); err != nil {
+ 			s.App.Logf("FTP PENDING: Retry failed for %s: %v", job.GameName, err)
+ 			s.App.LogStatus(job.GameName, "Pending FTP", fmt.Sprintf("FTP retry failed - will try again: %v", err))
+ 			backoff *= 2
+@@ -644,7 +797,7 @@ func (s *Service) RetryFTPJobForever(job PendingFTPJob) {
+ 		}
+ 
+ 		s.DeletePendingFTPJob(job.ID)
+-		s.App.LogFTPComplete(job.GameName, job.TitleID, job.XboxIP)
++		s.CompleteTransfer(job)
+ 		s.App.Logf("=== FTP PENDING Complete: %s ===", job.GameName)
+ 		return
+ 	}
+@@ -657,3 +810,201 @@ func (s *Service) SchedulePendingFTP(job PendingFTPJob) {
+ 	}
+ 	go s.RetryFTPJobForever(job)
+ }
++
++// ── Completed uploads, kept for resending ────────────────────────────
++
++// CompletedRetentionDefaultGB is how much finished-upload data is kept for
++// "Retry upload" when GODSEND_RETAIN_GB is unset.
++const CompletedRetentionDefaultGB = 100
++
++// CompletedUpload describes a finished upload whose files were kept.
++type CompletedUpload struct {
++	Job         PendingFTPJob `json:"job"`
++	CompletedAt time.Time     `json:"completed_at"`
++	SizeBytes   int64         `json:"size_bytes"`
++}
++
++func (s *Service) completedRetentionBytes() int64 {
++	gb := int64(CompletedRetentionDefaultGB)
++	if v := strings.TrimSpace(os.Getenv("GODSEND_RETAIN_GB")); v != "" {
++		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
++			gb = n
++		}
++	}
++	return gb << 30
++}
++
++func (s *Service) completedDir() string       { return filepath.Join(s.App.ToolsDir, "Completed") }
++func (s *Service) completedRecordDir() string { return filepath.Join(s.App.ToolsDir, "completed_ftp") }
++
++func completedKey(gameName string) string { return helpers.SanitizeFilename(gameName) }
++
++// CompleteTransfer reports a finished upload. Rather than deleting what was
++// uploaded, it keeps the files and a record of how they were sent, so the job
++// queue can offer "Retry upload" - useful when content later goes missing on
++// the console - without downloading or converting anything again. Kept data
++// is capped (GODSEND_RETAIN_GB, default 100); the oldest goes first, and 0
++// restores the old delete-on-success behaviour.
++func (s *Service) CompleteTransfer(job PendingFTPJob) {
++	s.retainCompleted(job)
++	s.App.LogFTPComplete(job.GameName, job.TitleID, job.XboxIP)
++}
++
++func (s *Service) retainCompleted(job PendingFTPJob) {
++	discard := func() {
++		if job.SourceDir != "" {
++			os.RemoveAll(job.SourceDir)
++		}
++		if job.GameDir != "" {
++			os.RemoveAll(job.GameDir)
++		}
++	}
++	limit := s.completedRetentionBytes()
++	if limit == 0 || job.SourceDir == "" || s.App == nil || s.App.ToolsDir == "" {
++		discard()
++		return
++	}
++	if info, err := os.Stat(job.SourceDir); err != nil || !info.IsDir() {
++		discard()
++		return
++	}
++	key := completedKey(job.GameName)
++	payload := filepath.Join(s.completedDir(), key)
++	// A newer completion of the same job replaces the older copy.
++	if old, ok := s.LoadCompletedUpload(job.GameName); ok {
++		os.RemoveAll(old.Job.SourceDir)
++	}
++	os.RemoveAll(payload)
++	if err := os.MkdirAll(s.completedDir(), 0755); err != nil {
++		discard()
++		return
++	}
++	// Rename only: GODsend's working folders share one volume, so this is
++	// instant. If it ever is not, keeping a copy is not worth copying
++	// gigabytes, so fall back to the old behaviour.
++	if err := os.Rename(job.SourceDir, payload); err != nil {
++		s.App.Logf("RETAIN: could not keep %s for resending: %v", job.GameName, err)
++		discard()
++		return
++	}
++	if job.GameDir != "" && job.GameDir != job.SourceDir {
++		os.RemoveAll(job.GameDir)
++	}
++	job.SourceDir = payload
++	job.GameDir = ""
++	record := CompletedUpload{Job: job, CompletedAt: time.Now(), SizeBytes: dirSize(payload)}
++	data, err := json.Marshal(record)
++	if err == nil {
++		os.MkdirAll(s.completedRecordDir(), 0755)
++		err = os.WriteFile(filepath.Join(s.completedRecordDir(), key+".json"), data, 0644)
++	}
++	if err != nil {
++		os.RemoveAll(payload)
++		return
++	}
++	s.evictCompleted(limit)
++}
++
++func dirSize(root string) int64 {
++	var total int64
++	filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
++		if err == nil && !info.IsDir() {
++			total += info.Size()
++		}
++		return nil
++	})
++	return total
++}
++
++// ListCompletedUploads returns every kept upload, newest first.
++func (s *Service) ListCompletedUploads() []CompletedUpload {
++	var out []CompletedUpload
++	if s.App == nil || s.App.ToolsDir == "" {
++		return out
++	}
++	entries, _ := os.ReadDir(s.completedRecordDir())
++	for _, e := range entries {
++		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
++			continue
++		}
++		data, err := os.ReadFile(filepath.Join(s.completedRecordDir(), e.Name()))
++		if err != nil {
++			continue
++		}
++		var record CompletedUpload
++		if json.Unmarshal(data, &record) != nil || record.Job.SourceDir == "" {
++			continue
++		}
++		if _, err := os.Stat(record.Job.SourceDir); err != nil {
++			continue // files gone; nothing to resend
++		}
++		out = append(out, record)
++	}
++	sort.Slice(out, func(i, j int) bool { return out[i].CompletedAt.After(out[j].CompletedAt) })
++	return out
++}
++
++// LoadCompletedUpload finds the kept upload for a job by its queue name.
++func (s *Service) LoadCompletedUpload(gameName string) (CompletedUpload, bool) {
++	if s.App == nil || s.App.ToolsDir == "" {
++		return CompletedUpload{}, false
++	}
++	data, err := os.ReadFile(filepath.Join(s.completedRecordDir(), completedKey(gameName)+".json"))
++	if err != nil {
++		return CompletedUpload{}, false
++	}
++	var record CompletedUpload
++	if json.Unmarshal(data, &record) != nil {
++		return CompletedUpload{}, false
++	}
++	if _, err := os.Stat(record.Job.SourceDir); err != nil {
++		return CompletedUpload{}, false
++	}
++	return record, true
++}
++
++// DeleteCompletedUpload discards a kept upload and its files.
++func (s *Service) DeleteCompletedUpload(gameName string) {
++	if record, ok := s.LoadCompletedUpload(gameName); ok {
++		os.RemoveAll(record.Job.SourceDir)
++	}
++	os.Remove(filepath.Join(s.completedRecordDir(), completedKey(gameName)+".json"))
++}
++
++func (s *Service) evictCompleted(limit int64) {
++	records := s.ListCompletedUploads()
++	var total int64
++	for _, r := range records {
++		total += r.SizeBytes
++	}
++	// records is newest first; drop from the end.
++	for i := len(records) - 1; i >= 0 && total > limit; i-- {
++		s.App.Logf("RETAIN: dropping kept upload %s (%.1f GB) to stay under the limit", records[i].Job.GameName, float64(records[i].SizeBytes)/(1<<30))
++		s.DeleteCompletedUpload(records[i].Job.GameName)
++		total -= records[i].SizeBytes
++	}
++}
++
++// ResendCompletedUpload uploads a kept job again, optionally to a different
++// console address, and keeps its files afterwards for another resend. It
++// reports progress and the outcome through the normal job status.
++func (s *Service) ResendCompletedUpload(gameName, xboxIP string) error {
++	record, ok := s.LoadCompletedUpload(gameName)
++	if !ok {
++		return fmt.Errorf("no kept files for %s", gameName)
++	}
++	job := record.Job
++	if strings.TrimSpace(xboxIP) != "" {
++		job.XboxIP = strings.TrimSpace(xboxIP)
++	}
++	s.App.SuppressedJobs.Delete(job.GameName)
++	s.App.LogStatus(job.GameName, "Processing", "Re-sending to Xbox...")
++	go func() {
++		if err := s.transferPendingJob(job); err != nil {
++			s.App.LogStatus(job.GameName, "Error", fmt.Sprintf("Retry upload failed: %v", err))
++			return
++		}
++		s.App.LogFTPComplete(job.GameName, job.TitleID, job.XboxIP)
++	}()
++	return nil
++}
 diff --git a/src/server/infrastructure/ftp/client_test.go b/src/server/infrastructure/ftp/client_test.go
 new file mode 100644
 index 0000000..85d2486
@@ -458,6 +720,130 @@ index 0000000..85d2486
 +		t.Fatal("write never returned; a wedged socket must not block forever")
 +	}
 +}
+diff --git a/src/server/infrastructure/ftp/completed_test.go b/src/server/infrastructure/ftp/completed_test.go
+new file mode 100644
+index 0000000..9b5cb9a
+--- /dev/null
++++ b/src/server/infrastructure/ftp/completed_test.go
+@@ -0,0 +1,118 @@
++package ftp
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"godsend/app"
++)
++
++func newRetentionService(t *testing.T) *Service {
++	t.Helper()
++	return &Service{App: &app.App{ToolsDir: t.TempDir()}}
++}
++
++func makeSource(t *testing.T, root, name string, size int) string {
++	t.Helper()
++	dir := filepath.Join(root, name)
++	if err := os.MkdirAll(dir, 0755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(dir, "payload"), []byte(strings.Repeat("x", size)), 0644); err != nil {
++		t.Fatal(err)
++	}
++	return dir
++}
++
++// A finished upload keeps its files and a record, and drops its Ready folder.
++func TestCompleteTransferKeepsUpload(t *testing.T) {
++	t.Setenv("GODSEND_RETAIN_GB", "")
++	s := newRetentionService(t)
++	src := makeSource(t, s.App.ToolsDir, "Temp/Game_MGOD", 1000)
++	ready := makeSource(t, s.App.ToolsDir, "Ready/Game", 10)
++
++	s.CompleteTransfer(PendingFTPJob{GameName: "Some Game", Type: "god", SourceDir: src, GameDir: ready, XboxIP: "192.0.2.10", TitleID: "4D5307E6"})
++
++	if _, err := os.Stat(src); !os.IsNotExist(err) {
++		t.Error("source should have been moved, not left in place")
++	}
++	if _, err := os.Stat(ready); !os.IsNotExist(err) {
++		t.Error("Ready folder should be removed")
++	}
++	record, ok := s.LoadCompletedUpload("Some Game")
++	if !ok {
++		t.Fatal("expected a kept upload")
++	}
++	if record.SizeBytes != 1000 || record.Job.Type != "god" || record.Job.TitleID != "4D5307E6" {
++		t.Errorf("record = %+v", record)
++	}
++	if data, err := os.ReadFile(filepath.Join(record.Job.SourceDir, "payload")); err != nil || len(data) != 1000 {
++		t.Errorf("kept payload unreadable: %v", err)
++	}
++}
++
++// GODSEND_RETAIN_GB=0 restores delete-on-success.
++func TestCompleteTransferRetentionDisabled(t *testing.T) {
++	t.Setenv("GODSEND_RETAIN_GB", "0")
++	s := newRetentionService(t)
++	src := makeSource(t, s.App.ToolsDir, "Temp/G_MGOD", 100)
++	ready := makeSource(t, s.App.ToolsDir, "Ready/G", 10)
++	s.CompleteTransfer(PendingFTPJob{GameName: "G", Type: "god", SourceDir: src, GameDir: ready})
++	if _, err := os.Stat(src); !os.IsNotExist(err) {
++		t.Error("source should be deleted when retention is off")
++	}
++	if _, ok := s.LoadCompletedUpload("G"); ok {
++		t.Error("nothing should be kept when retention is off")
++	}
++}
++
++// Completing the same job again replaces the older copy rather than piling up.
++func TestCompleteTransferReplacesOlderCopy(t *testing.T) {
++	t.Setenv("GODSEND_RETAIN_GB", "")
++	s := newRetentionService(t)
++	s.CompleteTransfer(PendingFTPJob{GameName: "G", Type: "content", SourceDir: makeSource(t, s.App.ToolsDir, "a", 10)})
++	s.CompleteTransfer(PendingFTPJob{GameName: "G", Type: "content", SourceDir: makeSource(t, s.App.ToolsDir, "b", 20)})
++	list := s.ListCompletedUploads()
++	if len(list) != 1 || list[0].SizeBytes != 20 {
++		t.Fatalf("expected one record of the newer copy, got %+v", list)
++	}
++}
++
++// Over the limit, the oldest kept uploads go first.
++func TestEvictCompletedDropsOldestFirst(t *testing.T) {
++	t.Setenv("GODSEND_RETAIN_GB", "")
++	s := newRetentionService(t)
++	for _, name := range []string{"Old", "Middle", "New"} {
++		s.CompleteTransfer(PendingFTPJob{GameName: name, Type: "content", SourceDir: makeSource(t, s.App.ToolsDir, name, 100)})
++		time.Sleep(10 * time.Millisecond)
++	}
++	s.evictCompleted(250) // room for two of the three
++	var names []string
++	for _, r := range s.ListCompletedUploads() {
++		names = append(names, r.Job.GameName)
++	}
++	if strings.Join(names, ",") != "New,Middle" {
++		t.Errorf("kept %v, want [New Middle]", names)
++	}
++}
++
++// A record whose files have gone is not offered for resending.
++func TestCompletedUploadWithMissingFilesIsIgnored(t *testing.T) {
++	t.Setenv("GODSEND_RETAIN_GB", "")
++	s := newRetentionService(t)
++	s.CompleteTransfer(PendingFTPJob{GameName: "G", Type: "content", SourceDir: makeSource(t, s.App.ToolsDir, "g", 10)})
++	record, _ := s.LoadCompletedUpload("G")
++	os.RemoveAll(record.Job.SourceDir)
++	if _, ok := s.LoadCompletedUpload("G"); ok {
++		t.Error("a record without files should not load")
++	}
++	if len(s.ListCompletedUploads()) != 0 {
++		t.Error("a record without files should not be listed")
++	}
++	if err := s.ResendCompletedUpload("G", ""); err == nil {
++		t.Error("resending without files should fail")
++	}
++}
 diff --git a/src/server/infrastructure/ftp/manager.go b/src/server/infrastructure/ftp/manager.go
 index 8d6eed0..eea2f29 100644
 --- a/src/server/infrastructure/ftp/manager.go
@@ -589,7 +975,7 @@ index 2d0d279..c2cc72d 100644
  }
  
 diff --git a/src/server/services/content/content.go b/src/server/services/content/content.go
-index d295cf1..853c8d0 100644
+index d295cf1..4fc26a9 100644
 --- a/src/server/services/content/content.go
 +++ b/src/server/services/content/content.go
 @@ -8,12 +8,15 @@ import (
@@ -1009,7 +1395,7 @@ index d295cf1..853c8d0 100644
  			}
  			defer s.FTP.QuitConn(fc)
  			ftp.MkdirAll(fc, base)
-@@ -1072,9 +1284,16 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
+@@ -1072,11 +1284,17 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
  				Size:        info.Size(),
  			})
  			var xfer int64
@@ -1027,18 +1413,64 @@ index d295cf1..853c8d0 100644
 +				s.scheduleContentRetry(queueKey, gameDir, req, xboxConn, err)
 +				return nil
  			}
- 			os.RemoveAll(gameDir)
+-			os.RemoveAll(gameDir)
  			// A fresh TU must leave exactly one active file: disable every
-@@ -1089,7 +1308,7 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
+ 			// existing bare TU sibling so the library page doesn't show two
+ 			// "Active" rows (the old scan truth: any bare file = active).
+@@ -1087,9 +1305,16 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
+ 					s.App.Logf("CONTENT QUEUE: post-upload TU activation failed: %v", aerr)
+ 				}
  			}
- 			s.App.LogFTPComplete(queueKey, req.TitleID, xboxConn.IP)
+-			s.App.LogFTPComplete(queueKey, req.TitleID, xboxConn.IP)
++			// Keep the file so the queue can offer "Retry upload". gameDir
++			// holds only this download, under the name it was uploaded as.
++			s.FTP.CompleteTransfer(ftp.PendingFTPJob{
++				ID:       helpers.SanitizeFilename(queueKey) + "_" + strconv.FormatInt(time.Now().UnixNano(), 36),
++				GameName: queueKey, Type: "content", SourceDir: gameDir,
++				XboxIP: xboxConn.IP, Drive: xboxConn.Drive,
++				TitleID: req.TitleID, ContentType: req.ContentType, CreatedAt: time.Now(),
++			})
  		} else {
 -			relPath := fmt.Sprintf("Content\\0000000000000000\\%s\\%s\\", strings.ToUpper(req.TitleID), strings.ToLower(req.ContentType))
 +			relPath := fmt.Sprintf("Content\\0000000000000000\\%s\\%s\\", strings.ToUpper(req.TitleID), strings.ToUpper(req.ContentType))
  			s.updateContentINI(gameDir, req.GameName, req.TitleID, fileName, relPath)
  			s.App.LogStatus(queueKey, "Ready", "Ready to Install")
  		}
-@@ -1233,22 +1452,54 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
+@@ -1212,7 +1437,6 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
+ 			SourceURL:   req.SourceURL,
+ 			Size:        info.Size(),
+ 		})
+-		os.RemoveAll(gameDir)
+ 		// Same single-active guarantee for the torrent path (Minerva TUs),
+ 		// reusing the held connection (per-IP slot is already taken).
+ 		if isTUContentType(typeDir) {
+@@ -1220,7 +1444,24 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
+ 				s.App.Logf("CONTENT QUEUE: post-upload TU activation failed: %v", aerr)
+ 			}
+ 		}
+-		s.App.LogFTPComplete(queueKey, destTitleID, xboxConn.IP)
++		// Keep just the uploaded package for "Retry upload": move it into a
++		// folder of its own under its uploaded name, then drop the rest of
++		// the extracted archive.
++		keepDir := filepath.Join(s.App.ToolsDir, "Ready", safeName+"_upload")
++		os.RemoveAll(keepDir)
++		if os.MkdirAll(keepDir, 0755) == nil && os.Rename(contentFile, filepath.Join(keepDir, finalName)) == nil {
++			os.RemoveAll(gameDir)
++			s.FTP.CompleteTransfer(ftp.PendingFTPJob{
++				ID:       helpers.SanitizeFilename(queueKey) + "_" + strconv.FormatInt(time.Now().UnixNano(), 36),
++				GameName: queueKey, Type: "content", SourceDir: keepDir,
++				XboxIP: xboxConn.IP, Drive: xboxConn.Drive,
++				TitleID: destTitleID, ContentType: typeDir, CreatedAt: time.Now(),
++			})
++		} else {
++			os.RemoveAll(keepDir)
++			os.RemoveAll(gameDir)
++			s.App.LogFTPComplete(queueKey, destTitleID, xboxConn.IP)
++		}
+ 	} else {
+ 		relPath := fmt.Sprintf("Content\\0000000000000000\\%s\\%s\\", destTitleID, typeDir)
+ 		if err := helpers.CopyFileBuffered(contentFile, filepath.Join(gameDir, finalName)); err != nil {
+@@ -1233,22 +1474,54 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
  	return nil
  }
  
@@ -1264,8 +1696,57 @@ index 0000000..ada8a7f
 +		t.Errorf("non-package gave a name: %q", n)
 +	}
 +}
+diff --git a/src/server/services/pipeline/complete.go b/src/server/services/pipeline/complete.go
+new file mode 100644
+index 0000000..47781d9
+--- /dev/null
++++ b/src/server/services/pipeline/complete.go
+@@ -0,0 +1,43 @@
++package pipeline
++
++import (
++	"strconv"
++	"time"
++
++	"godsend/infrastructure/ftp"
++	"godsend/infrastructure/helpers"
++	"godsend/models"
++)
++
++// The complete* helpers report a finished upload through FTP.CompleteTransfer,
++// which keeps the uploaded files for "Retry upload" instead of deleting them.
++// Each builds the same record the matching failure branch hands to the
++// pending-retry queue, so a resend goes through exactly the same upload code.
++
++func completedJobID(gameName string) string {
++	return helpers.SanitizeFilename(gameName) + "_" + strconv.FormatInt(time.Now().UnixNano(), 36)
++}
++
++func (s *Service) completeGOD(gameName, godDir, gameDir, titleID, mediaID, resolvedName string, xboxConn *models.XboxConnection) {
++	s.FTP.CompleteTransfer(ftp.PendingFTPJob{
++		ID: completedJobID(gameName), GameName: gameName, Type: "god",
++		SourceDir: godDir, GameDir: gameDir, XboxIP: xboxConn.IP, Drive: xboxConn.Drive,
++		TitleID: titleID, MediaID: mediaID, ResolvedName: resolvedName, CreatedAt: time.Now(),
++	})
++}
++
++func (s *Service) completeXEX(gameName, xexDir, gameDir, folderName string, xboxConn *models.XboxConnection) {
++	s.FTP.CompleteTransfer(ftp.PendingFTPJob{
++		ID: completedJobID(gameName), GameName: gameName, Type: "xex",
++		SourceDir: xexDir, GameDir: gameDir, XboxIP: xboxConn.IP, Drive: xboxConn.Drive,
++		FolderName: folderName, CreatedAt: time.Now(),
++	})
++}
++
++func (s *Service) completeContent(gameName, contentDir, titleID string, xboxConn *models.XboxConnection) {
++	s.FTP.CompleteTransfer(ftp.PendingFTPJob{
++		ID: completedJobID(gameName), GameName: gameName, Type: "content",
++		SourceDir: contentDir, XboxIP: xboxConn.IP, Drive: xboxConn.Drive,
++		TitleID: titleID, CreatedAt: time.Now(),
++	})
++}
 diff --git a/src/server/services/pipeline/digital.go b/src/server/services/pipeline/digital.go
-index 2f2e20c..4be230c 100644
+index 2f2e20c..c16814e 100644
 --- a/src/server/services/pipeline/digital.go
 +++ b/src/server/services/pipeline/digital.go
 @@ -76,7 +76,7 @@ func (s *Service) processContentInstallFromISO(gameName, safeName, isoPath strin
@@ -1277,6 +1758,40 @@ index 2f2e20c..4be230c 100644
  			s.App.Logf("FTP: initial content transfer failed for %s: %v - scheduling for retry", gameName, err)
  			gameDir := filepath.Join(s.App.ToolsDir, "Ready", safeName)
  			job := ftp.PendingFTPJob{
+@@ -93,8 +93,7 @@ func (s *Service) processContentInstallFromISO(gameName, safeName, isoPath strin
+ 			s.FTP.SchedulePendingFTP(job)
+ 			return titleID
+ 		}
+-		os.RemoveAll(contentDir)
+-		s.App.LogFTPComplete(gameName, titleID, xboxConn.IP)
++		s.completeContent(gameName, contentDir, titleID, xboxConn)
+ 	} else {
+ 		gameDir := filepath.Join(s.App.ToolsDir, "Ready", safeName)
+ 		os.MkdirAll(gameDir, 0755)
+@@ -191,8 +190,7 @@ func (s *Service) ProcessGenericGame(gameName string) {
+ 				}
+ 				s.FTP.SchedulePendingFTP(job)
+ 			} else {
+-				os.RemoveAll(gameDir)
+-				s.App.LogFTPComplete(gameName, "", xboxConn.IP)
++				s.completeXEX(gameName, xexFolder, gameDir, folderName, xboxConn)
+ 			}
+ 		} else {
+ 			partName := fmt.Sprintf("%s_Part1.7z", safeName)
+diff --git a/src/server/services/pipeline/dlxb.go b/src/server/services/pipeline/dlxb.go
+index 3a66869..286afe8 100644
+--- a/src/server/services/pipeline/dlxb.go
++++ b/src/server/services/pipeline/dlxb.go
+@@ -687,8 +687,7 @@ func (s *Service) transferXEXFolderNamed(gameName, safeName, gameDir, xexFolder,
+ 			s.FTP.SchedulePendingFTP(job)
+ 			return true
+ 		}
+-		os.RemoveAll(gameDir)
+-		s.App.LogFTPComplete(gameName, "", xboxConn.IP)
++		s.completeXEX(gameName, xexFolder, gameDir, folderName, xboxConn)
+ 		return false
+ 	}
+ 	partName := fmt.Sprintf("%s_Part1.7z", safeName)
 diff --git a/src/server/services/pipeline/ini.go b/src/server/services/pipeline/ini.go
 index 4b91048..a8fff5f 100644
 --- a/src/server/services/pipeline/ini.go
@@ -1307,3 +1822,52 @@ index 4b91048..a8fff5f 100644
 -	}
 -	return "Title - " + titleID
 -}
+diff --git a/src/server/services/pipeline/minerva.go b/src/server/services/pipeline/minerva.go
+index 2d9511e..c52f2aa 100644
+--- a/src/server/services/pipeline/minerva.go
++++ b/src/server/services/pipeline/minerva.go
+@@ -128,8 +128,7 @@ func (s *Service) ProcessMinervaGenericGame(gameName string, entry models.Minerv
+ 			}
+ 			s.FTP.SchedulePendingFTP(job)
+ 		} else {
+-			os.RemoveAll(gameDir)
+-			s.App.LogFTPComplete(gameName, "", xboxConn.IP)
++			s.completeXEX(gameName, xexFolder, gameDir, folderName, xboxConn)
+ 		}
+ 	} else {
+ 		partName := fmt.Sprintf("%s_Part1.7z", safeName)
+diff --git a/src/server/services/pipeline/pipeline.go b/src/server/services/pipeline/pipeline.go
+index 64ab340..38037ba 100644
+--- a/src/server/services/pipeline/pipeline.go
++++ b/src/server/services/pipeline/pipeline.go
+@@ -79,8 +79,7 @@ func (s *Service) ProcessLocalISO(gameName, isoPath string) {
+ 				s.FTP.SchedulePendingFTP(job)
+ 				return
+ 			}
+-			os.RemoveAll(gameDir)
+-			s.App.LogFTPComplete(gameName, "", xboxConn.IP)
++			s.completeXEX(gameName, xexDir, gameDir, folderName, xboxConn)
+ 		} else {
+ 			partName := fmt.Sprintf("%s_Part1.7z", safeName)
+ 			if err := utils.CreateZipFromDir(xexDir, filepath.Join(gameDir, partName)); err != nil {
+@@ -213,8 +212,7 @@ func (s *Service) ProcessGame(gameName, platform string) {
+ 				}
+ 				s.FTP.SchedulePendingFTP(job)
+ 			} else {
+-				os.RemoveAll(gameDir)
+-				s.App.LogFTPComplete(gameName, "", xboxConn.IP)
++				s.completeXEX(gameName, xexFolder, gameDir, folderName, xboxConn)
+ 			}
+ 		} else {
+ 			partName := fmt.Sprintf("%s_Part1.7z", safeName)
+@@ -298,9 +296,7 @@ func (s *Service) finalizeGODNamed(gameName, safeName, gameDir, godDir, titleID,
+ 			s.FTP.SchedulePendingFTP(job)
+ 			return
+ 		}
+-		os.RemoveAll(godDir)
+-		os.RemoveAll(gameDir)
+-		s.App.LogFTPComplete(gameName, titleID, xboxConn.IP)
++		s.completeGOD(gameName, godDir, gameDir, titleID, mediaID, resolvedName, xboxConn)
+ 	} else {
+ 		s.App.LogStatus(gameName, "Processing", "Archiving for HTTP transfer...")
+ 		titleID, mediaID, err := helpers.BucketAndZip(s.App, godDir, gameDir, gameName, safeName)

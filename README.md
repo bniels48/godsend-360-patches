@@ -287,6 +287,25 @@ work. The filename stays available as a tooltip.
 
 → `godsend-upstream.patch` *·* `webui-console.patch`
 
+### 15. "Retry upload" on completed jobs
+
+GODsend deleted the converted files as soon as an upload succeeded, so sending
+something again - after content went missing on the console, say - meant
+downloading and converting it from scratch.
+
+Every success path already had a failure branch that builds a complete retry
+record (`PendingFTPJob`) for the pending-upload queue. Success now builds the
+same record and *moves* the uploaded files into `Completed/` instead of
+deleting them. "Retry upload" re-runs the existing upload code from there.
+Because uploads skip files the console already has at the right size, a retry
+re-sends only what is missing or wrong.
+
+Kept data is capped by `GODSEND_RETAIN_GB` (default 100); the oldest goes
+first, and `0` restores delete-on-success. Releases that bundle several
+packages of different types into one job are not kept yet.
+
+→ `godsend-upstream.patch` *·* `webui-console.patch`
+
 ---
 
 ## Install

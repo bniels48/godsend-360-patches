@@ -863,6 +863,149 @@ index da5e0cb..31c2768 100644
  	default:
  		return queueItem{}, badQueueRequest("unknown source %q", item.Source)
  	}
+diff --git a/integration/webui_retry.go b/integration/webui_retry.go
+new file mode 100644
+index 0000000..e20d195
+--- /dev/null
++++ b/integration/webui_retry.go
+@@ -0,0 +1,74 @@
++package http
++
++import (
++	"encoding/json"
++	"net"
++	stdhttp "net/http"
++	"strings"
++	"time"
++)
++
++type retainedUploadView struct {
++	Game        string    `json:"game"`
++	Type        string    `json:"type"`
++	TitleID     string    `json:"title_id,omitempty"`
++	SizeBytes   int64     `json:"size_bytes"`
++	CompletedAt time.Time `json:"completed_at"`
++}
++
++// GET /webui/retained
++//
++// Finished uploads whose files GODsend kept, so the job queue knows which
++// completed jobs can offer "Retry upload". Only names and sizes are returned;
++// where the files sit on the server is not the browser's business.
++func (d *Deps) handleWebUIRetained(w stdhttp.ResponseWriter, r *stdhttp.Request) {
++	if r.Method != stdhttp.MethodGet {
++		jsonError(w, stdhttp.StatusMethodNotAllowed, "GET required")
++		return
++	}
++	views := []retainedUploadView{}
++	if d.FTP != nil && d.App != nil {
++		for _, record := range d.FTP.ListCompletedUploads() {
++			views = append(views, retainedUploadView{
++				Game: record.Job.GameName, Type: record.Job.Type, TitleID: record.Job.TitleID,
++				SizeBytes: record.SizeBytes, CompletedAt: record.CompletedAt,
++			})
++		}
++	}
++	w.Header().Set("Content-Type", "application/json")
++	json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "uploads": views})
++}
++
++// POST /webui/retry-upload  { "game": "...", "ip": "optional console address" }
++//
++// Sends a finished upload to the console again from the files GODsend kept,
++// without downloading or converting anything. Progress and the result show in
++// the job queue like any other transfer.
++func (d *Deps) handleWebUIRetryUpload(w stdhttp.ResponseWriter, r *stdhttp.Request) {
++	if r.Method != stdhttp.MethodPost {
++		jsonError(w, stdhttp.StatusMethodNotAllowed, "POST required")
++		return
++	}
++	if d.FTP == nil || d.App == nil {
++		jsonError(w, 500, "server is not fully configured")
++		return
++	}
++	var req struct {
++		Game string `json:"game"`
++		IP   string `json:"ip"`
++	}
++	if err := json.NewDecoder(stdhttp.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil || strings.TrimSpace(req.Game) == "" {
++		jsonError(w, stdhttp.StatusBadRequest, "game is required")
++		return
++	}
++	if req.IP != "" && net.ParseIP(req.IP) == nil {
++		jsonError(w, stdhttp.StatusBadRequest, "ip must be a valid address")
++		return
++	}
++	if err := d.FTP.ResendCompletedUpload(req.Game, req.IP); err != nil {
++		jsonError(w, stdhttp.StatusNotFound, err.Error())
++		return
++	}
++	w.Header().Set("Content-Type", "application/json")
++	json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "status": "resending"})
++}
+diff --git a/integration/webui_retry_test.go b/integration/webui_retry_test.go
+new file mode 100644
+index 0000000..0f52886
+--- /dev/null
++++ b/integration/webui_retry_test.go
+@@ -0,0 +1,57 @@
++package http
++
++import (
++	stdhttp "net/http"
++	"net/http/httptest"
++	"os"
++	"strings"
++	"testing"
++
++	"godsend/app"
++	"godsend/infrastructure/ftp"
++)
++
++func TestRetryUploadRejectsBadInput(t *testing.T) {
++	d := &Deps{App: &app.App{ToolsDir: t.TempDir()}, FTP: &ftp.Service{}}
++	d.FTP.App = d.App
++	for _, body := range []string{`{}`, `{"game":""}`, `{"game":"G","ip":"nope"}`, `not json`} {
++		rec := httptest.NewRecorder()
++		d.handleWebUIRetryUpload(rec, httptest.NewRequest(stdhttp.MethodPost, "/webui/retry-upload", strings.NewReader(body)))
++		if rec.Code != stdhttp.StatusBadRequest {
++			t.Errorf("%s: status %d, want 400", body, rec.Code)
++		}
++	}
++	rec := httptest.NewRecorder()
++	d.handleWebUIRetryUpload(rec, httptest.NewRequest(stdhttp.MethodPost, "/webui/retry-upload", strings.NewReader(`{"game":"Nothing kept"}`)))
++	if rec.Code != stdhttp.StatusNotFound {
++		t.Errorf("unknown game: status %d, want 404", rec.Code)
++	}
++}
++
++func TestRetainedListsKeptUploadsWithoutPaths(t *testing.T) {
++	t.Setenv("GODSEND_RETAIN_GB", "")
++	d := &Deps{App: &app.App{ToolsDir: t.TempDir()}, FTP: &ftp.Service{}}
++	d.FTP.App = d.App
++	src := d.App.ToolsDir + "/Temp/x"
++	if err := mkdirWithFile(src); err != nil {
++		t.Fatal(err)
++	}
++	d.FTP.CompleteTransfer(ftp.PendingFTPJob{GameName: "Halo 3", Type: "god", SourceDir: src, TitleID: "4D5307E6"})
++
++	rec := httptest.NewRecorder()
++	d.handleWebUIRetained(rec, httptest.NewRequest(stdhttp.MethodGet, "/webui/retained", nil))
++	body := rec.Body.String()
++	if !strings.Contains(body, `"game":"Halo 3"`) || !strings.Contains(body, `"title_id":"4D5307E6"`) {
++		t.Errorf("kept upload not listed: %s", body)
++	}
++	if strings.Contains(body, d.App.ToolsDir) || strings.Contains(body, "source_dir") {
++		t.Errorf("server paths leaked to the browser: %s", body)
++	}
++}
++
++func mkdirWithFile(dir string) error {
++	if err := os.MkdirAll(dir, 0755); err != nil {
++		return err
++	}
++	return os.WriteFile(dir+"/f", []byte("data"), 0644)
++}
 diff --git a/integration/webui_settings.go b/integration/webui_settings.go
 new file mode 100644
 index 0000000..62b912e
@@ -2181,10 +2324,10 @@ index 0000000..e0a18f8
 +	}
 +}
 diff --git a/scripts/integrate.mjs b/scripts/integrate.mjs
-index 47d60ee..e55517d 100644
+index 47d60ee..37d8faa 100644
 --- a/scripts/integrate.mjs
 +++ b/scripts/integrate.mjs
-@@ -45,6 +45,12 @@ try {
+@@ -45,6 +45,14 @@ try {
      '\tmux.HandleFunc("/webui/import-iso", d.wrap(d.handleWebUIImportISO))\n',
      '\tmux.HandleFunc("/webui/queue/state", d.wrap(d.handleWebUIQueueState))\n',
      '\tmux.HandleFunc("/webui/queue/action", d.wrap(d.handleWebUIQueueAction))\n',
@@ -2194,19 +2337,21 @@ index 47d60ee..e55517d 100644
 +    '\tmux.HandleFunc("/webui/xbox/content", d.wrap(d.handleWebUIXboxContent))\n',
 +    '\tmux.HandleFunc("/webui/xbox/content/refresh", d.wrap(d.handleWebUIXboxContentRefresh))\n',
 +    '\tmux.HandleFunc("/webui/xbox/discover", d.wrap(d.handleWebUIXboxDiscover))\n',
++    '\tmux.HandleFunc("/webui/retained", d.wrap(d.handleWebUIRetained))\n',
++    '\tmux.HandleFunc("/webui/retry-upload", d.wrap(d.handleWebUIRetryUpload))\n',
    ]
    const anchor = '\treturn mux\n'
    const corsMarker = '\t\twebCORS(w, r)\n'
-@@ -62,7 +68,7 @@ try {
+@@ -62,7 +70,7 @@ try {
    await cp(path.join(project, 'integration/serve_webui.go'), path.join(handlers, 'serve_webui.go'))
    await cp(path.join(project, 'integration/serve_webui_test.go'), path.join(handlers, 'serve_webui_test.go'))
    await cp(path.join(project, 'integration/app_webui_events.go'), path.join(upstream, 'src/server/app/webui_events.go'))
 -  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go']) {
-+  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go', 'webui_settings.go', 'webui_aurora_cache.go', 'webui_aurora_cache_test.go', 'webui_xbox_index.go', 'webui_xbox_index_test.go', 'webui_settings_test.go']) {
++  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go', 'webui_settings.go', 'webui_aurora_cache.go', 'webui_aurora_cache_test.go', 'webui_xbox_index.go', 'webui_xbox_index_test.go', 'webui_settings_test.go', 'webui_retry.go', 'webui_retry_test.go']) {
      await cp(path.join(project, 'integration', file), path.join(handlers, file))
    }
    await cp(path.join(project, 'aurora-scripts/ArchiveFallback'), path.join(upstream, 'aurora-scripts-archive-fallback'), { recursive: true, force: true })
-@@ -94,6 +100,27 @@ try {
+@@ -94,6 +102,27 @@ try {
      const preflight = `${corsMarker}\t\tif r.Method == stdhttp.MethodOptions {\n\t\t\tw.WriteHeader(stdhttp.StatusNoContent)\n\t\t\treturn\n\t\t}\n`
      await writeFile(middleware, middlewareSource.replace(corsAnchor, `${corsAnchor}${preflight}`))
    }
@@ -2235,10 +2380,18 @@ index 47d60ee..e55517d 100644
  } catch (error) {
    console.error(error.message)
 diff --git a/src/App.tsx b/src/App.tsx
-index b489b1f..6741384 100644
+index b489b1f..78b7a23 100644
 --- a/src/App.tsx
 +++ b/src/App.tsx
-@@ -8,6 +8,7 @@ import { ContentManager, FtpManager, IsoTools, SaveManager, XboxLibrary } from '
+@@ -1,13 +1,14 @@
+ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+ import {
+   addToWishlist, artworkThumbnailUrl, browse, enqueueGame, getConfig, getDiscInfo, getDrives, getRomSystems, pingXbox, searchArtwork,
+-  ApiError, getUnifiedQueue, removeFtpJob, removeGameJob, setApiBaseUrl, type AuroraGame, type BrowseResult, type DiscInfo, type InstallType, type Job, type ServerConfig, type Source,
++  ApiError, getUnifiedQueue, removeFtpJob, removeGameJob, retryUpload, setApiBaseUrl, type AuroraGame, type BrowseResult, type DiscInfo, type InstallType, type Job, type ServerConfig, type Source,
+ } from './api'
+ import { useI18n, type Translate, type TranslationKey } from './i18n'
+ import { ContentManager, FtpManager, IsoTools, SaveManager, XboxLibrary } from './management'
  import { IsoUpload, WaitingQueue, Wishlist, useScheduler } from './queue'
  import { ServerTools } from './settings-tools'
  import { ServerLogs } from './logs'
@@ -2281,7 +2434,38 @@ index b489b1f..6741384 100644
    const requestedLimit = Number(params.get('limit'))
    return {
      page: requestedPage && validPages.includes(requestedPage) ? requestedPage : 'catalog',
-@@ -134,7 +142,9 @@ function QueueDialog({ game, platform, source, ip, defaultDrive, onClose, onQueu
+@@ -99,19 +107,28 @@ function stateLabel(state: string, t: Translate): string {
+   return key ? t(key) : state
+ }
+ 
+-function Jobs({ jobs, error, onRefresh, onRemoved }: { jobs: Job[]; error: unknown; onRefresh: () => void; onRemoved: () => void }) {
++function Jobs({ jobs, error, onRefresh, onRemoved, xboxIp }: { jobs: Job[]; error: unknown; onRefresh: () => void; onRemoved: () => void; xboxIp: string }) {
+   const { t } = useI18n()
++  const [retrying, setRetrying] = useState<string | null>(null)
++  const [retryError, setRetryError] = useState('')
++  async function retry(job: Job) {
++    setRetrying(job.game); setRetryError('')
++    try { await retryUpload(job.game, isIp(xboxIp) ? xboxIp.trim() : undefined); onRemoved() }
++    catch (cause) { setRetryError(cause instanceof Error ? cause.message : String(cause)) }
++    finally { setRetrying(null) }
++  }
+   return <div className="jobs-list">
+     <div className="section-heading">
+       <div><span className="eyebrow">{t('activity')}</span><h2>{t('jobQueue')}</h2></div>
+       <button className="icon-button" onClick={onRefresh} aria-label={t('refreshQueue')} title={t('refreshQueue')}>↻</button>
+     </div>
+     {Boolean(error) && <p className="inline-error">{message(error, t)}</p>}
++    {retryError && <p className="inline-error">{retryError}</p>}
+     {!Boolean(error) && jobs.length === 0 && <div className="empty-jobs"><span className="empty-mark">○</span><p>{t('noJobs')}</p><small>{t('sentGamesAppearHere')}</small></div>}
+     {jobs.map(job => <article className="job" key={`${job.kind || 'game'}-${job.game}`}>
+       <div className="job-head"><span className={`status-dot ${job.state.toLowerCase()}`} /><strong>{job.game}</strong></div>
+       <div className="job-meta"><span>{job.kind === 'ftp' ? 'FTP' : t('gameJob')} · {stateLabel(job.state, t)}{job.progress !== undefined && ` · ${job.progress}%`}</span><span>{job.message}</span></div>
+-      {['Ready', 'Error', 'Idle'].includes(job.state) && <button className="text-button" onClick={() => { const action = job.kind === 'ftp' && job.removeId !== undefined ? removeFtpJob(job.removeId) : removeGameJob(job.game); void action.then(onRemoved) }}>{t('remove')}</button>}
++      {['Ready', 'Error', 'Idle'].includes(job.state) && <div className="job-actions">{job.retryable && <button className="text-button" disabled={retrying !== null} title={job.keptBytes ? t('retryUploadHint', { size: `${(job.keptBytes / 2 ** 20).toFixed(job.keptBytes > 2 ** 30 ? 0 : 1)} MB` }) : undefined} onClick={() => void retry(job)}>{retrying === job.game ? '…' : t('retryUpload')}</button>}<button className="text-button" onClick={() => { const action = job.kind === 'ftp' && job.removeId !== undefined ? removeFtpJob(job.removeId) : removeGameJob(job.game); void action.then(onRemoved) }}>{t('remove')}</button></div>}
+     </article>)}
+   </div>
+ }
+@@ -134,7 +151,9 @@ function QueueDialog({ game, platform, source, ip, defaultDrive, onClose, onQueu
    const [cover, setCover] = useState<string | null>(null)
    const [busy, setBusy] = useState(false)
    const [error, setError] = useState<unknown>(null)
@@ -2292,7 +2476,7 @@ index b489b1f..6741384 100644
  
    useEffect(() => {
      let active = true
-@@ -158,7 +168,7 @@ function QueueDialog({ game, platform, source, ip, defaultDrive, onClose, onQueu
+@@ -158,7 +177,7 @@ function QueueDialog({ game, platform, source, ip, defaultDrive, onClose, onQueu
      if (!isIp(ip)) { setError(new LocalizedError('ipRequiredBeforeQueue')); return }
      setBusy(true); setError(null)
      try {
@@ -2301,7 +2485,7 @@ index b489b1f..6741384 100644
        if (target === 'wishlist') { await addToWishlist(entry); onWishlisted() }
        else onQueued(await enqueueGame(entry))
      } catch (cause) { setError(cause) }
-@@ -169,9 +179,9 @@ function QueueDialog({ game, platform, source, ip, defaultDrive, onClose, onQueu
+@@ -169,9 +188,9 @@ function QueueDialog({ game, platform, source, ip, defaultDrive, onClose, onQueu
      <section className="modal" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
        <div className="modal-head"><span className="eyebrow">{t('sendToXbox')}</span><button className="icon-button" aria-label={t('close')} onClick={onClose}>×</button></div>
        <h2 id="dialog-title">{game}</h2>
@@ -2313,7 +2497,7 @@ index b489b1f..6741384 100644
        {discInfo && <div className="queue-disc-details"><span className="eyebrow">{t('discInfo')} · {t(discInfo.probed ? 'discInfoExact' : 'discInfoEstimated')}</span><div><span>{t('titleId')}: <strong>{discInfo.title_id || '—'}</strong></span><span>{t('disc', { number: discInfo.disc_number || '?', count: discInfo.disc_count || '?' })}</span><span>{t('recommendedFormat')}: <strong>{discInfo.recommendation?.toUpperCase() || '—'}</strong></span></div></div>}
        <label className="field"><span>{t('destinationDrive')}</span>
          <select value={drive} onChange={event => setDrive(event.target.value)}>
-@@ -199,6 +209,8 @@ export default function App() {
+@@ -199,6 +218,8 @@ export default function App() {
    const [limit, setLimit] = useState(() => readRouteState().limit)
    const [catalog, setCatalog] = useState<BrowseResult>({ games: [] })
    const [romSystems, setRomSystems] = useState<Array<{ id: string; name: string }>>([])
@@ -2322,7 +2506,7 @@ index b489b1f..6741384 100644
    const [catalogState, setCatalogState] = useState<'loading' | 'ready' | 'error'>('loading')
    const [catalogError, setCatalogError] = useState<unknown>(null)
    const [config, setConfig] = useState<ServerConfig | null>(null)
-@@ -304,10 +316,37 @@ export default function App() {
+@@ -304,10 +325,37 @@ export default function App() {
      if (xboxIp) void checkXbox(xboxIp)
    }, [xboxIp, checkXbox])
  
@@ -2360,7 +2544,7 @@ index b489b1f..6741384 100644
      setXboxIp(next)
      setXboxState('idle'); setXboxError(null); setNotice('xboxIpSaved')
    }
-@@ -382,8 +421,8 @@ export default function App() {
+@@ -382,8 +430,8 @@ export default function App() {
          <div className="page-intro"><span className="eyebrow">{t('libraryEyebrow')}</span><h1>{t('chooseNextGame')}</h1><p>{t('exploreAvailable')}</p></div>
          <div className="catalog-layout"><section className="catalog-panel">
            <div className="section-heading"><div><span className="eyebrow">{t('source')}</span><h2>{t('exploreCatalog')}</h2></div><button className="icon-button" onClick={refreshCatalog} title={t('refreshCatalog')} aria-label={t('refreshCatalog')}>↻</button></div>
@@ -2371,15 +2555,31 @@ index b489b1f..6741384 100644
            {source === 'local' && <IsoUpload onUploaded={() => void refreshCatalog()} />}
            <div className="search-row"><label className="search-field"><span aria-hidden="true">⌕</span><input value={search} onChange={event => { setSearch(event.target.value); setLimit(80) }} placeholder={t('searchPlaceholder')} aria-label={t('searchGames')} /></label><span className="result-count">{t(filtered.length === 1 ? 'oneTitle' : 'manyTitles', { count: filtered.length })}</span></div>
            <div className="catalog-results">
+@@ -394,10 +442,10 @@ export default function App() {
+             {catalogState === 'ready' && !catalog.loading && filtered.slice(0, limit).map((game, index) => <button className="game-row" key={`${serverUrl}-${source}-${game}-${index}`} onClick={() => setSelected(game)}><span className="game-index">{String(index + 1).padStart(3, '0')}</span><CatalogCover game={game} source={source} /><span className="game-title">{game}</span><span className="game-action">{t('add')} <span aria-hidden="true">↗</span></span></button>)}
+             {filtered.length > limit && <button className="load-more" onClick={() => setLimit(value => value + 80)}>{t('showMoreTitles', { count: Math.min(80, filtered.length - limit) })}</button>}
+           </div>
+-        </section><aside className="activity-panel"><Jobs jobs={jobs.slice(0, 6)} error={queueError} onRefresh={refreshQueue} onRemoved={() => void refreshQueue()} />{jobs.length > 6 && <button className="view-all" onClick={() => setPage('queue')}>{t('viewAllJobs')}</button>}<div className="info-block"><span className="eyebrow">{t('destination')}</span><strong>{xboxIp || t('xboxNotConfigured')}</strong><small>{xboxIp ? t('defaultDrive', { drive: config?.default_drive || 'Hdd1:' }) : t('configureConsole')}</small><button onClick={() => setPage('settings')}>{t('openConnection')}</button></div></aside></div>
++        </section><aside className="activity-panel"><Jobs jobs={jobs.slice(0, 6)} error={queueError} onRefresh={refreshQueue} onRemoved={() => void refreshQueue()} xboxIp={xboxIp} />{jobs.length > 6 && <button className="view-all" onClick={() => setPage('queue')}>{t('viewAllJobs')}</button>}<div className="info-block"><span className="eyebrow">{t('destination')}</span><strong>{xboxIp || t('xboxNotConfigured')}</strong><small>{xboxIp ? t('defaultDrive', { drive: config?.default_drive || 'Hdd1:' }) : t('configureConsole')}</small><button onClick={() => setPage('settings')}>{t('openConnection')}</button></div></aside></div>
+       </div>}
+ 
+-      {page === 'queue' && <div className="page-content narrow"><div className="page-intro"><span className="eyebrow">{t('processingFtp')}</span><h1>{t('workInProgress')}</h1><p>{t('queueRefreshHint')}</p></div><WaitingQueue scheduler={scheduler} runningJobs={activeJobs} /><section className="full-panel queue-running"><Jobs jobs={jobs} error={queueError} onRefresh={refreshQueue} onRemoved={() => void refreshQueue()} /></section></div>}
++      {page === 'queue' && <div className="page-content narrow"><div className="page-intro"><span className="eyebrow">{t('processingFtp')}</span><h1>{t('workInProgress')}</h1><p>{t('queueRefreshHint')}</p></div><WaitingQueue scheduler={scheduler} runningJobs={activeJobs} /><section className="full-panel queue-running"><Jobs jobs={jobs} error={queueError} onRefresh={refreshQueue} onRemoved={() => void refreshQueue()} xboxIp={xboxIp} /></section></div>}
+ 
+       {page === 'wishlist' && <Wishlist scheduler={scheduler} xboxIp={xboxIp} />}
+ 
 diff --git a/src/api.ts b/src/api.ts
-index 6a89686..236503a 100644
+index 6a89686..63b561e 100644
 --- a/src/api.ts
 +++ b/src/api.ts
-@@ -1,11 +1,11 @@
+@@ -1,11 +1,13 @@
 -export type Source = 'local' | 'minerva' | 'ia' | 'rom'
 +export type Source = 'local' | 'minerva' | 'ia' | 'rom' | 'dlxb'
  export type InstallType = 'god' | 'content' | 'xex'
- export type Job = { game: string; state: string; message: string; kind?: 'game' | 'ftp'; progress?: number; removeId?: number }
+-export type Job = { game: string; state: string; message: string; kind?: 'game' | 'ftp'; progress?: number; removeId?: number }
++// retryable: GODsend kept this finished upload's files, so it can be re-sent
++// without downloading or converting anything again.
++export type Job = { game: string; state: string; message: string; kind?: 'game' | 'ftp'; progress?: number; removeId?: number; retryable?: boolean; keptBytes?: number }
  export type ServerConfig = { default_drive?: string; custom_god_path?: string; custom_xex_path?: string }
  export type BrowseResult = { games: string[]; loading?: { loaded: number; total: number } }
  export type FtpEntry = { name: string; type: 'dir' | 'file'; size?: number }
@@ -2389,7 +2589,7 @@ index 6a89686..236503a 100644
  export type ContentManifest = { title_id: string; game_name?: string; dlcs?: ContentItem[]; title_updates?: ContentItem[] }
  export type SaveProfile = { profile_id: string; profile_name: string; save_count?: number; last_modified?: string }
  export type SaveEntry = { name: string; size: number }
-@@ -81,6 +81,19 @@ export async function getServerLogs(after = 0): Promise<ServerLog[]> {
+@@ -81,6 +83,19 @@ export async function getServerLogs(after = 0): Promise<ServerLog[]> {
  }
  export async function getArtworkSyncConfig(): Promise<ArtworkSyncConfig> { return (await request('/webui/artwork/config')).json() }
  export async function saveArtworkSyncConfig(config: ArtworkSyncConfig): Promise<ArtworkSyncConfig> { return jsonRequest('/webui/artwork/config', config) }
@@ -2409,7 +2609,38 @@ index 6a89686..236503a 100644
  export async function syncAuroraArtwork(ip: string, root: string, titles: Array<{ title_id: string; name: string }>): Promise<number> {
    const data = await jsonRequest<{ queued: number }>('/webui/artwork/sync', { xbox_ip: ip, aurora_root: root, titles })
    return data.queued
-@@ -123,6 +136,21 @@ export async function ftpBatch(ip: string, ops: Array<Record<string, unknown>>,
+@@ -99,10 +114,28 @@ export async function getQueue(): Promise<Job[]> {
+     typeof item?.game === 'string' && typeof item?.state === 'string' && typeof item?.message === 'string') : []
+ }
+ 
++type RetainedUpload = { game: string; type: string; title_id?: string; size_bytes: number; completed_at: string }
++
++/** Finished uploads whose files the server kept for "Retry upload". */
++export async function getRetainedUploads(): Promise<RetainedUpload[]> {
++  const data = await (await request('/webui/retained')).json() as { uploads?: RetainedUpload[] }
++  return Array.isArray(data.uploads) ? data.uploads : []
++}
++
++/** Send a finished upload to the console again from the kept files. */
++export async function retryUpload(game: string, ip?: string): Promise<void> {
++  await jsonRequest('/webui/retry-upload', { game, ip: ip || '' })
++}
++
+ export async function getUnifiedQueue(): Promise<Job[]> {
+-  const [gameJobs, ftpJobs] = await Promise.all([getQueue(), getFtpJobs()])
++  const [gameJobs, ftpJobs, retained] = await Promise.all([
++    getQueue(), getFtpJobs(),
++    // Older servers have no such endpoint; the queue still works without it.
++    getRetainedUploads().catch(() => [] as RetainedUpload[]),
++  ])
++  const kept = new Map(retained.map(item => [item.game, item.size_bytes]))
+   return [
+-    ...gameJobs.map(job => ({ ...job, kind: 'game' as const })),
++    ...gameJobs.map(job => ({ ...job, kind: 'game' as const, retryable: kept.has(job.game), keptBytes: kept.get(job.game) })),
+     ...ftpJobs.map(job => ({
+       game: job.name,
+       state: job.state,
+@@ -123,6 +156,21 @@ export async function ftpBatch(ip: string, ops: Array<Record<string, unknown>>,
    return Array.isArray(data.results) ? data.results : []
  }
  
@@ -2431,7 +2662,7 @@ index 6a89686..236503a 100644
  export async function uploadBrowserFiles(ip: string, remotePath: string, files: File[]): Promise<void> {
    const body = new FormData()
    body.set('ip', ip)
-@@ -198,15 +226,49 @@ function sqlQuery(db: import('sql.js').Database, sql: string): Array<Record<stri
+@@ -198,15 +246,49 @@ function sqlQuery(db: import('sql.js').Database, sql: string): Array<Record<stri
    return rows
  }
  
@@ -2489,7 +2720,7 @@ index 6a89686..236503a 100644
    const [{ default: initSqlJs }, wasm] = await Promise.all([import('sql.js'), import('sql.js/dist/sql-wasm.wasm?url')])
    const SQL = await initSqlJs({ locateFile: () => wasm.default })
    const contentDb = new SQL.Database(fromBase64(contentResult.data))
-@@ -246,16 +308,35 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
+@@ -246,16 +328,35 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
          probes.push({ scanId, drive, expected: `/${drive}/${segments.join('/')}`.replace(/\/+$/, ''), resultIndex })
        }
      }
@@ -2532,7 +2763,7 @@ index 6a89686..236503a 100644
        const id = Number(row.Id); const titleId = (Number(row.TitleId) >>> 0).toString(16).toUpperCase().padStart(8, '0')
        return {
          contentId: id, titleId, name: String(row.TitleName || titleId), description: String(row.Description || ''),
-@@ -265,6 +346,14 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
+@@ -265,6 +366,14 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
          sourceDrive: driveByScanId.get(Number(row.ScanPathId)) || '', gameDataDir: `${titleId}_${id.toString(16).toUpperCase().padStart(8, '0')}`,
        }
      })
@@ -2547,7 +2778,7 @@ index 6a89686..236503a 100644
    } finally { contentDb.close(); settingsDb.close() }
  }
  
-@@ -426,6 +515,7 @@ export async function queueGame(args: {
+@@ -426,6 +535,7 @@ export async function queueGame(args: {
    }))).json()
    if (result.error) throw new Error(result.error)
    if (result.status === 'local_unavailable') throw new ApiError('localUnavailable')
@@ -2555,7 +2786,7 @@ index 6a89686..236503a 100644
    return result.status || 'triggered'
  }
  
-@@ -523,6 +613,50 @@ export async function removeFtpJob(id: number): Promise<void> { await request(qu
+@@ -523,6 +633,50 @@ export async function removeFtpJob(id: number): Promise<void> { await request(qu
  export async function getContent(titleId: string, gameName: string, xboxIp: string, drive: string): Promise<ContentManifest> {
    return (await request(query('/content/discover', { title_id: titleId, game_name: gameName, xbox_ip: xboxIp, drive }))).json()
  }
@@ -2665,10 +2896,10 @@ index 0000000..6a30313
 +  return (settings && settings.aurora_root) || (artwork && artwork.aurora_root) || ''
 +}
 diff --git a/src/i18n.tsx b/src/i18n.tsx
-index 1e33419..60667e8 100644
+index 1e33419..b00936b 100644
 --- a/src/i18n.tsx
 +++ b/src/i18n.tsx
-@@ -10,7 +10,27 @@ const en = {
+@@ -10,7 +10,29 @@ const en = {
    brandDescriptor: 'WEB CONSOLE',
    catalog: 'Catalog',
    queue: 'Queue',
@@ -2693,11 +2924,13 @@ index 1e33419..60667e8 100644
 +  iaSaved: 'Internet Archive credentials saved. They apply to the next download.',
 +  iaCleared: 'Internet Archive credentials cleared.',
 +  iaNothingToSave: 'Type a value first. Fields left empty keep what is already stored.',
++  retryUpload: 'Retry upload',
++  retryUploadHint: 'Send the kept files to the Xbox again ({size}) without downloading anything.',
 +  saveSolver: 'Save solver',
    server: 'SERVER',
    serverConnected: 'GODsend connected',
    noConnection: 'Disconnected',
-@@ -83,7 +103,7 @@ const en = {
+@@ -83,7 +105,7 @@ const en = {
    destination: 'DESTINATION',
    defaultDrive: 'Default drive: {drive}',
    configureConsole: 'Set your console address to send games.',
@@ -2706,7 +2939,7 @@ index 1e33419..60667e8 100644
    processingFtp: 'PROCESSING / FTP',
    workInProgress: 'Work in progress.',
    queueRefreshHint: 'The queue refreshes every five seconds.',
-@@ -105,11 +125,15 @@ const en = {
+@@ -105,11 +127,15 @@ const en = {
    sourceMinerva: 'Minerva',
    sourceIa: 'Internet Archive',
    sourceRom: 'Retro ROMs',
@@ -2722,7 +2955,7 @@ index 1e33419..60667e8 100644
    platformXbox360: 'Xbox 360',
    platformXbox: 'Original Xbox',
    platformXbla: 'XBLA',
-@@ -199,6 +223,14 @@ const en = {
+@@ -199,6 +225,14 @@ const en = {
    xboxLibraryDescription: 'Read Aurora’s game database over FTP, inspect title metadata, and move a game to another drive.',
    auroraRoot: 'Aurora root path',
    loadingLibrary: 'Loading Aurora library…',
@@ -2737,7 +2970,7 @@ index 1e33419..60667e8 100644
    chooseLocalFolder: 'Choose local folder',
    refreshLibrary: 'Load / refresh library',
    syncLibraryArtwork: 'Sync artwork for library',
-@@ -346,7 +378,27 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -346,7 +380,29 @@ const ptBr: Record<keyof typeof en, string> = {
    brandDescriptor: 'CONSOLE WEB',
    catalog: 'Catálogo',
    queue: 'Fila',
@@ -2762,11 +2995,13 @@ index 1e33419..60667e8 100644
 +  iaSaved: 'Credenciais do Internet Archive salvas. Valem a partir do próximo download.',
 +  iaCleared: 'Credenciais do Internet Archive removidas.',
 +  iaNothingToSave: 'Digite um valor primeiro. Campos vazios mantêm o que já está salvo.',
++  retryUpload: 'Reenviar',
++  retryUploadHint: 'Enviar os arquivos guardados ao Xbox de novo ({size}) sem baixar nada.',
 +  saveSolver: 'Salvar solucionador',
    server: 'SERVIDOR',
    serverConnected: 'GODsend conectado',
    noConnection: 'Sem conexão',
-@@ -419,7 +471,7 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -419,7 +475,7 @@ const ptBr: Record<keyof typeof en, string> = {
    destination: 'DESTINO',
    defaultDrive: 'Unidade padrão: {drive}',
    configureConsole: 'Configure o endereço do console para enviar jogos.',
@@ -2775,7 +3010,7 @@ index 1e33419..60667e8 100644
    processingFtp: 'PROCESSAMENTO / FTP',
    workInProgress: 'Trabalhos em andamento.',
    queueRefreshHint: 'A fila é atualizada a cada cinco segundos.',
-@@ -441,11 +493,15 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -441,11 +497,15 @@ const ptBr: Record<keyof typeof en, string> = {
    sourceMinerva: 'Minerva',
    sourceIa: 'Internet Archive',
    sourceRom: 'ROMs retrô',
@@ -2791,7 +3026,7 @@ index 1e33419..60667e8 100644
    platformXbox360: 'Xbox 360',
    platformXbox: 'Xbox original',
    platformXbla: 'XBLA',
-@@ -535,6 +591,14 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -535,6 +595,14 @@ const ptBr: Record<keyof typeof en, string> = {
    xboxLibraryDescription: 'Leia o banco de jogos do Aurora por FTP, consulte os dados e mova jogos para outra unidade.',
    auroraRoot: 'Caminho raiz do Aurora',
    loadingLibrary: 'Carregando biblioteca Aurora…',
@@ -3179,3 +3414,16 @@ index 31d9f15..02165aa 100644
      <section className="settings-panel ftp-test-panel">
        <div className="section-heading"><div><span className="eyebrow">XBOX FTP</span><h2>{t('ftpCredentialTest')}</h2></div></div>
        <p>{t('ftpCredentialTestHint')}</p>
+diff --git a/src/styles.css b/src/styles.css
+index f9c8041..f05da16 100644
+--- a/src/styles.css
++++ b/src/styles.css
+@@ -28,7 +28,7 @@ button,input,select{color:inherit}
+ .settings-panel{padding-bottom:27px}.settings-panel>.section-heading{border-bottom:1px solid var(--line)}.settings-panel>p{color:var(--muted);font-size:12px;line-height:1.6;margin:20px 24px}.settings-form{display:flex;align-items:end;gap:12px;padding:0 24px}.field{display:grid;gap:8px}.settings-form .field{flex:1}.field input,.field select{width:100%;font-size:13px}.button{border:1px solid transparent;border-radius:3px;min-height:40px;padding:0 17px;font-size:12px;font-weight:700}.button.primary{background:var(--lime);color:#172215}.button.primary:hover{background:#b8e681}.button.secondary{border-color:#516260;background:transparent;color:var(--text)}.button.secondary:hover{border-color:var(--lime);color:var(--lime)}.connection-message{color:var(--amber)!important}.connection-message.success{color:var(--lime)!important}.settings-note{border-top:1px solid var(--line);margin:28px 24px 0;padding-top:20px;display:grid;gap:6px}.settings-note strong{font-family:Consolas,monospace;font-size:13px;overflow-wrap:anywhere}.settings-note small{color:var(--muted);font-size:11px}.server-settings{border-top:1px solid var(--line);margin:28px 24px 0;padding-top:20px}.server-settings h2{font-family:"Arial Narrow",Impact,sans-serif;font-size:22px;line-height:1;margin:7px 0 10px}.server-settings p{color:var(--muted);font-size:12px;line-height:1.6;margin:0 0 18px}.server-settings .settings-form{padding:0}.server-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:12px 0 0}.server-actions small{color:var(--muted);font-size:11px}.text-button{background:none;border:0;color:var(--lime);font-size:11px;font-weight:700;padding:4px 0}
+ .modal-backdrop{position:fixed;inset:0;z-index:20;background:#03080aca;display:grid;place-items:center;padding:16px}.modal{width:min(100%,470px);background:#1b2729;border:1px solid #597063;box-shadow:0 28px 80px #0009;padding:25px}.modal-head{display:flex;align-items:center;justify-content:space-between}.modal h2{font-family:"Arial Narrow",Impact,sans-serif;font-size:28px;line-height:1.2;margin:16px 0 6px}.modal-subtitle{color:var(--muted);font-size:12px;margin:0 0 25px}.modal .field{margin-bottom:18px}.method-field{display:flex;gap:8px;border:0;padding:0;margin:0 0 15px;flex-wrap:wrap}.method-field legend{padding:0;margin:0 0 10px}.method{border:1px solid #445555;padding:10px 16px;font-size:11px;font-weight:700;color:#adbfbb;cursor:pointer}.method.active{border-color:var(--lime);background:#293c2b;color:var(--lime)}.method input{position:absolute;opacity:0;width:1px;height:1px}.method:focus-within{outline:2px solid var(--lime);outline-offset:2px}.hint{font-size:11px;line-height:1.5;color:var(--amber);margin:0 0 12px}.modal .inline-error{margin:0 0 12px}.modal-actions{display:flex;justify-content:flex-end;gap:9px;margin-top:24px}
+ .tool-page{max-width:1320px}.tool-panel{border:1px solid var(--line);background:var(--panel);min-width:0}.tool-toolbar{padding:14px 18px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:16px}.breadcrumbs{display:flex;align-items:center;gap:2px;min-width:0;overflow:auto;font-family:Consolas,monospace;font-size:11px}.breadcrumbs button{border:0;background:none;color:var(--muted);padding:4px 2px;white-space:nowrap}.breadcrumbs button:hover{color:var(--lime)}.tool-actions{padding:16px 18px;display:flex;gap:10px;align-items:end;border-bottom:1px solid var(--line)}.compact-field{display:grid;gap:6px;min-width:140px}.compact-field.grow{flex:1}.compact-field span{font-size:10px;font-weight:700;letter-spacing:.05em;color:#a5b8b2}.compact-field input{background:#0f191c;border:1px solid #425254;border-radius:3px;padding:9px 10px;min-height:38px;width:100%;font-size:12px}.tool-hint{margin:0;padding:10px 18px;border-bottom:1px solid var(--line);color:var(--muted);font-size:11px;line-height:1.5}.selection-bar{display:flex;align-items:center;gap:16px;padding:9px 18px;background:#1e302a;border-bottom:1px solid #425b4b;color:#c7d8c8;font-size:11px}.selection-bar .text-button{margin-left:auto}.selection-bar .text-button+.text-button{margin-left:0}.file-table{padding:0 18px 16px}.file-row{display:grid;grid-template-columns:26px minmax(190px,1fr) 90px 100px;align-items:center;gap:10px;min-height:43px;border-bottom:1px solid #29393d;font-size:12px}.file-head{color:var(--muted);font-family:Consolas,monospace;font-size:10px;letter-spacing:.08em;min-height:34px}.file-name{border:0;background:transparent;color:var(--text);text-align:left;padding:5px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.file-name.dir{color:var(--lime);font-weight:700}.empty-table{padding:28px 20px;color:var(--muted);font-size:12px;text-align:center}.panel-message{border:1px solid var(--line);background:var(--panel);min-height:180px}.transfer-panel{margin-top:20px}.transfer-row{display:grid;grid-template-columns:12px minmax(0,1fr) auto auto;gap:10px;align-items:center;padding:13px 20px;border-top:1px solid #29393d;font-size:12px}.transfer-row strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.transfer-row>span:not(.status-dot){color:var(--muted);font-size:11px}.query-panel{padding:22px 0}.query-panel .settings-form{align-items:end}.stacked-panels{display:grid;gap:20px;margin-top:20px}.content-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 20px;border-top:1px solid #29393d}.content-row>div:first-child{display:grid;gap:5px;min-width:0}.content-row strong{font-size:12px}.content-row small{color:var(--muted);font-size:11px}.content-actions{display:flex;align-items:center;gap:7px;flex:none}.tag{border:1px solid #687457;color:#cad0aa;padding:3px 5px;font-size:9px;font-family:Consolas,monospace;text-transform:uppercase}.ready-tag{border-color:#526b3a;color:var(--lime)}.two-panel{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px;margin-top:20px}.profile-row{width:100%;display:grid;gap:4px;text-align:left;border:0;border-top:1px solid #29393d;background:transparent;padding:14px 20px;color:var(--text)}.profile-row:hover,.profile-row.selected{background:#1e302a}.profile-row strong{font-size:12px}.profile-row small,.save-row span{color:var(--muted);font-size:11px}.save-row{display:flex;justify-content:space-between;gap:15px;padding:13px 20px;border-top:1px solid #29393d;font-size:12px}.destructive{color:var(--red);margin:12px 20px}.iso-form{flex-wrap:wrap}.iso-form .field{min-width:240px}.disc-info{margin:24px;border-top:1px solid var(--line);padding-top:18px;display:grid;gap:6px;font-size:12px}.disc-info strong{font-size:15px}.disc-info span:not(.eyebrow),.disc-info small{color:var(--muted);font-family:Consolas,monospace;font-size:11px}
+-.visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.library-controls{padding:16px;display:flex;align-items:end;gap:12px}.library-search{height:39px;max-width:330px;flex:1}.library-list{margin-top:16px}.library-list-head,.library-game{display:grid;grid-template-columns:minmax(250px,1.5fr) 110px 90px minmax(220px,1fr) auto;align-items:center;gap:16px;padding:12px 18px}.library-list-head{color:var(--muted);font:700 10px Consolas,monospace;letter-spacing:.08em;border-bottom:1px solid var(--line)}.library-game{min-height:76px;border-bottom:1px solid #29393d;font-size:12px}.library-game-title{display:flex;align-items:center;gap:12px;min-width:0}.game-cover-placeholder{display:grid;place-items:center;width:42px;height:52px;flex:none;border:1px solid #425254;background:linear-gradient(145deg,#283b35,#10191b);font-family:Impact,sans-serif;font-size:20px;color:var(--lime)}.library-game-title>div{display:grid;gap:5px;min-width:0}.library-game-title strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.library-game-title small{color:var(--muted);font-size:10px;line-height:1.4}.library-game code{font:11px Consolas,monospace;color:#a9b9b3}.move-controls{display:flex;align-items:center;gap:7px}.move-controls select{min-width:0;flex:1;height:36px;background:#0f191c;border:1px solid #425254;border-radius:3px;padding:0 7px;font-size:11px}.move-controls .button{min-height:36px;padding:0 10px}.job .text-button{margin:7px 16px 0 0}
++.visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.library-controls{padding:16px;display:flex;align-items:end;gap:12px}.library-search{height:39px;max-width:330px;flex:1}.library-list{margin-top:16px}.library-list-head,.library-game{display:grid;grid-template-columns:minmax(250px,1.5fr) 110px 90px minmax(220px,1fr) auto;align-items:center;gap:16px;padding:12px 18px}.library-list-head{color:var(--muted);font:700 10px Consolas,monospace;letter-spacing:.08em;border-bottom:1px solid var(--line)}.library-game{min-height:76px;border-bottom:1px solid #29393d;font-size:12px}.library-game-title{display:flex;align-items:center;gap:12px;min-width:0}.game-cover-placeholder{display:grid;place-items:center;width:42px;height:52px;flex:none;border:1px solid #425254;background:linear-gradient(145deg,#283b35,#10191b);font-family:Impact,sans-serif;font-size:20px;color:var(--lime)}.library-game-title>div{display:grid;gap:5px;min-width:0}.library-game-title strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.library-game-title small{color:var(--muted);font-size:10px;line-height:1.4}.library-game code{font:11px Consolas,monospace;color:#a9b9b3}.move-controls{display:flex;align-items:center;gap:7px}.move-controls select{min-width:0;flex:1;height:36px;background:#0f191c;border:1px solid #425254;border-radius:3px;padding:0 7px;font-size:11px}.move-controls .button{min-height:36px;padding:0 10px}.job .text-button{margin:7px 16px 0 0}.job-actions{display:flex;flex-wrap:wrap}
+ .save-copy-controls{display:grid;grid-template-columns:minmax(150px,1fr) auto auto;align-items:end;gap:12px;padding:14px 20px;border-top:1px solid #29393d}.check-field{display:flex;align-items:center;gap:7px;min-height:40px;color:var(--muted);font-size:10px;line-height:1.4}.check-field input{accent-color:var(--lime)}
+ @media(max-width:1050px){.catalog-layout{grid-template-columns:minmax(0,1fr)}.activity-panel{display:grid;grid-template-columns:minmax(0,1fr) 220px}.activity-panel .info-block{border-top:0;border-left:1px solid var(--line)}.view-all{grid-column:1/-1}}
+ @media(max-width:700px){.app-shell{display:block}.rail{position:sticky;inset:auto;top:0;width:auto;height:auto;z-index:5;min-height:0;padding:10px 15px;display:flex;flex-direction:row;align-items:center;justify-content:space-between;border-right:0;border-bottom:1px solid var(--line)}.main-content{min-height:0;margin-left:0}.brand-symbol{font-size:28px;width:28px}.brand-copy strong{font-size:17px}.brand-copy small{font-size:7px}.rail-rule,.rail-bottom{display:none}.rail nav{display:flex;gap:2px}.nav-item{font-size:0;gap:0;padding:10px}.nav-glyph{font-size:19px}.nav-count{font-size:9px;margin-left:3px}.topbar{height:44px;padding:0 20px}.language-control{margin-right:0}.language-control span,.server-label{display:none}.page-content{padding:31px 20px 40px}.page-intro{margin-bottom:27px}.page-intro h1{font-size:39px}.catalog-panel{min-height:490px}.section-heading{padding:19px 16px}.tab-row{padding:0 12px;gap:13px}.platform-row{padding:15px 16px 0}.search-row{padding:17px 16px 12px}.catalog-results{padding:0 16px 18px}.game-row{gap:8px}.game-index{width:23px}.game-action{font-size:0;opacity:1}.game-action span{font-size:17px}.activity-panel{display:block}.activity-panel .info-block{border-left:0;border-top:1px solid var(--line)}.settings-form{display:grid;padding:0 16px}.settings-panel>p{margin:18px 16px}.settings-note{margin:24px 16px 0}.server-alert{margin:15px 20px 0}}
