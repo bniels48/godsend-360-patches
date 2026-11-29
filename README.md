@@ -328,6 +328,30 @@ failed is left alone.
 
 ---
 
+### 17. Every title update Aurora knows about
+
+The title updates panel only showed the one file in `000B0000`, and every
+Minecraft update has the same file name (`tu00000001_00000000`), so it was
+labelled "Title Update v1" whichever version it was.
+
+Aurora records every update it has seen in its `content.db` (`TitleUpdates`,
+with the real version, its size and where its backup lives) and which one is
+selected in `settings.db` (`ActiveTitleUpdates`). GODsend already keeps a
+shared copy of both for the Xbox Library page, so the panel now reads them
+too:
+
+- the installed file is matched to Aurora's entry by name and size and gets
+  its real name and version;
+- every other update Aurora has is listed below it, tagged "In Aurora cache"
+  or "No Aurora backup", with no install, move or delete buttons;
+- "Re-check console" re-reads Aurora's databases as well.
+
+It is read only. Switching updates is still done in Aurora.
+
+→ `webui-console.patch`
+
+---
+
 ## Install
 
 ```sh

@@ -2800,10 +2800,10 @@ index b489b1f..78b7a23 100644
        {page === 'wishlist' && <Wishlist scheduler={scheduler} xboxIp={xboxIp} />}
  
 diff --git a/src/api.ts b/src/api.ts
-index 6a89686..0dcd8e0 100644
+index 6a89686..b8f927f 100644
 --- a/src/api.ts
 +++ b/src/api.ts
-@@ -1,11 +1,13 @@
+@@ -1,11 +1,17 @@
 -export type Source = 'local' | 'minerva' | 'ia' | 'rom'
 +export type Source = 'local' | 'minerva' | 'ia' | 'rom' | 'dlxb'
  export type InstallType = 'god' | 'content' | 'xex'
@@ -2816,11 +2816,15 @@ index 6a89686..0dcd8e0 100644
  export type FtpEntry = { name: string; type: 'dir' | 'file'; size?: number }
  export type FtpJob = { id: number; name: string; state: string; progress?: number; detail?: string; speed?: string; error?: string }
 -export type ContentItem = { title_id: string; content_type: string; display_name: string; file_name: string; size?: number; version?: number; source: string; source_url?: string; installed: boolean; active: boolean; drive?: string }
-+export type ContentItem = { title_id: string; content_type: string; display_name: string; description?: string; file_name: string; size?: number; version?: number; source: string; source_url?: string; installed: boolean; active: boolean; drive?: string }
++export type ContentItem = { title_id: string; content_type: string; display_name: string; description?: string; file_name: string; size?: number; version?: number; source: string; source_url?: string; installed: boolean; active: boolean; drive?: string
++  /** Aurora has a backup of this update it can switch back to. */
++  aurora_cached?: boolean
++  /** Known only from Aurora's database: not the file in 000B0000 right now. */
++  aurora_only?: boolean }
  export type ContentManifest = { title_id: string; game_name?: string; dlcs?: ContentItem[]; title_updates?: ContentItem[] }
  export type SaveProfile = { profile_id: string; profile_name: string; save_count?: number; last_modified?: string }
  export type SaveEntry = { name: string; size: number }
-@@ -81,6 +83,21 @@ export async function getServerLogs(after = 0): Promise<ServerLog[]> {
+@@ -81,6 +87,21 @@ export async function getServerLogs(after = 0): Promise<ServerLog[]> {
  }
  export async function getArtworkSyncConfig(): Promise<ArtworkSyncConfig> { return (await request('/webui/artwork/config')).json() }
  export async function saveArtworkSyncConfig(config: ArtworkSyncConfig): Promise<ArtworkSyncConfig> { return jsonRequest('/webui/artwork/config', config) }
@@ -2842,7 +2846,7 @@ index 6a89686..0dcd8e0 100644
  export async function syncAuroraArtwork(ip: string, root: string, titles: Array<{ title_id: string; name: string }>): Promise<number> {
    const data = await jsonRequest<{ queued: number }>('/webui/artwork/sync', { xbox_ip: ip, aurora_root: root, titles })
    return data.queued
-@@ -99,10 +116,28 @@ export async function getQueue(): Promise<Job[]> {
+@@ -99,10 +120,28 @@ export async function getQueue(): Promise<Job[]> {
      typeof item?.game === 'string' && typeof item?.state === 'string' && typeof item?.message === 'string') : []
  }
  
@@ -2873,7 +2877,7 @@ index 6a89686..0dcd8e0 100644
      ...ftpJobs.map(job => ({
        game: job.name,
        state: job.state,
-@@ -123,6 +158,21 @@ export async function ftpBatch(ip: string, ops: Array<Record<string, unknown>>,
+@@ -123,6 +162,21 @@ export async function ftpBatch(ip: string, ops: Array<Record<string, unknown>>,
    return Array.isArray(data.results) ? data.results : []
  }
  
@@ -2895,7 +2899,7 @@ index 6a89686..0dcd8e0 100644
  export async function uploadBrowserFiles(ip: string, remotePath: string, files: File[]): Promise<void> {
    const body = new FormData()
    body.set('ip', ip)
-@@ -198,15 +248,49 @@ function sqlQuery(db: import('sql.js').Database, sql: string): Array<Record<stri
+@@ -198,15 +252,49 @@ function sqlQuery(db: import('sql.js').Database, sql: string): Array<Record<stri
    return rows
  }
  
@@ -2953,7 +2957,7 @@ index 6a89686..0dcd8e0 100644
    const [{ default: initSqlJs }, wasm] = await Promise.all([import('sql.js'), import('sql.js/dist/sql-wasm.wasm?url')])
    const SQL = await initSqlJs({ locateFile: () => wasm.default })
    const contentDb = new SQL.Database(fromBase64(contentResult.data))
-@@ -246,16 +330,35 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
+@@ -246,16 +334,35 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
          probes.push({ scanId, drive, expected: `/${drive}/${segments.join('/')}`.replace(/\/+$/, ''), resultIndex })
        }
      }
@@ -2996,7 +3000,7 @@ index 6a89686..0dcd8e0 100644
        const id = Number(row.Id); const titleId = (Number(row.TitleId) >>> 0).toString(16).toUpperCase().padStart(8, '0')
        return {
          contentId: id, titleId, name: String(row.TitleName || titleId), description: String(row.Description || ''),
-@@ -265,6 +368,14 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
+@@ -265,9 +372,80 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
          sourceDrive: driveByScanId.get(Number(row.ScanPathId)) || '', gameDataDir: `${titleId}_${id.toString(16).toUpperCase().padStart(8, '0')}`,
        }
      })
@@ -3011,7 +3015,73 @@ index 6a89686..0dcd8e0 100644
    } finally { contentDb.close(); settingsDb.close() }
  }
  
-@@ -426,6 +537,7 @@ export async function queueGame(args: {
++/**
++ * A title update Aurora knows about for one game, from its own database.
++ *
++ * Aurora keeps every update it has seen in content.db and a backup copy of
++ * each under Data/TitleUpdates, so this lists the ones it can switch between,
++ * not just the one sitting in 000B0000 right now.
++ */
++export type AuroraTitleUpdate = {
++  id: number
++  titleId: string
++  displayName: string
++  fileName: string
++  version: number
++  baseVersion: number
++  hash: string
++  /** Aurora's own size string, e.g. "1.3 GB". */
++  sizeText: string
++  /** Aurora has a backup copy it can restore. */
++  cached: boolean
++  /** Aurora's selected update for this game (ActiveTitleUpdates). */
++  active: boolean
++}
++
++/**
++ * Read a title's updates from the server's copy of Aurora's databases.
++ *
++ * By default this reuses whatever copy the server already has (it is shared
++ * with the Xbox Library page), so it costs no FTP. maxAgeSeconds 0 asks the
++ * server to re-read the databases; a busy console gets the cached copy back.
++ */
++export async function loadAuroraTitleUpdates(ip: string, root: string, titleId: string, maxAgeSeconds = 24 * 60 * 60): Promise<AuroraTitleUpdate[]> {
++  const id = Number.parseInt(titleId, 16)
++  if (!/^[0-9A-F]{8}$/i.test(titleId) || !Number.isFinite(id)) return []
++  const base = root.replace(/\\/g, '/').replace(/\/+$/, '')
++  const query = new URLSearchParams({ ip, root: base, max_age: String(maxAgeSeconds) })
++  const cache = await jsonRequest<AuroraCachePayload>(`/webui/aurora/library?${query}`, undefined, 'GET', 2 * 60 * 1000)
++  if (!cache.ok || !cache.content_db) return []
++  const [{ default: initSqlJs }, wasm] = await Promise.all([import('sql.js'), import('sql.js/dist/sql-wasm.wasm?url')])
++  const SQL = await initSqlJs({ locateFile: () => wasm.default })
++  const contentDb = new SQL.Database(fromBase64(cache.content_db))
++  const settingsDb = cache.settings_db ? new SQL.Database(fromBase64(cache.settings_db)) : null
++  try {
++    let active = new Set<number>()
++    try { if (settingsDb) active = new Set(sqlQuery(settingsDb, 'SELECT TitleUpdateId FROM ActiveTitleUpdates').map(row => Number(row.TitleUpdateId))) } catch { /* Optional Aurora table. */ }
++    // TitleId is stored as a signed or unsigned 32-bit integer depending on
++    // the Aurora build, so match both spellings.
++    const signed = id > 0x7fffffff ? id - 0x100000000 : id
++    const rows = sqlQuery(contentDb, `SELECT Id, DisplayName, FileName, TitleId, BaseVersion, Version, Hash, BackupPath, FileSize FROM TitleUpdates WHERE TitleId = ${id} OR TitleId = ${signed} ORDER BY Version DESC, Id DESC`)
++    return rows.map(row => ({
++      id: Number(row.Id),
++      titleId: titleId.toUpperCase(),
++      displayName: String(row.DisplayName || ''),
++      fileName: String(row.FileName || ''),
++      version: Number(row.Version) || 0,
++      baseVersion: Number(row.BaseVersion) || 0,
++      hash: String(row.Hash || ''),
++      sizeText: String(row.FileSize || ''),
++      cached: Boolean(String(row.BackupPath || '').trim()),
++      active: active.has(Number(row.Id)),
++    }))
++  } finally { contentDb.close(); settingsDb?.close() }
++}
++
+ const artworkSlots: Record<string, { slot: number; prefix: string; group?: 'GL' | 'SS' }> = {
+   icon: { slot: 0, prefix: 'GL', group: 'GL' },
+   banner: { slot: 1, prefix: 'GL', group: 'GL' },
+@@ -426,6 +604,7 @@ export async function queueGame(args: {
    }))).json()
    if (result.error) throw new Error(result.error)
    if (result.status === 'local_unavailable') throw new ApiError('localUnavailable')
@@ -3019,7 +3089,7 @@ index 6a89686..0dcd8e0 100644
    return result.status || 'triggered'
  }
  
-@@ -523,6 +635,50 @@ export async function removeFtpJob(id: number): Promise<void> { await request(qu
+@@ -523,6 +702,50 @@ export async function removeFtpJob(id: number): Promise<void> { await request(qu
  export async function getContent(titleId: string, gameName: string, xboxIp: string, drive: string): Promise<ContentManifest> {
    return (await request(query('/content/discover', { title_id: titleId, game_name: gameName, xbox_ip: xboxIp, drive }))).json()
  }
@@ -3129,7 +3199,7 @@ index 0000000..6a30313
 +  return (settings && settings.aurora_root) || (artwork && artwork.aurora_root) || ''
 +}
 diff --git a/src/i18n.tsx b/src/i18n.tsx
-index 1e33419..da1b4a6 100644
+index 1e33419..c3b51bd 100644
 --- a/src/i18n.tsx
 +++ b/src/i18n.tsx
 @@ -10,7 +10,37 @@ const en = {
@@ -3196,7 +3266,17 @@ index 1e33419..da1b4a6 100644
    platformXbox360: 'Xbox 360',
    platformXbox: 'Original Xbox',
    platformXbla: 'XBLA',
-@@ -199,6 +233,14 @@ const en = {
+@@ -164,6 +198,9 @@ const en = {
+   titleUpdates: 'Title updates',
+   installed: 'Installed',
+   active: 'Active',
++  auroraCached: 'In Aurora cache',
++  auroraNotCached: 'No Aurora backup',
++  auroraTuNote: 'Includes every update Aurora has a copy of. Switch between them in Aurora under Title Updates.',
+   install: 'Install',
+   activate: 'Activate',
+   deactivate: 'Deactivate',
+@@ -199,6 +236,14 @@ const en = {
    xboxLibraryDescription: 'Read Aurora’s game database over FTP, inspect title metadata, and move a game to another drive.',
    auroraRoot: 'Aurora root path',
    loadingLibrary: 'Loading Aurora library…',
@@ -3211,7 +3291,7 @@ index 1e33419..da1b4a6 100644
    chooseLocalFolder: 'Choose local folder',
    refreshLibrary: 'Load / refresh library',
    syncLibraryArtwork: 'Sync artwork for library',
-@@ -346,7 +388,37 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -346,7 +391,37 @@ const ptBr: Record<keyof typeof en, string> = {
    brandDescriptor: 'CONSOLE WEB',
    catalog: 'Catálogo',
    queue: 'Fila',
@@ -3250,7 +3330,7 @@ index 1e33419..da1b4a6 100644
    server: 'SERVIDOR',
    serverConnected: 'GODsend conectado',
    noConnection: 'Sem conexão',
-@@ -419,7 +491,7 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -419,7 +494,7 @@ const ptBr: Record<keyof typeof en, string> = {
    destination: 'DESTINO',
    defaultDrive: 'Unidade padrão: {drive}',
    configureConsole: 'Configure o endereço do console para enviar jogos.',
@@ -3259,7 +3339,7 @@ index 1e33419..da1b4a6 100644
    processingFtp: 'PROCESSAMENTO / FTP',
    workInProgress: 'Trabalhos em andamento.',
    queueRefreshHint: 'A fila é atualizada a cada cinco segundos.',
-@@ -441,11 +513,15 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -441,11 +516,15 @@ const ptBr: Record<keyof typeof en, string> = {
    sourceMinerva: 'Minerva',
    sourceIa: 'Internet Archive',
    sourceRom: 'ROMs retrô',
@@ -3275,7 +3355,17 @@ index 1e33419..da1b4a6 100644
    platformXbox360: 'Xbox 360',
    platformXbox: 'Xbox original',
    platformXbla: 'XBLA',
-@@ -535,6 +611,14 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -500,6 +579,9 @@ const ptBr: Record<keyof typeof en, string> = {
+   titleUpdates: 'Atualizações de título',
+   installed: 'Instalado',
+   active: 'Ativo',
++  auroraCached: 'No cache do Aurora',
++  auroraNotCached: 'Sem backup no Aurora',
++  auroraTuNote: 'Inclui todas as atualizações das quais o Aurora tem uma cópia. Alterne entre elas no Aurora, em Title Updates.',
+   install: 'Instalar',
+   activate: 'Ativar',
+   deactivate: 'Desativar',
+@@ -535,6 +617,14 @@ const ptBr: Record<keyof typeof en, string> = {
    xboxLibraryDescription: 'Leia o banco de jogos do Aurora por FTP, consulte os dados e mova jogos para outra unidade.',
    auroraRoot: 'Caminho raiz do Aurora',
    loadingLibrary: 'Carregando biblioteca Aurora…',
@@ -3291,7 +3381,7 @@ index 1e33419..da1b4a6 100644
    refreshLibrary: 'Carregar / atualizar biblioteca',
    syncLibraryArtwork: 'Sincronizar imagens da biblioteca',
 diff --git a/src/management.tsx b/src/management.tsx
-index 794d0c6..3fc3e64 100644
+index 794d0c6..a4193b9 100644
 --- a/src/management.tsx
 +++ b/src/management.tsx
 @@ -1,17 +1,25 @@
@@ -3301,10 +3391,11 @@ index 794d0c6..3fc3e64 100644
 -  getContent, getFtpJobs, getServerPaths, getTitleUpdates, listFtp, listSaves, mkdirFtp, probeIso,
 +  discoverXboxContent, getFtpJobs, getServerPaths, getTitleUpdates, listFtp, listSaves, mkdirFtp, probeIso, refreshInstalledContent,
    queueContent, removeFtpJob, renameFtp, setTitleUpdateActive, syncAuroraArtwork, uploadBrowserFiles, uploadFtp, uploadIso,
-   deleteInstalledContent, discoverAuroraRoot, getAuroraCover, getDrives, loadAuroraLibrary, moveInstalledContent, moveXboxGame,
+-  deleteInstalledContent, discoverAuroraRoot, getAuroraCover, getDrives, loadAuroraLibrary, moveInstalledContent, moveXboxGame,
 -  type AuroraGame,
 -  type ContentItem, type ContentManifest, type FtpEntry, type FtpJob, type IsoInfo, type SaveEntry, type SaveProfile,
-+  type AuroraGame, type AuroraLibrary,
++  deleteInstalledContent, discoverAuroraRoot, getAuroraCover, getDrives, loadAuroraLibrary, loadAuroraTitleUpdates, moveInstalledContent, moveXboxGame,
++  type AuroraGame, type AuroraLibrary, type AuroraTitleUpdate,
 +  type ContentItem, type InstalledContentIndex, type ContentManifest, type FtpEntry, type FtpJob, type IsoInfo, type SaveEntry, type SaveProfile,
    type ServerConfig,
  } from './api'
@@ -3397,7 +3488,7 @@ index 794d0c6..3fc3e64 100644
  
    const filtered = games.filter(game => (!favoritesOnly || game.isFavorite) && `${game.name} ${game.titleId} ${game.publisher}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())).sort((a, b) => sortBy === 'recent' ? (b.lastPlayed || '').localeCompare(a.lastPlayed || '') || a.name.localeCompare(b.name) : sortBy === 'played' ? b.timesPlayed - a.timesPlayed || a.name.localeCompare(b.name) : a.name.localeCompare(b.name))
    async function move(game: AuroraGame) {
-@@ -110,8 +155,9 @@ export function XboxLibrary({ xboxIp, onOpenContent, onOpenSaves }: { xboxIp: st
+@@ -110,14 +155,15 @@ export function XboxLibrary({ xboxIp, onOpenContent, onOpenSaves }: { xboxIp: st
    return <div className="page-content tool-page">
      <div className="page-intro"><span className="eyebrow">XBOX / AURORA</span><h1>{t('xboxLibraryTitle')}</h1><p>{t('xboxLibraryDescription')}</p></div>
      {!xboxIp ? <div className="empty-state panel-message"><p>{t('xboxRequired')}</p></div> : <>
@@ -3408,16 +3499,70 @@ index 794d0c6..3fc3e64 100644
        <section className="tool-panel library-list"><div className="library-list-head"><span>{t('game')}</span><span>{t('titleId')}</span><span>{t('drive')}</span><span>{t('move')}</span><span>{t('manage')}</span></div>
          {busy && games.length === 0 && <div className="empty-table">{t('loadingLibrary')}</div>}
          {!busy && !error && filtered.length === 0 && <div className="empty-table">{games.length ? t('noSearchMatches') : t('noAuroraGames')}</div>}
-@@ -222,7 +268,7 @@ function ContentRows({ items, title, drives, busy, onQueue, onToggle, onDelete,
-   return <section className="tool-panel content-panel"><div className="section-heading"><div><span className="eyebrow">CONTENT</span><h2>{title}</h2></div></div>{items.length === 0 ? <div className="empty-table">{t('noContent')}</div> : items.map(item => {
+         {filtered.map(game => <Fragment key={game.contentId}>
+           <article className="library-game"><div className="library-game-title"><LibraryCover xboxIp={xboxIp} root={root} game={game} /><div><strong>{game.name}{game.isFavorite ? ' ★' : ''}</strong><small>{[game.publisher, game.releaseDate, game.discsInSet > 1 ? `Disc ${game.discNum}/${game.discsInSet}` : ''].filter(Boolean).join(' · ')}</small></div></div><code>{game.titleId}</code><span>{game.sourceDrive || '—'}</span><div className="move-controls"><select aria-label={t('move')} value={targetByGame[game.contentId] || ''} disabled={!game.sourceDrive} onChange={event => setTargetByGame(current => ({ ...current, [game.contentId]: event.target.value }))}><option value="">{game.sourceDrive ? t('chooseDrive') : t('driveUnknown')}</option>{drives.filter(drive => drive.replace(/:$/, '') !== game.sourceDrive).map(drive => <option key={drive} value={drive}>{drive.replace(/:$/, '')}</option>)}</select><button className="button secondary" disabled={!targetByGame[game.contentId] || moving === game.contentId} onClick={() => void move(game)}>{moving === game.contentId ? '…' : t('move')}</button></div><div className="library-actions"><button className="button secondary" onClick={() => setArtworkGame(game)}>{t('artwork')}</button><button className="button secondary" aria-expanded={expandedContentId === game.contentId} onClick={() => setExpandedContentId(current => current === game.contentId ? null : game.contentId)}>{t('content')}</button><button className="button secondary" onClick={() => onOpenContent(game)}>{t('openFullPage')}</button><button className="button secondary" onClick={() => onOpenSaves(game)}>{t('saves')}</button></div></article>
+-          {expandedContentId === game.contentId && <ContentManager embedded xboxIp={xboxIp} drive={game.sourceDrive || drives[0] || 'Hdd1:'} initialTitleId={game.titleId} initialGameName={game.name} />}
++          {expandedContentId === game.contentId && <ContentManager embedded xboxIp={xboxIp} drive={game.sourceDrive || drives[0] || 'Hdd1:'} initialTitleId={game.titleId} initialGameName={game.name} auroraRoot={root} />}
+         </Fragment>)}
+       </section>
+       {artworkGame && <ArtworkDialog xboxIp={xboxIp} root={root} game={artworkGame} onClose={() => setArtworkGame(null)} />}
+@@ -216,36 +262,108 @@ export function FtpManager({ xboxIp }: { xboxIp: string }) {
+   </div>
+ }
+ 
+-function ContentRows({ items, title, drives, busy, onQueue, onToggle, onDelete, onMove }: { items: ContentItem[]; title: string; drives: string[]; busy: boolean; onQueue: (item: ContentItem) => void; onToggle?: (item: ContentItem) => void; onDelete: (item: ContentItem) => void; onMove: (item: ContentItem, drive: string) => void }) {
++function ContentRows({ items, title, note, drives, busy, onQueue, onToggle, onDelete, onMove }: { items: ContentItem[]; title: string; note?: string; drives: string[]; busy: boolean; onQueue: (item: ContentItem) => void; onToggle?: (item: ContentItem) => void; onDelete: (item: ContentItem) => void; onMove: (item: ContentItem, drive: string) => void }) {
+   const { t } = useI18n()
+   const [targetByItem, setTargetByItem] = useState<Record<string, string>>({})
+-  return <section className="tool-panel content-panel"><div className="section-heading"><div><span className="eyebrow">CONTENT</span><h2>{title}</h2></div></div>{items.length === 0 ? <div className="empty-table">{t('noContent')}</div> : items.map(item => {
++  return <section className="tool-panel content-panel"><div className="section-heading"><div><span className="eyebrow">CONTENT</span><h2>{title}</h2>{note && <small>{note}</small>}</div></div>{items.length === 0 ? <div className="empty-table">{t('noContent')}</div> : items.map(item => {
      const key = `${item.content_type}-${item.file_name}-${item.source}`
      const sourceDrive = item.drive?.replace(/:$/, '')
 -    return <div className="content-row" key={key}><div><strong>{item.display_name}</strong><small>{item.source}{item.version ? ` · v${item.version}` : ''}{item.size ? ` · ${bytes(item.size)}` : ''}{sourceDrive ? ` · ${sourceDrive}` : ''}</small></div><div className="content-actions">{item.installed && <span className="tag">{t('installed')}</span>}{item.active && <span className="tag ready-tag">{t('active')}</span>}{item.installed ? <>{onToggle && <button className="button secondary" disabled={busy} onClick={() => onToggle(item)}>{t(item.active ? 'deactivate' : 'activate')}</button>}<select aria-label={t('targetDriveFor', { name: item.display_name })} value={targetByItem[key] || ''} disabled={busy} onChange={event => setTargetByItem(current => ({ ...current, [key]: event.target.value }))}><option value="">{t('chooseDrive')}</option>{drives.filter(drive => drive.replace(/:$/, '').toLowerCase() !== sourceDrive?.toLowerCase()).map(drive => <option key={drive} value={drive}>{drive}</option>)}</select><button className="button secondary" disabled={busy || !targetByItem[key]} onClick={() => onMove(item, targetByItem[key])}>{t('move')}</button><button className="text-button destructive" disabled={busy} onClick={() => onDelete(item)}>{t('delete')}</button></> : <button className="button primary" disabled={busy} onClick={() => onQueue(item)}>{t('install')}</button>}</div></div>
-+    return <div className="content-row" key={key}><div><strong title={item.file_name && item.file_name !== item.display_name ? item.file_name : undefined}>{item.display_name}</strong>{item.description && item.description !== item.display_name && <small>{item.description}</small>}<small>{item.source}{item.version ? ` · v${item.version}` : ''}{item.size ? ` · ${bytes(item.size)}` : ''}{sourceDrive ? ` · ${sourceDrive}` : ''}</small></div><div className="content-actions">{item.installed && <span className="tag">{t('installed')}</span>}{item.active && <span className="tag ready-tag">{t('active')}</span>}{item.installed ? <>{onToggle && <button className="button secondary" disabled={busy} onClick={() => onToggle(item)}>{t(item.active ? 'deactivate' : 'activate')}</button>}<select aria-label={t('targetDriveFor', { name: item.display_name })} value={targetByItem[key] || ''} disabled={busy} onChange={event => setTargetByItem(current => ({ ...current, [key]: event.target.value }))}><option value="">{t('chooseDrive')}</option>{drives.filter(drive => drive.replace(/:$/, '').toLowerCase() !== sourceDrive?.toLowerCase()).map(drive => <option key={drive} value={drive}>{drive}</option>)}</select><button className="button secondary" disabled={busy || !targetByItem[key]} onClick={() => onMove(item, targetByItem[key])}>{t('move')}</button><button className="text-button destructive" disabled={busy} onClick={() => onDelete(item)}>{t('delete')}</button></> : <button className="button primary" disabled={busy} onClick={() => onQueue(item)}>{t('install')}</button>}</div></div>
++    return <div className="content-row" key={key}><div><strong title={item.file_name && item.file_name !== item.display_name ? item.file_name : undefined}>{item.display_name}</strong>{item.description && item.description !== item.display_name && <small>{item.description}</small>}<small>{item.source}{item.version ? ` · v${item.version}` : ''}{item.size ? ` · ${bytes(item.size)}` : ''}{sourceDrive ? ` · ${sourceDrive}` : ''}</small></div><div className="content-actions">{item.installed && <span className="tag">{t('installed')}</span>}{item.active && <span className="tag ready-tag">{t('active')}</span>}{item.aurora_cached !== undefined && <span className="tag">{t(item.aurora_cached ? 'auroraCached' : 'auroraNotCached')}</span>}{item.aurora_only ? null : item.installed ? <>{onToggle && <button className="button secondary" disabled={busy} onClick={() => onToggle(item)}>{t(item.active ? 'deactivate' : 'activate')}</button>}<select aria-label={t('targetDriveFor', { name: item.display_name })} value={targetByItem[key] || ''} disabled={busy} onChange={event => setTargetByItem(current => ({ ...current, [key]: event.target.value }))}><option value="">{t('chooseDrive')}</option>{drives.filter(drive => drive.replace(/:$/, '').toLowerCase() !== sourceDrive?.toLowerCase()).map(drive => <option key={drive} value={drive}>{drive}</option>)}</select><button className="button secondary" disabled={busy || !targetByItem[key]} onClick={() => onMove(item, targetByItem[key])}>{t('move')}</button><button className="text-button destructive" disabled={busy} onClick={() => onDelete(item)}>{t('delete')}</button></> : <button className="button primary" disabled={busy} onClick={() => onQueue(item)}>{t('install')}</button>}</div></div>
    })}</section>
  }
  
-@@ -230,19 +276,46 @@ export function ContentManager({ xboxIp, drive, initialTitleId = '', initialGame
+-export function ContentManager({ xboxIp, drive, initialTitleId = '', initialGameName = '', embedded = false }: { xboxIp: string; drive: string; initialTitleId?: string; initialGameName?: string; embedded?: boolean }) {
++/** Aurora's size strings ("232.9 MB", "1.3 GB") back to an approximate byte count. */
++function auroraSizeBytes(text: string): number {
++  const match = /^\s*([\d.]+)\s*(B|KB|MB|GB)\s*$/i.exec(text)
++  if (!match) return 0
++  const power = ['B', 'KB', 'MB', 'GB'].indexOf(match[2].toUpperCase())
++  return Number(match[1]) * 1024 ** power
++}
++
++/**
++ * Fold Aurora's list of known updates into the installed ones.
++ *
++ * The file in 000B0000 is matched to Aurora's active entry by file name and
++ * size (every Minecraft update is called tu00000001_00000000, so the name
++ * alone says nothing), which gives it its real version number. Every other
++ * update Aurora knows about is listed after it, marked as Aurora-only.
++ */
++function mergeAuroraTitleUpdates(installed: ContentItem[], known: AuroraTitleUpdate[]): ContentItem[] {
++  if (!known.length) return installed
++  const used = new Set<number>()
++  const sameFile = (item: ContentItem, row: AuroraTitleUpdate) => {
++    if (row.fileName.toLowerCase() !== item.file_name.toLowerCase()) return false
++    const approx = auroraSizeBytes(row.sizeText)
++    return !item.size || !approx || Math.abs(item.size - approx) <= Math.max(approx * 0.1, 1024 * 1024)
++  }
++  const merged = installed.map(item => {
++    if (!/^000b0000$/i.test(item.content_type)) return item
++    const row = known.find(candidate => !used.has(candidate.id) && candidate.active && sameFile(item, candidate)) || known.find(candidate => !used.has(candidate.id) && sameFile(item, candidate))
++    if (!row) return item
++    used.add(row.id)
++    return { ...item, display_name: row.displayName || item.display_name, version: row.version || item.version, aurora_cached: row.cached }
++  })
++  const rest = known.filter(row => !used.has(row.id)).map((row): ContentItem => ({
++    title_id: row.titleId, content_type: '000B0000', display_name: row.displayName || `Title Update ${row.version}`, file_name: row.fileName,
++    version: row.version, source: 'Aurora', installed: false, active: row.active, aurora_cached: row.cached, aurora_only: true,
++  }))
++  return [...merged, ...rest]
++}
++
++export function ContentManager({ xboxIp, drive, initialTitleId = '', initialGameName = '', embedded = false, auroraRoot = '' }: { xboxIp: string; drive: string; initialTitleId?: string; initialGameName?: string; embedded?: boolean; auroraRoot?: string }) {
    const { t } = useI18n(); const [titleId, setTitleId] = useState(initialTitleId); const [gameName, setGameName] = useState(initialGameName)
    const [manifest, setManifest] = useState<ContentManifest | null>(null); const [tus, setTus] = useState<ContentItem[]>([]); const [drives, setDrives] = useState<string[]>([]); const [error, setError] = useState(''); const [notice, setNotice] = useState(''); const [busy, setBusy] = useState(false)
    const [selectedDrive, setSelectedDrive] = useState(drive)
@@ -3442,12 +3587,19 @@ index 794d0c6..3fc3e64 100644
 +    if (!titleId.trim()) return
 +    setBusy(true); setError('')
 +    try {
-+      const [discovered, updates] = await Promise.all([
-+        discoverXboxContent(xboxIp, selectedDrive, titleId.trim(), gameName.trim(), opts),
-+        getTitleUpdates(titleId.trim()).catch(() => [] as ContentItem[]),
++      const id = titleId.trim().toUpperCase()
++      const [discovered, updates, known] = await Promise.all([
++        discoverXboxContent(xboxIp, selectedDrive, id, gameName.trim(), opts),
++        getTitleUpdates(id).catch(() => [] as ContentItem[]),
++        // Every update Aurora has a copy of, from the server's shared copy of
++        // its database. Re-checking the console re-reads that too.
++        (async () => {
++          const root = auroraRoot || await resolveAuroraRoot().catch(() => '')
++          return root ? loadAuroraTitleUpdates(xboxIp, root, id, opts.refresh ? 0 : undefined).catch(() => [] as AuroraTitleUpdate[]) : []
++        })(),
 +      ])
 +      setManifest(discovered.manifest); setIndex(discovered.index)
-+      const installed = discovered.manifest.title_updates || []
++      const installed = mergeAuroraTitleUpdates(discovered.manifest.title_updates || [], known)
 +      const seen = new Set(installed.map(item => `${item.file_name}:${item.source}`))
 +      setTus([...installed, ...updates.filter(item => !seen.has(`${item.file_name}:${item.source}`))])
 +    } catch (cause) { setError(errorText(cause)) }
@@ -3467,7 +3619,11 @@ index 794d0c6..3fc3e64 100644
 +      {!embedded && <section className="tool-panel query-panel"><div className="settings-form"><label className="field"><span>{t('gameName')}</span><input value={gameName} onChange={event => setGameName(event.target.value)} /></label><label className="field"><span>{t('titleId')}</span><input value={titleId} onChange={event => setTitleId(event.target.value.toUpperCase())} placeholder="4D5307E6" /></label><label className="field"><span>{t('drive')}</span><select value={selectedDrive} onChange={event => { setSelectedDrive(event.target.value); setManifest(null); setTus([]) }}>{[...new Set([selectedDrive, ...drives])].map(item => <option key={item} value={item}>{item}</option>)}</select></label><button className="button primary" disabled={!titleId.trim() || busy} onClick={() => void load()}>{t('loadContent')}</button><button className="button secondary" disabled={!titleId.trim() || busy || index?.scanning} onClick={() => void load({ refresh: true })}>{t('recheckConsole')}</button></div>{error && <p className="inline-error">{error}</p>}{notice && <p className="connection-message success">{notice}</p>}</section>}
        {embedded && error && <p className="inline-error">{error}</p>}{embedded && notice && <p className="connection-message success">{notice}</p>}
        {busy && !manifest && <div className="empty-table">{t('loadingContent')}</div>}
-       {manifest && <div className={embedded ? 'inline-content-panels' : 'stacked-panels'}><ContentRows title={t('availableDlc')} items={manifest.dlcs || []} drives={drives} busy={busy} onQueue={item => void queue(item)} onDelete={item => void deleteItem(item)} onMove={(item, target) => void moveItem(item, target)} /><ContentRows title={t('titleUpdates')} items={tus} drives={drives} busy={busy} onQueue={item => void queue(item)} onToggle={item => void toggle(item)} onDelete={item => void deleteItem(item)} onMove={(item, target) => void moveItem(item, target)} /></div>}
+-      {manifest && <div className={embedded ? 'inline-content-panels' : 'stacked-panels'}><ContentRows title={t('availableDlc')} items={manifest.dlcs || []} drives={drives} busy={busy} onQueue={item => void queue(item)} onDelete={item => void deleteItem(item)} onMove={(item, target) => void moveItem(item, target)} /><ContentRows title={t('titleUpdates')} items={tus} drives={drives} busy={busy} onQueue={item => void queue(item)} onToggle={item => void toggle(item)} onDelete={item => void deleteItem(item)} onMove={(item, target) => void moveItem(item, target)} /></div>}
++      {manifest && <div className={embedded ? 'inline-content-panels' : 'stacked-panels'}><ContentRows title={t('availableDlc')} items={manifest.dlcs || []} drives={drives} busy={busy} onQueue={item => void queue(item)} onDelete={item => void deleteItem(item)} onMove={(item, target) => void moveItem(item, target)} /><ContentRows title={t('titleUpdates')} note={tus.some(item => item.aurora_cached !== undefined) ? t('auroraTuNote') : undefined} items={tus} drives={drives} busy={busy} onQueue={item => void queue(item)} onToggle={item => void toggle(item)} onDelete={item => void deleteItem(item)} onMove={(item, target) => void moveItem(item, target)} /></div>}
+     </>}
+   </div>
+ }
 diff --git a/src/queue.tsx b/src/queue.tsx
 index 0313e66..69d1c5a 100644
 --- a/src/queue.tsx
