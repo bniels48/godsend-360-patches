@@ -1,8 +1,39 @@
 diff --git a/src/server/infrastructure/ftp/client.go b/src/server/infrastructure/ftp/client.go
-index 527eb38..b925eac 100644
+index 527eb38..5e5bd75 100644
 --- a/src/server/infrastructure/ftp/client.go
 +++ b/src/server/infrastructure/ftp/client.go
-@@ -105,6 +105,48 @@ var keepAliveDialer = net.Dialer{
+@@ -95,6 +95,30 @@ func (s *Service) QuitConn(c *goftp.ServerConn) error {
+ 	return c.Quit()
+ }
+ 
++// RetrExisting opens a remote file for reading, but only after the server has
++// confirmed on the control connection that the file exists.
++//
++// goftp dials the data connection before it sends RETR. On Aurora's FTP
++// server a RETR that then fails - typically 550 for a missing file - leaves
++// that dialled connection queued on the server's single passive port. The
++// next transfer in the same session is handed the stale connection instead of
++// its own, and the shift carries on down the session: the next STOR stores
++// zero bytes, the STOR after it stores the previous one's payload, and a large
++// upload stalls writing into a connection nobody reads.
++//
++// Reproduced against a console: a RETR of a missing file, then STOR a.txt
++// ("AAAA") and STOR b.txt ("BBBBBBBB"), left a.txt empty and b.txt holding
++// "AAAA". The same uploads in a fresh session landed correctly.
++//
++// SIZE travels on the control connection only, so checking first means a
++// missing file never gets a data connection the server will not consume.
++func RetrExisting(c *goftp.ServerConn, path string) (*goftp.Response, error) {
++	if _, err := c.FileSize(path); err != nil {
++		return nil, fmt.Errorf("%s: %w (%v)", path, os.ErrNotExist, err)
++	}
++	return c.Retr(path)
++}
++
+ // ── Connection helpers ────────────────────────────────────────────────
+ 
+ // keepAliveDialer dials with TCP keepalive enabled so a silently-dead Xbox
+@@ -105,6 +129,48 @@ var keepAliveDialer = net.Dialer{
  	KeepAlive: 30 * time.Second,
  }
  
@@ -51,7 +82,7 @@ index 527eb38..b925eac 100644
  // ConnectToXboxFTP dials and logs into the Xbox Aurora FTP server.
  // Acquires a per-IP semaphore; release with QuitConn.
  func (s *Service) ConnectToXboxFTP(ip string) (*goftp.ServerConn, error) {
-@@ -128,7 +170,7 @@ func (s *Service) connectToXboxFTPLocked(ip string, blocking bool, lockWait time
+@@ -128,7 +194,7 @@ func (s *Service) connectToXboxFTPLocked(ip string, blocking bool, lockWait time
  	s.App.Logf("FTP: Connecting to %s:%d...", ip, app.FTPPort)
  	c, err := goftp.Dial(fmt.Sprintf("%s:%d", ip, app.FTPPort),
  		goftp.DialWithTimeout(app.FTPTimeout),
@@ -60,7 +91,40 @@ index 527eb38..b925eac 100644
  		goftp.DialWithDisabledEPSV(true),
  		goftp.DialWithDisabledUTF8(true))
  	if err != nil {
-@@ -363,10 +405,12 @@ func (s *Service) watchUploadStall(conn *goftp.ServerConn, rdr *ftpProgressReade
+@@ -240,11 +306,32 @@ func (s *Service) UploadFile(conn *goftp.ServerConn, localPath, remotePath, game
+ 	if err = conn.Stor(remotePath, rdr); err != nil {
+ 		return fmt.Errorf("STOR %s: %v", filepath.Base(localPath), err)
+ 	}
++	// A successful STOR only means the server accepted a data connection and
++	// replied 226; it does not say which bytes went into which file. Ask the
++	// console what it actually has. A mismatch is reported as a failure so the
++	// retry path reconnects - a fresh session is what clears a shifted one.
++	if err := VerifyRemoteSize(conn, remotePath, info.Size()); err != nil {
++		return fmt.Errorf("STOR %s: %v", filepath.Base(localPath), err)
++	}
+ 	*transferred += info.Size()
+ 	s.App.Logf("FTP [%d/%d] Done:     %s (%.1f MB)", fileNum, totalFiles, filepath.Base(localPath), fileMB)
+ 	return nil
+ }
+ 
++// VerifyRemoteSize confirms a just-written remote file has the expected size.
++// A server that does not answer SIZE is given the benefit of the doubt, since
++// failing every upload on such a server would be worse than not checking.
++func VerifyRemoteSize(conn *goftp.ServerConn, remotePath string, want int64) error {
++	got, err := conn.FileSize(remotePath)
++	if err != nil {
++		return nil
++	}
++	if got != want {
++		return fmt.Errorf("console reports %d bytes after upload, expected %d", got, want)
++	}
++	return nil
++}
++
+ // UploadWithRetry uploads a file, reconnecting once on failure.
+ func (s *Service) UploadWithRetry(conn *goftp.ServerConn, xboxIP, localPath, remotePath, gameName string,
+ 	transferred *int64, totalSize int64, fileNum, totalFiles int, overallStart time.Time) error {
+@@ -363,10 +450,12 @@ func (s *Service) watchUploadStall(conn *goftp.ServerConn, rdr *ftpProgressReade
  			}
  			if time.Since(lastChange) >= FTPUploadStallTimeout {
  				s.App.Logf("FTP STALL: no progress on %s for %s - closing conn to abort", fileName, FTPUploadStallTimeout)
@@ -77,7 +141,7 @@ index 527eb38..b925eac 100644
  				_ = conn.Quit()
  				return
  			}
-@@ -377,6 +421,29 @@ func (s *Service) watchUploadStall(conn *goftp.ServerConn, rdr *ftpProgressReade
+@@ -377,6 +466,29 @@ func (s *Service) watchUploadStall(conn *goftp.ServerConn, rdr *ftpProgressReade
  // ── GOD Transfer ──────────────────────────────────────────────────────
  
  // TransferGame uploads a GOD directory to the Xbox via FTP.
@@ -107,7 +171,7 @@ index 527eb38..b925eac 100644
  func (s *Service) TransferGame(godDir string, conn *models.XboxConnection, gameName, titleID, mediaID, resolvedName string) error {
  	fc, err := s.ConnectWithRetry(conn.IP)
  	if err != nil {
-@@ -389,14 +456,7 @@ func (s *Service) TransferGame(godDir string, conn *models.XboxConnection, gameN
+@@ -389,14 +501,7 @@ func (s *Service) TransferGame(godDir string, conn *models.XboxConnection, gameN
  		folderID = "Title"
  	}
  	folderID = helpers.SanitizeFilename(folderID)
@@ -123,7 +187,7 @@ index 527eb38..b925eac 100644
  	s.App.Logf("FTP GOD Dest: %s", base)
  	MkdirAll(fc, base)
  
-@@ -440,15 +500,23 @@ func (s *Service) TransferGame(godDir string, conn *models.XboxConnection, gameN
+@@ -440,15 +545,23 @@ func (s *Service) TransferGame(godDir string, conn *models.XboxConnection, gameN
  
  // TransferContent FTPs extracted content files to
  // {Drive}/Content/0000000000000000/{titleID}/00000002/ on the Xbox.
@@ -141,7 +205,7 @@ index 527eb38..b925eac 100644
 +	if strings.TrimSpace(contentType) == "" {
 +		contentType = "00000002"
 +	}
-+	contentType = strings.ToLower(strings.TrimSpace(contentType))
++	contentType = strings.ToUpper(strings.TrimSpace(contentType))
 +
  	drive := strings.TrimSuffix(conn.Drive, ":")
 -	base := fmt.Sprintf("/%s/Content/0000000000000000/%s/00000002", drive, titleID)
@@ -149,7 +213,7 @@ index 527eb38..b925eac 100644
  	s.App.Logf("FTP Content Dest: %s", base)
  	MkdirAll(fc, base)
  
-@@ -464,8 +532,9 @@ func (s *Service) TransferContent(contentDir string, conn *models.XboxConnection
+@@ -464,8 +577,9 @@ func (s *Service) TransferContent(contentDir string, conn *models.XboxConnection
  
  	var xferred int
  	var xferSize int64
@@ -160,7 +224,7 @@ index 527eb38..b925eac 100644
  		if err != nil {
  			return nil
  		}
-@@ -477,10 +546,33 @@ func (s *Service) TransferContent(contentDir string, conn *models.XboxConnection
+@@ -477,10 +591,33 @@ func (s *Service) TransferContent(contentDir string, conn *models.XboxConnection
  			return nil
  		}
  		xferred++
@@ -196,11 +260,33 @@ index 527eb38..b925eac 100644
  // TransferXEX uploads the contents of a XEX folder to /<drive>/<xexPath>/<folderName>/.
  func (s *Service) TransferXEX(xexFolder, folderName string, conn *models.XboxConnection, gameName string) error {
  	fc, err := s.ConnectWithRetry(conn.IP)
-@@ -540,7 +632,11 @@ type PendingFTPJob struct {
- 	MediaID      string    `json:"media_id,omitempty"`
- 	ResolvedName string    `json:"resolved_name,omitempty"`
- 	FolderName   string    `json:"folder_name,omitempty"` // xex only
+@@ -529,18 +666,22 @@ func (s *Service) TransferXEX(xexFolder, folderName string, conn *models.XboxCon
+ 
+ // PendingFTPJob describes a game transfer that should be retried indefinitely.
+ type PendingFTPJob struct {
+-	ID           string    `json:"id"`
+-	GameName     string    `json:"game_name"`
+-	Type         string    `json:"type"`       // "god", "xex", "content"
+-	SourceDir    string    `json:"source_dir"` // directory with files to upload
+-	GameDir      string    `json:"game_dir"`   // Ready/ dir to remove on success (may be "")
+-	XboxIP       string    `json:"xbox_ip"`
+-	Drive        string    `json:"drive"`
+-	TitleID      string    `json:"title_id,omitempty"`
+-	MediaID      string    `json:"media_id,omitempty"`
+-	ResolvedName string    `json:"resolved_name,omitempty"`
+-	FolderName   string    `json:"folder_name,omitempty"` // xex only
 -	CreatedAt    time.Time `json:"created_at"`
++	ID           string `json:"id"`
++	GameName     string `json:"game_name"`
++	Type         string `json:"type"`       // "god", "xex", "content"
++	SourceDir    string `json:"source_dir"` // directory with files to upload
++	GameDir      string `json:"game_dir"`   // Ready/ dir to remove on success (may be "")
++	XboxIP       string `json:"xbox_ip"`
++	Drive        string `json:"drive"`
++	TitleID      string `json:"title_id,omitempty"`
++	MediaID      string `json:"media_id,omitempty"`
++	ResolvedName string `json:"resolved_name,omitempty"`
++	FolderName   string `json:"folder_name,omitempty"` // xex only
 +	// ContentType is the Xbox content-type folder for a "content" job, for
 +	// example 00000002 for DLC or 000B0000 for a title update. Empty means
 +	// DLC, which keeps jobs written by older builds working.
@@ -209,7 +295,7 @@ index 527eb38..b925eac 100644
  }
  
  func (s *Service) pendingFTPJobPath(id string) string {
-@@ -598,7 +694,7 @@ func (s *Service) ExecutePendingFTPJob(job PendingFTPJob) error {
+@@ -598,7 +739,7 @@ func (s *Service) ExecutePendingFTPJob(job PendingFTPJob) error {
  			return err
  		}
  	case "content":
@@ -372,6 +458,64 @@ index 0000000..85d2486
 +		t.Fatal("write never returned; a wedged socket must not block forever")
 +	}
 +}
+diff --git a/src/server/infrastructure/ftp/manager.go b/src/server/infrastructure/ftp/manager.go
+index 8d6eed0..eea2f29 100644
+--- a/src/server/infrastructure/ftp/manager.go
++++ b/src/server/infrastructure/ftp/manager.go
+@@ -292,7 +292,7 @@ func (m *Manager) DownloadFile(ip, remotePath, localPath string) error {
+ 		return fmt.Errorf("create local file: %v", err)
+ 	}
+ 	defer f.Close()
+-	resp, err := c.Retr(remotePath)
++	resp, err := RetrExisting(c, remotePath)
+ 	if err != nil {
+ 		return fmt.Errorf("RETR %s: %v", remotePath, err)
+ 	}
+@@ -501,7 +501,7 @@ func (m *Manager) runBatchOps(c *goftp.ServerConn, ops []BatchOp) []BatchResult
+ 				results[i] = BatchResult{OK: false, Error: err.Error()}
+ 				continue
+ 			}
+-			resp, err := c.Retr(p)
++			resp, err := RetrExisting(c, p)
+ 			if err != nil {
+ 				f.Close()
+ 				results[i] = BatchResult{OK: false, Error: err.Error()}
+@@ -517,7 +517,7 @@ func (m *Manager) runBatchOps(c *goftp.ServerConn, ops []BatchOp) []BatchResult
+ 			}
+ 
+ 		case "download_base64":
+-			resp, err := c.Retr(p)
++			resp, err := RetrExisting(c, p)
+ 			if err != nil {
+ 				results[i] = BatchResult{OK: false, Error: err.Error()}
+ 			} else {
+@@ -553,6 +553,8 @@ func (m *Manager) runBatchOps(c *goftp.ServerConn, ops []BatchOp) []BatchResult
+ 			r := strings.NewReader(string(data))
+ 			if err := c.Stor(p, r); err != nil {
+ 				results[i] = BatchResult{OK: false, Error: err.Error()}
++			} else if verr := VerifyRemoteSize(c, p, int64(len(data))); verr != nil {
++				results[i] = BatchResult{OK: false, Error: verr.Error()}
+ 			} else {
+ 				results[i] = BatchResult{OK: true}
+ 			}
+@@ -1146,7 +1148,7 @@ func (m *Manager) downloadSingleFileTracked(c *goftp.ServerConn, remotePath, loc
+ 		return err
+ 	}
+ 	defer f.Close()
+-	resp, err := c.Retr(remotePath)
++	resp, err := RetrExisting(c, remotePath)
+ 	if err != nil {
+ 		return fmt.Errorf("RETR %s: %v", remotePath, err)
+ 	}
+@@ -1308,7 +1310,7 @@ func (m *Manager) downloadSingleFile(c *goftp.ServerConn, remotePath, localPath
+ 		return err
+ 	}
+ 	defer f.Close()
+-	resp, err := c.Retr(remotePath)
++	resp, err := RetrExisting(c, remotePath)
+ 	if err != nil {
+ 		return fmt.Errorf("RETR %s: %v", remotePath, err)
+ 	}
 diff --git a/src/server/main.go b/src/server/main.go
 index 9144575..c5a65e1 100644
 --- a/src/server/main.go
@@ -395,10 +539,18 @@ index 9144575..c5a65e1 100644
  		App:                a,
  		DarwinCandidatesFn: darwinAria2cExtraCandidates,
 diff --git a/src/server/services/content/content.go b/src/server/services/content/content.go
-index d295cf1..8ebd618 100644
+index d295cf1..4dff6f0 100644
 --- a/src/server/services/content/content.go
 +++ b/src/server/services/content/content.go
-@@ -45,6 +45,11 @@ type contentMarker struct {
+@@ -8,6 +8,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"math"
++	"mime"
+ 	"net/http"
+ 	"os"
+ 	"path/filepath"
+@@ -45,9 +46,14 @@ type contentMarker struct {
  
  const godsendMarkerName = ".godsend.json"
  
@@ -409,8 +561,21 @@ index d295cf1..8ebd618 100644
 +
  // ftpReadFile downloads a small remote file via an open FTP connection.
  func (s *Service) ftpReadFile(conn *goftp.ServerConn, path string) ([]byte, error) {
- 	r, err := conn.Retr(path)
-@@ -107,9 +112,25 @@ func (s *Service) writeContentMarker(conn *goftp.ServerConn, basePath string, it
+-	r, err := conn.Retr(path)
++	r, err := ftp.RetrExisting(conn, path)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -57,7 +63,7 @@ func (s *Service) ftpReadFile(conn *goftp.ServerConn, path string) ([]byte, erro
+ 
+ // ftpReadHeader downloads only the first 1 KB of a remote file via FTP.
+ func (s *Service) ftpReadHeader(conn *goftp.ServerConn, path string) ([]byte, error) {
+-	r, err := conn.Retr(path)
++	r, err := ftp.RetrExisting(conn, path)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -107,7 +113,16 @@ func (s *Service) writeContentMarker(conn *goftp.ServerConn, basePath string, it
  	if err != nil {
  		return err
  	}
@@ -418,26 +583,67 @@ index d295cf1..8ebd618 100644
 +	if err := conn.Stor(markerPath, bytes.NewReader(data)); err != nil {
 +		return err
 +	}
-+	// Let the data channel close before the caller opens the next one.
-+	// Aurora's FTP server mishandles back-to-back PASV data connections: a
-+	// marker write immediately followed by the content upload has been seen
-+	// to deliver the marker's bytes into the file the second transfer just
-+	// created, leaving a few hundred bytes of JSON on the console under the
-+	// package's name. The scanner then reports that as a real, active title
-+	// update. The same 150ms settle is used between directory lists for this
-+	// reason; a marker write is cheap enough that paying it here is free.
-+	time.Sleep(markerSettleDelay)
-+	return nil
++	// The read above used to be a bare RETR, which on a first install fails
++	// with 550 and leaves its data connection queued on Aurora's passive port.
++	// Every later transfer in the session then received the previous one's
++	// bytes: this marker stored nothing and the package stored this JSON.
++	// ftpReadFile now checks existence first; verifying here catches anything
++	// else that shifts a session.
++	return ftp.VerifyRemoteSize(conn, markerPath, int64(len(data)))
  }
  
-+// markerSettleDelay is the gap left after a marker write before the caller
-+// opens another data channel to the same console.
-+const markerSettleDelay = 250 * time.Millisecond
-+
  // ContentTypeNames maps Xbox content type hex to human-readable names.
- var ContentTypeNames = map[string]string{
- 	"00000000": "Game",
-@@ -332,6 +353,14 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
+@@ -121,7 +136,7 @@ var ContentTypeNames = map[string]string{
+ 	"00000010": "XNA Game",
+ 	"00001000": "XBLA Title",
+ 	"00002000": "XNA / XBLIG",
+-	"00005000": "Title Update",
++	"00005000": "Original Xbox Game",
+ 	"00009000": "DLC / Add-on",
+ 	"000B0000": "Title Update",
+ 	"00040000": "System Update",
+@@ -151,6 +166,22 @@ func parseXboxHeaderBytes(h []byte) (string, string) {
+ 	return titleID, ct
+ }
+ 
++// packageContentType reads the content type from a local LIVE/PIRS/CON
++// package, or returns "" if the file is not one.
++func packageContentType(path string) string {
++	f, err := os.Open(path)
++	if err != nil {
++		return ""
++	}
++	defer f.Close()
++	h := make([]byte, 0x368)
++	if _, err := io.ReadFull(f, h); err != nil {
++		return ""
++	}
++	_, ct := parseXboxHeaderBytes(h)
++	return ct
++}
++
+ func joinFtpPath(parts ...string) string {
+ 	return strings.Join(parts, "/")
+ }
+@@ -295,7 +326,7 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
+ 		// read file header when the folder name is an unknown / non-DLC/TU type.
+ 		s.App.Logf("CONTENT SCAN: determining true CT for folder %s (ct=%s)", e.Name, ct)
+ 		trueCT := ct
+-		if item.FileName != "" && ct != "00000002" && ct != "00000001" && ct != "00005000" && ct != "000b0000" {
++		if item.FileName != "" && ct != "00000002" && ct != "00000001" && !isTUContentType(ct) {
+ 			headerPath := joinFtpPath(base, e.Name, item.FileName)
+ 			if h, err := s.ftpReadHeader(conn, headerPath); err == nil {
+ 				_, headerCT := parseXboxHeaderBytes(h)
+@@ -315,7 +346,7 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
+ 			s.App.Logf("CONTENT SCAN: using folder name as CT: %s", trueCT)
+ 		}
+ 
+-		if trueCT == "00005000" || trueCT == "000b0000" {
++		if isTUContentType(trueCT) {
+ 			// One row per TU file in the folder so the user can independently
+ 			// activate / deactivate each one. A file ending in `.disabled` is
+ 			// treated as installed-but-inactive - Aurora and the Xbox loader
+@@ -332,6 +363,14 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
  					strings.HasPrefix(strings.ToLower(sf.Name), ".godsend") {
  					continue
  				}
@@ -452,7 +658,7 @@ index d295cf1..8ebd618 100644
  				bare := strings.TrimSuffix(sf.Name, ".disabled")
  				active := !strings.HasSuffix(strings.ToLower(sf.Name), ".disabled")
  				display, _ := tuMetaFromFiles([]*goftp.Entry{{Name: bare, Type: goftp.EntryTypeFile, Size: sf.Size}})
-@@ -376,6 +405,14 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
+@@ -376,6 +415,14 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
  					strings.HasPrefix(strings.ToLower(sf.Name), ".godsend") {
  					continue
  				}
@@ -467,7 +673,7 @@ index d295cf1..8ebd618 100644
  				dlcItem := models.ContentItem{
  					TitleID:     strings.ToUpper(titleID),
  					ContentType: trueCT,
-@@ -445,6 +482,41 @@ func (s *Service) SetTUActive(xboxIP, drive, titleID, contentType, fileName stri
+@@ -445,6 +492,41 @@ func (s *Service) SetTUActive(xboxIP, drive, titleID, contentType, fileName stri
  // setTUActiveWithConn is the core of SetTUActive on an already-held FTP
  // session. The upload paths use it directly: they already own the console's
  // per-IP connection slot, and ConnectWithRetry would deadlock on it.
@@ -509,7 +715,7 @@ index d295cf1..8ebd618 100644
  func (s *Service) setTUActiveWithConn(conn *goftp.ServerConn, drive, titleID, contentType, fileName string, setActive bool) error {
  	driveClean := strings.TrimSuffix(drive, ":")
  	folder := fmt.Sprintf("/%s/Content/0000000000000000/%s/%s",
-@@ -563,16 +635,40 @@ func (s *Service) DiscoverDLC(titleID, gameName string, xboxIP, drive string) (*
+@@ -563,16 +645,40 @@ func (s *Service) DiscoverDLC(titleID, gameName string, xboxIP, drive string) (*
  		TitleUpdates: []models.ContentItem{},
  	}
  
@@ -554,7 +760,85 @@ index d295cf1..8ebd618 100644
  
  	// Search IA + Minerva for DLC only (no XboxUnity).
  	s.App.Logf("CONTENT DISCOVER: starting Minerva scan for %s", gameName)
-@@ -1054,8 +1150,8 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
+@@ -636,10 +742,14 @@ func (s *Service) DiscoverTitleUpdates(titleID string) []models.ContentItem {
+ // Source helpers
+ // ============================================================
+ 
+-// isTUContentType returns true for any recognized Title Update content type.
++// isTUContentType reports whether ct is the title update content type.
++//
++// Title updates are 000B0000. 00005000 is the Original Xbox game type - the
++// ISO converter in utils/iso2god.go uses it for exactly that - and treating it
++// as a TU sent every XboxUnity download to a folder the console does not load
++// updates from, while listing real Original Xbox games as title updates.
+ func isTUContentType(ct string) bool {
+-	l := strings.ToLower(ct)
+-	return l == "00005000" || l == "000b0000"
++	return strings.EqualFold(ct, "000b0000")
+ }
+ 
+ func (s *Service) containsTU(list []models.ContentItem, candidate models.ContentItem) bool {
+@@ -953,7 +1063,7 @@ func (s *Service) discoverFromXboxUnity(titleID string) []models.ContentItem {
+ 			size *= 1024 // Size is in KB
+ 			items = append(items, models.ContentItem{
+ 				TitleID:     strings.ToUpper(titleID),
+-				ContentType: "00005000",
++				ContentType: "000B0000",
+ 				DisplayName: fmt.Sprintf("Title Update v%s", u.Version),
+ 				FileName:    fmt.Sprintf("%s_TU%s_%s.bin", strings.ToUpper(titleID), u.Version, media.MediaID),
+ 				Source:      "xboxunity",
+@@ -995,7 +1105,7 @@ func (s *Service) matchesGameName(candidateNameLower, searchNameLower, titleID s
+ func guessContentTypeFromName(name string) string {
+ 	lower := strings.ToLower(name)
+ 	if isTitleUpdateEntry(name) {
+-		return "00005000"
++		return "000B0000"
+ 	}
+ 	if strings.Contains(lower, "(xbla)") || strings.Contains(lower, "arcade") {
+ 		return "00001000"
+@@ -1011,6 +1121,11 @@ func guessContentTypeFromName(name string) string {
+ 
+ // QueueContentDownload prepares a content file for download & FTP.
+ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn *models.XboxConnection) error {
++	// Callers that only know the title ID used to produce a queue key of
++	// " - Title Update v80", which showed up as a nameless job.
++	if strings.TrimSpace(req.GameName) == "" {
++		req.GameName = strings.ToUpper(req.TitleID)
++	}
+ 	queueKey := req.GameName + " - " + req.DisplayName
+ 	safeName := helpers.SanitizeFilename(req.GameName + "_" + req.DisplayName)
+ 	gameDir := filepath.Join(s.App.ToolsDir, "Ready", safeName)
+@@ -1043,19 +1158,36 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
+ 		}
+ 		localPath := filepath.Join(gameDir, fileName)
+ 		s.App.LogStatus(queueKey, "Processing", fmt.Sprintf("Downloading %s…", fileName))
+-		if err := s.downloadURLToFile(req.SourceURL, localPath); err != nil {
++		serverName, err := s.downloadURLToFile(req.SourceURL, localPath)
++		if err != nil {
+ 			s.App.LogStatus(queueKey, "Error", fmt.Sprintf("Download failed: %v", err))
+ 			return err
+ 		}
++		// Keep the file under the name the source gave it. The local name is
++		// also the remote name - here and in the persisted retry, which
++		// uploads the folder as-is - so rename once, locally.
++		if serverName != "" && serverName != fileName {
++			renamed := filepath.Join(gameDir, serverName)
++			if rerr := os.Rename(localPath, renamed); rerr == nil {
++				s.App.Logf("CONTENT QUEUE: using source filename %s (was %s)", serverName, fileName)
++				fileName, localPath = serverName, renamed
++			}
++		}
++		// The package header is authoritative about what it is; a catalog
++		// label is a guess. Trust the header whenever there is one.
++		if hdrCT := packageContentType(localPath); hdrCT != "" && !strings.EqualFold(hdrCT, req.ContentType) {
++			s.App.Logf("CONTENT QUEUE: header says content type %s, catalog said %s - using header", hdrCT, req.ContentType)
++			req.ContentType = hdrCT
++		}
+ 
+ 		if xboxConn != nil && xboxConn.Mode == "ftp" {
+ 			drive := strings.TrimSuffix(xboxConn.Drive, ":")
+-			base := fmt.Sprintf("/%s/Content/0000000000000000/%s/%s", drive, strings.ToUpper(req.TitleID), strings.ToLower(req.ContentType))
++			base := fmt.Sprintf("/%s/Content/0000000000000000/%s/%s", drive, strings.ToUpper(req.TitleID), strings.ToUpper(req.ContentType))
  			s.App.LogStatus(queueKey, "Processing", fmt.Sprintf("FTP uploading to %s…", base))
  			fc, err := s.FTP.ConnectWithRetry(xboxConn.IP)
  			if err != nil {
@@ -565,12 +849,17 @@ index d295cf1..8ebd618 100644
  			}
  			defer s.FTP.QuitConn(fc)
  			ftp.MkdirAll(fc, base)
-@@ -1073,8 +1169,12 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
+@@ -1072,9 +1204,16 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
+ 				Size:        info.Size(),
  			})
  			var xfer int64
- 			if err := s.FTP.UploadFile(fc, localPath, base+"/"+fileName, req.GameName, &xfer, info.Size(), 1, 1, time.Now(), new(float64)); err != nil {
+-			if err := s.FTP.UploadFile(fc, localPath, base+"/"+fileName, req.GameName, &xfer, info.Size(), 1, 1, time.Now(), new(float64)); err != nil {
 -				s.App.LogStatus(queueKey, "Error", fmt.Sprintf("FTP upload: %v", err))
 -				return err
++			// Progress is reported under the job's own queue key. Reporting it
++			// under req.GameName created a second queue entry, named after the
++			// game (or blank), that never received a finished state.
++			if err := s.FTP.UploadFile(fc, localPath, base+"/"+fileName, queueKey, &xfer, info.Size(), 1, 1, time.Now(), new(float64)); err != nil {
 +				// Release this console's FTP slot before the retry worker
 +				// tries to take it, then hand the install to the same
 +				// persisted queue that games use.
@@ -580,6 +869,77 @@ index d295cf1..8ebd618 100644
  			}
  			os.RemoveAll(gameDir)
  			// A fresh TU must leave exactly one active file: disable every
+@@ -1089,7 +1228,7 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
+ 			}
+ 			s.App.LogFTPComplete(queueKey, req.TitleID, xboxConn.IP)
+ 		} else {
+-			relPath := fmt.Sprintf("Content\\0000000000000000\\%s\\%s\\", strings.ToUpper(req.TitleID), strings.ToLower(req.ContentType))
++			relPath := fmt.Sprintf("Content\\0000000000000000\\%s\\%s\\", strings.ToUpper(req.TitleID), strings.ToUpper(req.ContentType))
+ 			s.updateContentINI(gameDir, req.GameName, req.TitleID, fileName, relPath)
+ 			s.App.LogStatus(queueKey, "Ready", "Ready to Install")
+ 		}
+@@ -1233,22 +1372,54 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
+ 	return nil
+ }
+ 
+-func (s *Service) downloadURLToFile(url, dest string) error {
++// downloadURLToFile saves url to dest and returns the filename the server
++// asked for in Content-Disposition, if it gave a usable one.
++//
++// That name matters for title updates: XboxUnity serves them under the name
++// Xbox Live uses (tu00000001_00000000 for every Minecraft update, for
++// example), which is how the console and Aurora's own downloader store them.
++func (s *Service) downloadURLToFile(url, dest string) (string, error) {
+ 	resp, err := http.Get(url)
+ 	if err != nil {
+-		return err
++		return "", err
+ 	}
+ 	defer resp.Body.Close()
+ 	if resp.StatusCode != 200 {
+-		return fmt.Errorf("HTTP %d", resp.StatusCode)
++		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+ 	}
+ 	f, err := os.Create(dest)
+ 	if err != nil {
+-		return err
++		return "", err
+ 	}
+-	defer f.Close()
+-	_, err = f.ReadFrom(resp.Body)
+-	return err
++	written, err := f.ReadFrom(resp.Body)
++	if closeErr := f.Close(); err == nil {
++		err = closeErr
++	}
++	if err != nil {
++		return "", err
++	}
++	if resp.ContentLength > 0 && written != resp.ContentLength {
++		return "", fmt.Errorf("short download: got %d of %d bytes", written, resp.ContentLength)
++	}
++	return contentDispositionFilename(resp.Header.Get("Content-Disposition")), nil
++}
++
++// contentDispositionFilename extracts a filename that is safe to use as an
++// FATX file name, or "" if the header is absent or the name is unusable.
++func contentDispositionFilename(header string) string {
++	if header == "" {
++		return ""
++	}
++	_, params, err := mime.ParseMediaType(header)
++	if err != nil {
++		return ""
++	}
++	name := strings.TrimSpace(params["filename"])
++	if name == "" || name != filepath.Base(name) || strings.ContainsAny(name, `/\:*?"<>|`) ||
++		strings.HasPrefix(name, ".") || len(name) > 42 {
++		return ""
++	}
++	return name
+ }
+ 
+ func (s *Service) updateContentINI(dir, gameName, titleID, fileName, relPath string) {
 diff --git a/src/server/services/content/content_scan_filter_test.go b/src/server/services/content/content_scan_filter_test.go
 new file mode 100644
 index 0000000..f58bbbe
@@ -612,6 +972,102 @@ index 0000000..f58bbbe
 +				t.Errorf("size %d accepted=%v, want %v", testCase.size, got, testCase.want)
 +			}
 +		})
++	}
++}
+diff --git a/src/server/services/content/content_tu_test.go b/src/server/services/content/content_tu_test.go
+new file mode 100644
+index 0000000..ac1b4d2
+--- /dev/null
++++ b/src/server/services/content/content_tu_test.go
+@@ -0,0 +1,90 @@
++package content
++
++import (
++	"encoding/binary"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++// 00005000 is the Original Xbox game type. Only 000B0000 is a title update.
++func TestIsTUContentType(t *testing.T) {
++	cases := map[string]bool{
++		"000B0000": true,
++		"000b0000": true,
++		"00005000": false, // Original Xbox game, not an update
++		"00000002": false,
++		"00007000": false,
++		"":         false,
++	}
++	for ct, want := range cases {
++		if got := isTUContentType(ct); got != want {
++			t.Errorf("isTUContentType(%q) = %v, want %v", ct, got, want)
++		}
++	}
++}
++
++func TestGuessContentTypeFromNameUsesTUType(t *testing.T) {
++	name := "Some Game (Title Update 5)"
++	if !isTitleUpdateEntry(name) {
++		t.Fatalf("precondition: %q should be recognised as a title update", name)
++	}
++	if got := guessContentTypeFromName(name); got != "000B0000" {
++		t.Errorf("title update entry guessed as %q, want 000B0000", got)
++	}
++}
++
++// XboxUnity serves title updates as "attachment; filename=tu00000001_00000000".
++// Anything that is not a plain FATX-safe basename must be rejected.
++func TestContentDispositionFilename(t *testing.T) {
++	cases := []struct{ header, want string }{
++		{"attachment; filename=tu00000001_00000000", "tu00000001_00000000"},
++		{`attachment; filename="tu00000002_00000000"`, "tu00000002_00000000"},
++		{"", ""},
++		{"attachment", ""},
++		{"attachment; filename=../../etc/passwd", ""},
++		{`attachment; filename="a\b"`, ""},
++		{"attachment; filename=.godsend.json", ""},
++		{"attachment; filename=" + string(make([]byte, 0)) + "this_name_is_far_too_long_for_an_fatx_volume_entry", ""},
++		{"not a valid ; ; header===", ""},
++	}
++	for _, testCase := range cases {
++		if got := contentDispositionFilename(testCase.header); got != testCase.want {
++			t.Errorf("contentDispositionFilename(%q) = %q, want %q", testCase.header, got, testCase.want)
++		}
++	}
++}
++
++func writePackage(t *testing.T, magic string, contentType uint32) string {
++	t.Helper()
++	h := make([]byte, 0x400)
++	copy(h, magic)
++	binary.BigEndian.PutUint32(h[0x344:], contentType)
++	binary.BigEndian.PutUint32(h[0x360:], 0x584111F7)
++	path := filepath.Join(t.TempDir(), "pkg")
++	if err := os.WriteFile(path, h, 0644); err != nil {
++		t.Fatal(err)
++	}
++	return path
++}
++
++// The header is what decides where a package goes, not the catalog label.
++func TestPackageContentTypeReadsHeader(t *testing.T) {
++	if got := packageContentType(writePackage(t, "LIVE", 0x000B0000)); got != "000B0000" {
++		t.Errorf("LIVE title update read as %q, want 000B0000", got)
++	}
++	if got := packageContentType(writePackage(t, "PIRS", 0x00000002)); got != "00000002" {
++		t.Errorf("PIRS DLC read as %q, want 00000002", got)
++	}
++	if got := packageContentType(writePackage(t, "NOPE", 0x000B0000)); got != "" {
++		t.Errorf("non-package read as %q, want empty", got)
++	}
++	short := filepath.Join(t.TempDir(), "short")
++	os.WriteFile(short, []byte("LIVE"), 0644)
++	if got := packageContentType(short); got != "" {
++		t.Errorf("truncated file read as %q, want empty", got)
++	}
++	if got := packageContentType(filepath.Join(t.TempDir(), "missing")); got != "" {
++		t.Errorf("missing file read as %q, want empty", got)
 +	}
 +}
 diff --git a/src/server/services/pipeline/digital.go b/src/server/services/pipeline/digital.go

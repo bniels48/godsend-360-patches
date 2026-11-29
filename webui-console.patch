@@ -61,15 +61,16 @@ index 9e90f0e..d04aea0 100644
  var webUI embed.FS
  
 diff --git a/integration/webui_artwork_sync.go b/integration/webui_artwork_sync.go
-index 7450537..b6d5d89 100644
+index 7450537..5a398e8 100644
 --- a/integration/webui_artwork_sync.go
 +++ b/integration/webui_artwork_sync.go
-@@ -97,7 +97,9 @@ func (d *Deps) handleWebUIArtworkConfig(w stdhttp.ResponseWriter, r *stdhttp.Req
+@@ -97,7 +97,10 @@ func (d *Deps) handleWebUIArtworkConfig(w stdhttp.ResponseWriter, r *stdhttp.Req
  }
  
  func (d *Deps) installWebUIHooks() {
 -	app.SetWebUIFTPCompleteHook(func(gameName, titleID, xboxIP string) {
 +	d.applyStoredCFSolver()
++	d.applyStoredIAAuth()
 +	d.InstallXboxIndexHooks()
 +	app.AddWebUIFTPCompleteHook(func(gameName, titleID, xboxIP string) {
  		config := d.readArtworkConfig()
@@ -849,12 +850,25 @@ index c5deb8d..e6a4ca5 100644
 +		"ready_dir":    filepath.Join(d.App.ToolsDir, "Ready"),
  	})
  }
+diff --git a/integration/webui_queue.go b/integration/webui_queue.go
+index da5e0cb..31c2768 100644
+--- a/integration/webui_queue.go
++++ b/integration/webui_queue.go
+@@ -192,7 +192,7 @@ func normalizeQueueItem(in *queueItem) (queueItem, error) {
+ 		item.Drive = "Hdd1:"
+ 	}
+ 	switch item.Source {
+-	case "", "local", "minerva", "ia", "rom":
++	case "", "local", "minerva", "ia", "rom", "dlxb":
+ 	default:
+ 		return queueItem{}, badQueueRequest("unknown source %q", item.Source)
+ 	}
 diff --git a/integration/webui_settings.go b/integration/webui_settings.go
 new file mode 100644
-index 0000000..59005c9
+index 0000000..62b912e
 --- /dev/null
 +++ b/integration/webui_settings.go
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,268 @@
 +package http
 +
 +import (
@@ -876,16 +890,91 @@ index 0000000..59005c9
 +	AuroraRoot  string `json:"aurora_root"`
 +	Language    string `json:"language"`
 +	CFSolverURL string `json:"cf_solver_url"`
++	// DlxbEnabled shows dlxbgame.com as a catalog source. Off by default:
++	// it is a third-party site, and the desktop app also keeps it opt-in.
++	DlxbEnabled bool `json:"dlxb_enabled"`
++	// Internet Archive credentials. Stored server-side only and never
++	// returned by GET - the API has no authentication, so anything it echoes
++	// is readable by every device on the network.
++	IACookie        string `json:"ia_cookie,omitempty"`
++	IAAuthorization string `json:"ia_authorization,omitempty"`
++}
++
++// webUISettingsView is what GET returns: the stored settings with the
++// credentials replaced by whether each one is set.
++type webUISettingsView struct {
++	XboxIP             string `json:"xbox_ip"`
++	AuroraRoot         string `json:"aurora_root"`
++	Language           string `json:"language"`
++	CFSolverURL        string `json:"cf_solver_url"`
++	DlxbEnabled        bool   `json:"dlxb_enabled"`
++	IACookieSet        bool   `json:"ia_cookie_set"`
++	IAAuthorizationSet bool   `json:"ia_authorization_set"`
++}
++
++func (s webUISettings) view() webUISettingsView {
++	return webUISettingsView{
++		XboxIP: s.XboxIP, AuroraRoot: s.AuroraRoot, Language: s.Language,
++		CFSolverURL: s.CFSolverURL, DlxbEnabled: s.DlxbEnabled,
++		IACookieSet:        strings.TrimSpace(s.IACookie) != "",
++		IAAuthorizationSet: strings.TrimSpace(s.IAAuthorization) != "",
++	}
 +}
 +
 +// webUISettingsPatch mirrors webUISettings with pointer fields so an absent
 +// key leaves the stored value untouched while an explicit empty string clears
 +// it. That lets a page save one setting without clobbering the others.
 +type webUISettingsPatch struct {
-+	XboxIP      *string `json:"xbox_ip"`
-+	AuroraRoot  *string `json:"aurora_root"`
-+	Language    *string `json:"language"`
-+	CFSolverURL *string `json:"cf_solver_url"`
++	XboxIP          *string `json:"xbox_ip"`
++	AuroraRoot      *string `json:"aurora_root"`
++	Language        *string `json:"language"`
++	CFSolverURL     *string `json:"cf_solver_url"`
++	DlxbEnabled     *bool   `json:"dlxb_enabled"`
++	IACookie        *string `json:"ia_cookie"`
++	IAAuthorization *string `json:"ia_authorization"`
++}
++
++// validIAHeaderValue rejects anything that could not be sent as a single HTTP
++// header value. A stray newline would otherwise let a pasted value inject a
++// second header into every Internet Archive request.
++func validIAHeaderValue(raw string, max int) bool {
++	if len(raw) > max {
++		return false
++	}
++	for _, r := range raw {
++		if r < 0x20 || r == 0x7f {
++			return false
++		}
++	}
++	return true
++}
++
++// applyIAAuth publishes the stored credentials into the environment and has
++// the app re-read them. Requests build their IA headers from the app at the
++// point of use, so this takes effect without a restart.
++func (d *Deps) applyIAAuth(cookie, authorization string) {
++	os.Setenv("GODSEND_IA_COOKIE", strings.TrimSpace(cookie))
++	os.Setenv("GODSEND_IA_AUTHORIZATION", strings.TrimSpace(authorization))
++	if d.App != nil {
++		d.App.LoadIAAuthFromEnv()
++	}
++}
++
++// applyStoredIAAuth restores saved credentials at startup. As with the solver
++// URL, values set in the server's own environment win.
++func (d *Deps) applyStoredIAAuth() {
++	if d.App == nil {
++		return
++	}
++	if strings.TrimSpace(os.Getenv("GODSEND_IA_COOKIE")) != "" || strings.TrimSpace(os.Getenv("GODSEND_IA_AUTHORIZATION")) != "" {
++		return
++	}
++	stored := d.readWebUISettings()
++	if strings.TrimSpace(stored.IACookie) == "" && strings.TrimSpace(stored.IAAuthorization) == "" {
++		return
++	}
++	d.applyIAAuth(stored.IACookie, stored.IAAuthorization)
++	d.App.Logf("WEBUI: Internet Archive credentials set from saved settings")
 +}
 +
 +func (d *Deps) webUISettingsPath() string {
@@ -975,7 +1064,7 @@ index 0000000..59005c9
 +func (d *Deps) handleWebUISettings(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 +	if r.Method == stdhttp.MethodGet {
 +		w.Header().Set("Content-Type", "application/json")
-+		json.NewEncoder(w).Encode(d.readWebUISettings())
++		json.NewEncoder(w).Encode(d.readWebUISettings().view())
 +		return
 +	}
 +	if r.Method != stdhttp.MethodPost {
@@ -984,7 +1073,7 @@ index 0000000..59005c9
 +	}
 +
 +	var patch webUISettingsPatch
-+	if err := json.NewDecoder(stdhttp.MaxBytesReader(w, r.Body, 4096)).Decode(&patch); err != nil {
++	if err := json.NewDecoder(stdhttp.MaxBytesReader(w, r.Body, 16<<10)).Decode(&patch); err != nil {
 +		jsonError(w, stdhttp.StatusBadRequest, "invalid JSON body")
 +		return
 +	}
@@ -1004,6 +1093,14 @@ index 0000000..59005c9
 +		jsonError(w, stdhttp.StatusBadRequest, "cf_solver_url must be an http(s) URL or empty")
 +		return
 +	}
++	if patch.IACookie != nil && !validIAHeaderValue(*patch.IACookie, 8192) {
++		jsonError(w, stdhttp.StatusBadRequest, "ia_cookie must be a single line of at most 8192 characters")
++		return
++	}
++	if patch.IAAuthorization != nil && !validIAHeaderValue(*patch.IAAuthorization, 1024) {
++		jsonError(w, stdhttp.StatusBadRequest, "ia_authorization must be a single line of at most 1024 characters")
++		return
++	}
 +
 +	settings := d.readWebUISettings()
 +	if patch.XboxIP != nil {
@@ -1018,6 +1115,15 @@ index 0000000..59005c9
 +	if patch.CFSolverURL != nil {
 +		settings.CFSolverURL = strings.TrimSpace(*patch.CFSolverURL)
 +	}
++	if patch.DlxbEnabled != nil {
++		settings.DlxbEnabled = *patch.DlxbEnabled
++	}
++	if patch.IACookie != nil {
++		settings.IACookie = strings.TrimSpace(*patch.IACookie)
++	}
++	if patch.IAAuthorization != nil {
++		settings.IAAuthorization = strings.TrimSpace(*patch.IAAuthorization)
++	}
 +	if err := d.writeWebUISettings(settings); err != nil {
 +		jsonError(w, 500, err.Error())
 +		return
@@ -1025,8 +1131,166 @@ index 0000000..59005c9
 +	if patch.CFSolverURL != nil {
 +		applyCFSolver(settings.CFSolverURL)
 +	}
++	if patch.IACookie != nil || patch.IAAuthorization != nil {
++		d.applyIAAuth(settings.IACookie, settings.IAAuthorization)
++	}
 +	w.Header().Set("Content-Type", "application/json")
-+	json.NewEncoder(w).Encode(settings)
++	json.NewEncoder(w).Encode(settings.view())
++}
+diff --git a/integration/webui_settings_test.go b/integration/webui_settings_test.go
+new file mode 100644
+index 0000000..4bb2c69
+--- /dev/null
++++ b/integration/webui_settings_test.go
+@@ -0,0 +1,149 @@
++package http
++
++import (
++	"encoding/json"
++	stdhttp "net/http"
++	"net/http/httptest"
++	"os"
++	"strings"
++	"testing"
++
++	"godsend/app"
++)
++
++func newSettingsDeps(t *testing.T) *Deps {
++	t.Helper()
++	t.Setenv("GODSEND_IA_COOKIE", "")
++	t.Setenv("GODSEND_IA_AUTHORIZATION", "")
++	return &Deps{App: &app.App{ToolsDir: t.TempDir()}}
++}
++
++func postSettings(t *testing.T, d *Deps, body string) *httptest.ResponseRecorder {
++	t.Helper()
++	rec := httptest.NewRecorder()
++	d.handleWebUISettings(rec, httptest.NewRequest(stdhttp.MethodPost, "/webui/settings", strings.NewReader(body)))
++	return rec
++}
++
++// The API has no authentication, so a stored credential must never appear in
++// any response - not from POST, not from a later GET.
++func TestWebUISettingsNeverReturnIACredentials(t *testing.T) {
++	d := newSettingsDeps(t)
++	const cookie = "logged-in-user=someone%40example.com; logged-in-sig=SECRETSIG"
++	const auth = "LOW ACCESSKEY:SECRETKEY"
++
++	rec := postSettings(t, d, `{"ia_cookie":"`+cookie+`","ia_authorization":"`+auth+`"}`)
++	if rec.Code != stdhttp.StatusOK {
++		t.Fatalf("POST status %d: %s", rec.Code, rec.Body.String())
++	}
++	for _, secret := range []string{"SECRETSIG", "SECRETKEY"} {
++		if strings.Contains(rec.Body.String(), secret) {
++			t.Fatalf("POST response leaked %s: %s", secret, rec.Body.String())
++		}
++	}
++
++	get := httptest.NewRecorder()
++	d.handleWebUISettings(get, httptest.NewRequest(stdhttp.MethodGet, "/webui/settings", nil))
++	for _, secret := range []string{"SECRETSIG", "SECRETKEY"} {
++		if strings.Contains(get.Body.String(), secret) {
++			t.Fatalf("GET response leaked %s: %s", secret, get.Body.String())
++		}
++	}
++	var view webUISettingsView
++	if err := json.Unmarshal(get.Body.Bytes(), &view); err != nil {
++		t.Fatal(err)
++	}
++	if !view.IACookieSet || !view.IAAuthorizationSet {
++		t.Errorf("expected both credentials reported as set, got %+v", view)
++	}
++
++	// Applied live: the app's request headers now carry them.
++	if d.App.IACookieHeader != cookie || d.App.IAAuthorizationHeader != auth {
++		t.Errorf("credentials not applied to the app: cookie=%q auth=%q", d.App.IACookieHeader, d.App.IAAuthorizationHeader)
++	}
++}
++
++func TestWebUISettingsSavingOneCredentialKeepsTheOther(t *testing.T) {
++	d := newSettingsDeps(t)
++	postSettings(t, d, `{"ia_cookie":"a=b","ia_authorization":"LOW x:y"}`)
++	postSettings(t, d, `{"ia_cookie":"c=d"}`)
++	stored := d.readWebUISettings()
++	if stored.IACookie != "c=d" || stored.IAAuthorization != "LOW x:y" {
++		t.Errorf("partial save clobbered a field: %+v", stored)
++	}
++	postSettings(t, d, `{"ia_cookie":"","ia_authorization":""}`)
++	stored = d.readWebUISettings()
++	if stored.IACookie != "" || stored.IAAuthorization != "" {
++		t.Errorf("explicit empty values should clear: %+v", stored)
++	}
++	if d.App.IACookieHeader != "" || d.App.IAAuthorizationHeader != "" {
++		t.Errorf("clearing did not reach the app")
++	}
++}
++
++// A newline in a pasted value would inject a second header into every
++// Internet Archive request.
++func TestWebUISettingsRejectsHeaderInjection(t *testing.T) {
++	d := newSettingsDeps(t)
++	for _, body := range []string{
++		`{"ia_cookie":"a=b\r\nX-Evil: 1"}`,
++		`{"ia_authorization":"LOW x:y\nHost: evil"}`,
++		`{"ia_cookie":"tab\there"}`,
++	} {
++		if rec := postSettings(t, d, body); rec.Code != stdhttp.StatusBadRequest {
++			t.Errorf("%s: status %d, want 400", body, rec.Code)
++		}
++	}
++	if rec := postSettings(t, d, `{"ia_authorization":"`+strings.Repeat("x", 2000)+`"}`); rec.Code != stdhttp.StatusBadRequest {
++		t.Errorf("oversized authorization: status %d, want 400", rec.Code)
++	}
++}
++
++func TestWebUISettingsDlxbToggle(t *testing.T) {
++	d := newSettingsDeps(t)
++	if d.readWebUISettings().DlxbEnabled {
++		t.Fatal("dlxb must default to off")
++	}
++	postSettings(t, d, `{"dlxb_enabled":true}`)
++	if !d.readWebUISettings().DlxbEnabled {
++		t.Fatal("dlxb_enabled did not persist")
++	}
++	// Saving an unrelated field leaves it alone.
++	postSettings(t, d, `{"language":"en"}`)
++	if !d.readWebUISettings().DlxbEnabled {
++		t.Fatal("an unrelated save switched dlxb off")
++	}
++}
++
++// The settings file now holds credentials, so it must not be world-readable.
++func TestWebUISettingsFileIsPrivate(t *testing.T) {
++	d := newSettingsDeps(t)
++	postSettings(t, d, `{"ia_cookie":"a=b"}`)
++	info, err := os.Stat(d.webUISettingsPath())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if info.Mode().Perm()&0o077 != 0 {
++		t.Errorf("settings file mode %v is readable by others", info.Mode().Perm())
++	}
++}
++
++// Saved credentials are restored at startup, but an operator-set environment
++// value wins.
++func TestApplyStoredIAAuthRespectsEnvironment(t *testing.T) {
++	d := newSettingsDeps(t)
++	postSettings(t, d, `{"ia_cookie":"stored=1"}`)
++	d.App.IACookieHeader = ""
++	os.Setenv("GODSEND_IA_COOKIE", "")
++	d.applyStoredIAAuth()
++	if d.App.IACookieHeader != "stored=1" {
++		t.Errorf("stored cookie not restored: %q", d.App.IACookieHeader)
++	}
++
++	t.Setenv("GODSEND_IA_COOKIE", "from-env=1")
++	d.App.LoadIAAuthFromEnv()
++	d.applyStoredIAAuth()
++	if d.App.IACookieHeader != "from-env=1" {
++		t.Errorf("environment value was overridden: %q", d.App.IACookieHeader)
++	}
 +}
 diff --git a/integration/webui_xbox_index.go b/integration/webui_xbox_index.go
 new file mode 100644
@@ -1917,7 +2181,7 @@ index 0000000..e0a18f8
 +	}
 +}
 diff --git a/scripts/integrate.mjs b/scripts/integrate.mjs
-index 47d60ee..5782e40 100644
+index 47d60ee..e55517d 100644
 --- a/scripts/integrate.mjs
 +++ b/scripts/integrate.mjs
 @@ -45,6 +45,12 @@ try {
@@ -1938,7 +2202,7 @@ index 47d60ee..5782e40 100644
    await cp(path.join(project, 'integration/serve_webui_test.go'), path.join(handlers, 'serve_webui_test.go'))
    await cp(path.join(project, 'integration/app_webui_events.go'), path.join(upstream, 'src/server/app/webui_events.go'))
 -  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go']) {
-+  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go', 'webui_settings.go', 'webui_aurora_cache.go', 'webui_aurora_cache_test.go', 'webui_xbox_index.go', 'webui_xbox_index_test.go']) {
++  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go', 'webui_settings.go', 'webui_aurora_cache.go', 'webui_aurora_cache_test.go', 'webui_xbox_index.go', 'webui_xbox_index_test.go', 'webui_settings_test.go']) {
      await cp(path.join(project, 'integration', file), path.join(handlers, file))
    }
    await cp(path.join(project, 'aurora-scripts/ArchiveFallback'), path.join(upstream, 'aurora-scripts-archive-fallback'), { recursive: true, force: true })
@@ -1971,18 +2235,94 @@ index 47d60ee..5782e40 100644
  } catch (error) {
    console.error(error.message)
 diff --git a/src/App.tsx b/src/App.tsx
-index b489b1f..e0db86f 100644
+index b489b1f..6741384 100644
 --- a/src/App.tsx
 +++ b/src/App.tsx
 @@ -8,6 +8,7 @@ import { ContentManager, FtpManager, IsoTools, SaveManager, XboxLibrary } from '
  import { IsoUpload, WaitingQueue, Wishlist, useScheduler } from './queue'
  import { ServerTools } from './settings-tools'
  import { ServerLogs } from './logs'
-+import { getWebUISettings, saveWebUISettings } from './api'
++import { DLXB_SETTING_EVENT, getWebUISettings, saveWebUISettings } from './api'
  
  const platforms = [
    { id: 'xbox360', label: 'platformXbox360' },
-@@ -304,10 +305,25 @@ export default function App() {
+@@ -19,12 +20,19 @@ const platforms = [
+   { id: 'games', label: 'platformGames' },
+ ] satisfies { id: string; label: TranslationKey }[]
+ 
+-const sources: { id: Source; label: TranslationKey }[] = [
++const baseSources: { id: Source; label: TranslationKey }[] = [
+   { id: 'local', label: 'sourceLocal' },
+   { id: 'minerva', label: 'sourceMinerva' },
+   { id: 'ia', label: 'sourceIa' },
+   { id: 'rom', label: 'sourceRom' },
+ ]
++// dlxbgame.com is opt-in from the Configuration page. The server picks it by
++// platform: disc ISOs (installed as GOD) or Jtag/RGH builds (installed as XEX).
++const dlxbSource: { id: Source; label: TranslationKey } = { id: 'dlxb', label: 'sourceDlxb' }
++const dlxbPlatforms = [
++  { id: 'dlxb', label: 'platformDlxbIso' },
++  { id: 'dlxb_rgh', label: 'platformDlxbRgh' },
++] satisfies { id: string; label: TranslationKey }[]
+ 
+ type Page = 'catalog' | 'queue' | 'wishlist' | 'library' | 'ftp' | 'content' | 'saves' | 'iso' | 'logs' | 'settings'
+ type RouteState = { page: Page; source: Source; platform: string; search: string; limit: number }
+@@ -34,10 +42,10 @@ function readRouteState(): RouteState {
+   const requestedPage = params.get('view') as Page | null
+   const validPages: Page[] = ['catalog', 'queue', 'wishlist', 'library', 'ftp', 'content', 'saves', 'iso', 'logs', 'settings']
+   const requestedSource = params.get('source') as Source | null
+-  const validSources: Source[] = ['local', 'minerva', 'ia', 'rom']
++  const validSources: Source[] = ['local', 'minerva', 'ia', 'rom', 'dlxb']
+   const source = requestedSource && validSources.includes(requestedSource) ? requestedSource : 'minerva'
+-  const requestedPlatform = params.get('platform') || (source === 'rom' ? 'rom_nes' : 'xbox360')
+-  const validPlatforms = platforms.map(item => item.id)
++  const requestedPlatform = params.get('platform') || (source === 'rom' ? 'rom_nes' : source === 'dlxb' ? 'dlxb' : 'xbox360')
++  const validPlatforms = [...platforms, ...dlxbPlatforms].map(item => item.id)
+   const requestedLimit = Number(params.get('limit'))
+   return {
+     page: requestedPage && validPages.includes(requestedPage) ? requestedPage : 'catalog',
+@@ -134,7 +142,9 @@ function QueueDialog({ game, platform, source, ip, defaultDrive, onClose, onQueu
+   const [cover, setCover] = useState<string | null>(null)
+   const [busy, setBusy] = useState(false)
+   const [error, setError] = useState<unknown>(null)
+-  const hasMethods = source === 'local' || ['xbox360', 'xbox', 'games'].includes(platform)
++  const hasMethods = source === 'local' || ['xbox360', 'xbox', 'games', 'dlxb'].includes(platform)
++  // Jtag/RGH builds from dlxbgame only make sense as XEX installs.
++  const fixedInstallType: InstallType = platform === 'dlxb_rgh' ? 'xex' : 'god'
+ 
+   useEffect(() => {
+     let active = true
+@@ -158,7 +168,7 @@ function QueueDialog({ game, platform, source, ip, defaultDrive, onClose, onQueu
+     if (!isIp(ip)) { setError(new LocalizedError('ipRequiredBeforeQueue')); return }
+     setBusy(true); setError(null)
+     try {
+-      const entry = { game, platform, source, ip: ip.trim(), drive, installType: hasMethods ? installType : 'god' as InstallType }
++      const entry = { game, platform, source, ip: ip.trim(), drive, installType: hasMethods ? installType : fixedInstallType }
+       if (target === 'wishlist') { await addToWishlist(entry); onWishlisted() }
+       else onQueued(await enqueueGame(entry))
+     } catch (cause) { setError(cause) }
+@@ -169,9 +179,9 @@ function QueueDialog({ game, platform, source, ip, defaultDrive, onClose, onQueu
+     <section className="modal" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+       <div className="modal-head"><span className="eyebrow">{t('sendToXbox')}</span><button className="icon-button" aria-label={t('close')} onClick={onClose}>×</button></div>
+       <h2 id="dialog-title">{game}</h2>
+-      <p className="modal-subtitle">{source === 'local' ? t('localLibrary') : `${t(sources.find(item => item.id === source)?.label || 'sourceMinerva')} · ${platform.startsWith('rom_') ? platform.slice(4).toUpperCase() : t(platforms.find(item => item.id === platform)?.label || 'platformXbox360')}`}</p>
++      <p className="modal-subtitle">{source === 'local' ? t('localLibrary') : `${t([...baseSources, dlxbSource].find(item => item.id === source)?.label || 'sourceMinerva')} · ${platform.startsWith('rom_') ? platform.slice(4).toUpperCase() : t([...platforms, ...dlxbPlatforms].find(item => item.id === platform)?.label || 'platformXbox360')}`}</p>
+       {cover && <img className="queue-dialog-cover" src={cover} alt={t('artworkCover')} />}
+-      <p className="source-guidance">{t(source === 'local' ? 'guidanceLocal' : source === 'minerva' ? 'guidanceMinerva' : source === 'ia' ? 'guidanceIa' : 'guidanceRom')}</p>
++      <p className="source-guidance">{t(source === 'local' ? 'guidanceLocal' : source === 'minerva' ? 'guidanceMinerva' : source === 'ia' ? 'guidanceIa' : source === 'dlxb' ? 'guidanceDlxb' : 'guidanceRom')}</p>
+       {discInfo && <div className="queue-disc-details"><span className="eyebrow">{t('discInfo')} · {t(discInfo.probed ? 'discInfoExact' : 'discInfoEstimated')}</span><div><span>{t('titleId')}: <strong>{discInfo.title_id || '—'}</strong></span><span>{t('disc', { number: discInfo.disc_number || '?', count: discInfo.disc_count || '?' })}</span><span>{t('recommendedFormat')}: <strong>{discInfo.recommendation?.toUpperCase() || '—'}</strong></span></div></div>}
+       <label className="field"><span>{t('destinationDrive')}</span>
+         <select value={drive} onChange={event => setDrive(event.target.value)}>
+@@ -199,6 +209,8 @@ export default function App() {
+   const [limit, setLimit] = useState(() => readRouteState().limit)
+   const [catalog, setCatalog] = useState<BrowseResult>({ games: [] })
+   const [romSystems, setRomSystems] = useState<Array<{ id: string; name: string }>>([])
++  const [dlxbEnabled, setDlxbEnabled] = useState(false)
++  const sources = dlxbEnabled ? [...baseSources, dlxbSource] : baseSources
+   const [catalogState, setCatalogState] = useState<'loading' | 'ready' | 'error'>('loading')
+   const [catalogError, setCatalogError] = useState<unknown>(null)
+   const [config, setConfig] = useState<ServerConfig | null>(null)
+@@ -304,10 +316,37 @@ export default function App() {
      if (xboxIp) void checkXbox(xboxIp)
    }, [xboxIp, checkXbox])
  
@@ -1992,6 +2332,7 @@ index b489b1f..e0db86f 100644
 +    let active = true
 +    void (async () => {
 +      const stored = await getWebUISettings().catch(() => null)
++      if (active && stored) setDlxbEnabled(Boolean(stored.dlxb_enabled))
 +      if (!active || !stored || !stored.xbox_ip) return
 +      try { localStorage.setItem('godsend.xboxIp', stored.xbox_ip) } catch { /* Storage may be disabled. */ }
 +      setXboxIp(previous => previous === stored.xbox_ip ? previous : stored.xbox_ip as string)
@@ -1999,6 +2340,17 @@ index b489b1f..e0db86f 100644
 +    })()
 +    return () => { active = false }
 +  }, [serverUrl]) // Re-read when the selected GODsend server changes.
++
++  // The Configuration page announces dlxbgame being switched on or off, so
++  // the catalog tabs follow without a reload.
++  useEffect(() => {
++    const onChange = (event: Event) => setDlxbEnabled(Boolean((event as CustomEvent<boolean>).detail))
++    window.addEventListener(DLXB_SETTING_EVENT, onChange)
++    return () => window.removeEventListener(DLXB_SETTING_EVENT, onChange)
++  }, [])
++  useEffect(() => {
++    if (!dlxbEnabled && source === 'dlxb') { setSource('minerva'); setPlatform('xbox360') }
++  }, [dlxbEnabled, source])
 +
    function saveXboxIp() {
      if (!isIp(ipInput)) { setXboxError(new LocalizedError('invalidIp')); return }
@@ -2008,21 +2360,48 @@ index b489b1f..e0db86f 100644
      setXboxIp(next)
      setXboxState('idle'); setXboxError(null); setNotice('xboxIpSaved')
    }
+@@ -382,8 +421,8 @@ export default function App() {
+         <div className="page-intro"><span className="eyebrow">{t('libraryEyebrow')}</span><h1>{t('chooseNextGame')}</h1><p>{t('exploreAvailable')}</p></div>
+         <div className="catalog-layout"><section className="catalog-panel">
+           <div className="section-heading"><div><span className="eyebrow">{t('source')}</span><h2>{t('exploreCatalog')}</h2></div><button className="icon-button" onClick={refreshCatalog} title={t('refreshCatalog')} aria-label={t('refreshCatalog')}>↻</button></div>
+-          <div className="tab-row" role="group" aria-label={t('gameSource')}>{sources.map(item => <button key={item.id} className={source === item.id ? 'tab active' : 'tab'} onClick={() => { setSource(item.id); if (item.id === 'rom' && !platform.startsWith('rom_')) setPlatform('rom_nes'); else if (item.id !== 'rom' && platform.startsWith('rom_')) setPlatform('xbox360') }}>{t(item.label)}</button>)}</div>
+-          {source !== 'local' && <div className="platform-row"><label htmlFor="platform">{t(source === 'rom' ? 'romSystem' : 'platform')}</label><select id="platform" value={platform} onChange={event => setPlatform(event.target.value)}>{source === 'rom' ? romSystems.length ? romSystems.map(item => <option key={item.id} value={`rom_${item.id}`}>{item.name}</option>) : <option value={platform}>{platform.replace(/^rom_/, '').toUpperCase()}</option> : platforms.map(item => <option key={item.id} value={item.id}>{t(item.label)}</option>)}</select></div>}
++          <div className="tab-row" role="group" aria-label={t('gameSource')}>{sources.map(item => <button key={item.id} className={source === item.id ? 'tab active' : 'tab'} onClick={() => { setSource(item.id); if (item.id === 'rom' && !platform.startsWith('rom_')) setPlatform('rom_nes'); else if (item.id === 'dlxb' && !platform.startsWith('dlxb')) setPlatform('dlxb'); else if (item.id !== 'rom' && item.id !== 'dlxb' && (platform.startsWith('rom_') || platform.startsWith('dlxb'))) setPlatform('xbox360') }}>{t(item.label)}</button>)}</div>
++          {source !== 'local' && <div className="platform-row"><label htmlFor="platform">{t(source === 'rom' ? 'romSystem' : 'platform')}</label><select id="platform" value={platform} onChange={event => setPlatform(event.target.value)}>{source === 'rom' ? romSystems.length ? romSystems.map(item => <option key={item.id} value={`rom_${item.id}`}>{item.name}</option>) : <option value={platform}>{platform.replace(/^rom_/, '').toUpperCase()}</option> : (source === 'dlxb' ? dlxbPlatforms : platforms).map(item => <option key={item.id} value={item.id}>{t(item.label)}</option>)}</select></div>}
+           {source === 'local' && <IsoUpload onUploaded={() => void refreshCatalog()} />}
+           <div className="search-row"><label className="search-field"><span aria-hidden="true">⌕</span><input value={search} onChange={event => { setSearch(event.target.value); setLimit(80) }} placeholder={t('searchPlaceholder')} aria-label={t('searchGames')} /></label><span className="result-count">{t(filtered.length === 1 ? 'oneTitle' : 'manyTitles', { count: filtered.length })}</span></div>
+           <div className="catalog-results">
 diff --git a/src/api.ts b/src/api.ts
-index 6a89686..67ddfdf 100644
+index 6a89686..54a8552 100644
 --- a/src/api.ts
 +++ b/src/api.ts
-@@ -81,6 +81,9 @@ export async function getServerLogs(after = 0): Promise<ServerLog[]> {
+@@ -1,4 +1,4 @@
+-export type Source = 'local' | 'minerva' | 'ia' | 'rom'
++export type Source = 'local' | 'minerva' | 'ia' | 'rom' | 'dlxb'
+ export type InstallType = 'god' | 'content' | 'xex'
+ export type Job = { game: string; state: string; message: string; kind?: 'game' | 'ftp'; progress?: number; removeId?: number }
+ export type ServerConfig = { default_drive?: string; custom_god_path?: string; custom_xex_path?: string }
+@@ -81,6 +81,19 @@ export async function getServerLogs(after = 0): Promise<ServerLog[]> {
  }
  export async function getArtworkSyncConfig(): Promise<ArtworkSyncConfig> { return (await request('/webui/artwork/config')).json() }
  export async function saveArtworkSyncConfig(config: ArtworkSyncConfig): Promise<ArtworkSyncConfig> { return jsonRequest('/webui/artwork/config', config) }
-+export type WebUISettings = { xbox_ip?: string; aurora_root?: string; language?: string; cf_solver_url?: string }
++// The credential fields are write-only: the server never returns them, only
++// whether each one is set (ia_cookie_set / ia_authorization_set).
++export type WebUISettings = {
++  xbox_ip?: string; aurora_root?: string; language?: string; cf_solver_url?: string
++  dlxb_enabled?: boolean
++  ia_cookie?: string; ia_authorization?: string
++  ia_cookie_set?: boolean; ia_authorization_set?: boolean
++}
++/** Fired on window when the dlxbgame source is switched on or off. */
++export const DLXB_SETTING_EVENT = 'godsend:dlxb-enabled'
++
 +export async function getWebUISettings(baseUrl?: string): Promise<WebUISettings> { return (await request('/webui/settings', undefined, baseUrl ?? apiBaseUrl)).json() }
 +export async function saveWebUISettings(patch: WebUISettings): Promise<WebUISettings> { return jsonRequest('/webui/settings', patch) }
  export async function syncAuroraArtwork(ip: string, root: string, titles: Array<{ title_id: string; name: string }>): Promise<number> {
    const data = await jsonRequest<{ queued: number }>('/webui/artwork/sync', { xbox_ip: ip, aurora_root: root, titles })
    return data.queued
-@@ -123,6 +126,21 @@ export async function ftpBatch(ip: string, ops: Array<Record<string, unknown>>,
+@@ -123,6 +136,21 @@ export async function ftpBatch(ip: string, ops: Array<Record<string, unknown>>,
    return Array.isArray(data.results) ? data.results : []
  }
  
@@ -2044,7 +2423,7 @@ index 6a89686..67ddfdf 100644
  export async function uploadBrowserFiles(ip: string, remotePath: string, files: File[]): Promise<void> {
    const body = new FormData()
    body.set('ip', ip)
-@@ -198,15 +216,49 @@ function sqlQuery(db: import('sql.js').Database, sql: string): Array<Record<stri
+@@ -198,15 +226,49 @@ function sqlQuery(db: import('sql.js').Database, sql: string): Array<Record<stri
    return rows
  }
  
@@ -2102,7 +2481,7 @@ index 6a89686..67ddfdf 100644
    const [{ default: initSqlJs }, wasm] = await Promise.all([import('sql.js'), import('sql.js/dist/sql-wasm.wasm?url')])
    const SQL = await initSqlJs({ locateFile: () => wasm.default })
    const contentDb = new SQL.Database(fromBase64(contentResult.data))
-@@ -246,16 +298,35 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
+@@ -246,16 +308,35 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
          probes.push({ scanId, drive, expected: `/${drive}/${segments.join('/')}`.replace(/\/+$/, ''), resultIndex })
        }
      }
@@ -2145,7 +2524,7 @@ index 6a89686..67ddfdf 100644
        const id = Number(row.Id); const titleId = (Number(row.TitleId) >>> 0).toString(16).toUpperCase().padStart(8, '0')
        return {
          contentId: id, titleId, name: String(row.TitleName || titleId), description: String(row.Description || ''),
-@@ -265,6 +336,14 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
+@@ -265,6 +346,14 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
          sourceDrive: driveByScanId.get(Number(row.ScanPathId)) || '', gameDataDir: `${titleId}_${id.toString(16).toUpperCase().padStart(8, '0')}`,
        }
      })
@@ -2160,7 +2539,15 @@ index 6a89686..67ddfdf 100644
    } finally { contentDb.close(); settingsDb.close() }
  }
  
-@@ -523,6 +602,50 @@ export async function removeFtpJob(id: number): Promise<void> { await request(qu
+@@ -426,6 +515,7 @@ export async function queueGame(args: {
+   }))).json()
+   if (result.error) throw new Error(result.error)
+   if (result.status === 'local_unavailable') throw new ApiError('localUnavailable')
++  if (result.status === 'dlxb_unavailable') throw new Error(result.message || 'Not found in the dlxbgame list')
+   return result.status || 'triggered'
+ }
+ 
+@@ -523,6 +613,50 @@ export async function removeFtpJob(id: number): Promise<void> { await request(qu
  export async function getContent(titleId: string, gameName: string, xboxIp: string, drive: string): Promise<ContentManifest> {
    return (await request(query('/content/discover', { title_id: titleId, game_name: gameName, xbox_ip: xboxIp, drive }))).json()
  }
@@ -2270,10 +2657,10 @@ index 0000000..6a30313
 +  return (settings && settings.aurora_root) || (artwork && artwork.aurora_root) || ''
 +}
 diff --git a/src/i18n.tsx b/src/i18n.tsx
-index 1e33419..eebfedd 100644
+index 1e33419..60667e8 100644
 --- a/src/i18n.tsx
 +++ b/src/i18n.tsx
-@@ -10,7 +10,13 @@ const en = {
+@@ -10,7 +10,27 @@ const en = {
    brandDescriptor: 'WEB CONSOLE',
    catalog: 'Catalog',
    queue: 'Queue',
@@ -2284,11 +2671,25 @@ index 1e33419..eebfedd 100644
 +  cfSolverUrl: 'Solver URL',
 +  cfSolverSaved: 'Cloudflare solver saved.',
 +  cfSolverDisabled: 'Cloudflare solver disabled.',
++  catalogSourcesTitle: 'Catalog sources',
++  dlxbToggle: 'Show dlxbgame.com in the catalog',
++  dlxbHint: 'Adds disc ISOs (installed as GOD) and Jtag/RGH builds (installed as XEX) from dlxbgame.com. Its download pages sit behind Cloudflare, so set a solver above if downloads stall.',
++  iaTitle: 'Internet Archive account',
++  iaHint: 'Optional. Some archive.org items only download for a signed-in account. Values are stored on the GODsend server and are never shown again after saving.',
++  iaCookie: 'Cookie header',
++  iaAuthorization: 'S3 authorization',
++  credentialSet: 'set',
++  credentialNotSet: 'not set',
++  iaSave: 'Save credentials',
++  iaClear: 'Clear',
++  iaSaved: 'Internet Archive credentials saved. They apply to the next download.',
++  iaCleared: 'Internet Archive credentials cleared.',
++  iaNothingToSave: 'Type a value first. Fields left empty keep what is already stored.',
 +  saveSolver: 'Save solver',
    server: 'SERVER',
    serverConnected: 'GODsend connected',
    noConnection: 'Disconnected',
-@@ -83,7 +89,7 @@ const en = {
+@@ -83,7 +103,7 @@ const en = {
    destination: 'DESTINATION',
    defaultDrive: 'Default drive: {drive}',
    configureConsole: 'Set your console address to send games.',
@@ -2297,7 +2698,23 @@ index 1e33419..eebfedd 100644
    processingFtp: 'PROCESSING / FTP',
    workInProgress: 'Work in progress.',
    queueRefreshHint: 'The queue refreshes every five seconds.',
-@@ -199,6 +205,14 @@ const en = {
+@@ -105,11 +125,15 @@ const en = {
+   sourceMinerva: 'Minerva',
+   sourceIa: 'Internet Archive',
+   sourceRom: 'Retro ROMs',
++  sourceDlxb: 'dlxbgame',
++  platformDlxbIso: 'Disc ISO (GOD)',
++  platformDlxbRgh: 'Jtag / RGH (XEX)',
+   romSystem: 'System',
+   guidanceLocal: 'This ISO is already in the GODsend Transfer folder.',
+   guidanceMinerva: 'GODsend will fetch this title from Minerva before installing it.',
+   guidanceIa: 'GODsend will fetch this title from Internet Archive before installing it.',
+   guidanceRom: 'GODsend will fetch this ROM and place it in the configured emulator folder.',
++  guidanceDlxb: 'GODsend will fetch this from dlxbgame.com, a third-party site, then convert and send it to your Xbox.',
+   platformXbox360: 'Xbox 360',
+   platformXbox: 'Original Xbox',
+   platformXbla: 'XBLA',
+@@ -199,6 +223,14 @@ const en = {
    xboxLibraryDescription: 'Read Aurora’s game database over FTP, inspect title metadata, and move a game to another drive.',
    auroraRoot: 'Aurora root path',
    loadingLibrary: 'Loading Aurora library…',
@@ -2312,7 +2729,7 @@ index 1e33419..eebfedd 100644
    chooseLocalFolder: 'Choose local folder',
    refreshLibrary: 'Load / refresh library',
    syncLibraryArtwork: 'Sync artwork for library',
-@@ -346,7 +360,13 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -346,7 +378,27 @@ const ptBr: Record<keyof typeof en, string> = {
    brandDescriptor: 'CONSOLE WEB',
    catalog: 'Catálogo',
    queue: 'Fila',
@@ -2323,11 +2740,25 @@ index 1e33419..eebfedd 100644
 +  cfSolverUrl: 'URL do solucionador',
 +  cfSolverSaved: 'Solucionador Cloudflare salvo.',
 +  cfSolverDisabled: 'Solucionador Cloudflare desativado.',
++  catalogSourcesTitle: 'Fontes do catálogo',
++  dlxbToggle: 'Mostrar dlxbgame.com no catálogo',
++  dlxbHint: 'Adiciona ISOs de disco (instalados como GOD) e versões Jtag/RGH (instaladas como XEX) do dlxbgame.com. As páginas de download ficam atrás do Cloudflare, então configure um solucionador acima se os downloads travarem.',
++  iaTitle: 'Conta do Internet Archive',
++  iaHint: 'Opcional. Alguns itens do archive.org só baixam com uma conta conectada. Os valores ficam no servidor GODsend e nunca são exibidos novamente depois de salvos.',
++  iaCookie: 'Cabeçalho Cookie',
++  iaAuthorization: 'Autorização S3',
++  credentialSet: 'definido',
++  credentialNotSet: 'não definido',
++  iaSave: 'Salvar credenciais',
++  iaClear: 'Limpar',
++  iaSaved: 'Credenciais do Internet Archive salvas. Valem a partir do próximo download.',
++  iaCleared: 'Credenciais do Internet Archive removidas.',
++  iaNothingToSave: 'Digite um valor primeiro. Campos vazios mantêm o que já está salvo.',
 +  saveSolver: 'Salvar solucionador',
    server: 'SERVIDOR',
    serverConnected: 'GODsend conectado',
    noConnection: 'Sem conexão',
-@@ -419,7 +439,7 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -419,7 +471,7 @@ const ptBr: Record<keyof typeof en, string> = {
    destination: 'DESTINO',
    defaultDrive: 'Unidade padrão: {drive}',
    configureConsole: 'Configure o endereço do console para enviar jogos.',
@@ -2336,7 +2767,23 @@ index 1e33419..eebfedd 100644
    processingFtp: 'PROCESSAMENTO / FTP',
    workInProgress: 'Trabalhos em andamento.',
    queueRefreshHint: 'A fila é atualizada a cada cinco segundos.',
-@@ -535,6 +555,14 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -441,11 +493,15 @@ const ptBr: Record<keyof typeof en, string> = {
+   sourceMinerva: 'Minerva',
+   sourceIa: 'Internet Archive',
+   sourceRom: 'ROMs retrô',
++  sourceDlxb: 'dlxbgame',
++  platformDlxbIso: 'ISO de disco (GOD)',
++  platformDlxbRgh: 'Jtag / RGH (XEX)',
+   romSystem: 'Sistema',
+   guidanceLocal: 'Esta ISO já está na pasta Transfer do GODsend.',
+   guidanceMinerva: 'O GODsend buscará este título no Minerva antes de instalá-lo.',
+   guidanceIa: 'O GODsend buscará este título no Internet Archive antes de instalá-lo.',
+   guidanceRom: 'O GODsend buscará esta ROM e a colocará na pasta configurada do emulador.',
++  guidanceDlxb: 'O GODsend buscará isto no dlxbgame.com, um site de terceiros, e depois converterá e enviará ao seu Xbox.',
+   platformXbox360: 'Xbox 360',
+   platformXbox: 'Xbox original',
+   platformXbla: 'XBLA',
+@@ -535,6 +591,14 @@ const ptBr: Record<keyof typeof en, string> = {
    xboxLibraryDescription: 'Leia o banco de jogos do Aurora por FTP, consulte os dados e mova jogos para outra unidade.',
    auroraRoot: 'Caminho raiz do Aurora',
    loadingLibrary: 'Carregando biblioteca Aurora…',
@@ -2352,7 +2799,7 @@ index 1e33419..eebfedd 100644
    refreshLibrary: 'Carregar / atualizar biblioteca',
    syncLibraryArtwork: 'Sincronizar imagens da biblioteca',
 diff --git a/src/management.tsx b/src/management.tsx
-index 794d0c6..a0258e2 100644
+index 794d0c6..f947c93 100644
 --- a/src/management.tsx
 +++ b/src/management.tsx
 @@ -1,17 +1,25 @@
@@ -2469,7 +2916,7 @@ index 794d0c6..a0258e2 100644
        <section className="tool-panel library-list"><div className="library-list-head"><span>{t('game')}</span><span>{t('titleId')}</span><span>{t('drive')}</span><span>{t('move')}</span><span>{t('manage')}</span></div>
          {busy && games.length === 0 && <div className="empty-table">{t('loadingLibrary')}</div>}
          {!busy && !error && filtered.length === 0 && <div className="empty-table">{games.length ? t('noSearchMatches') : t('noAuroraGames')}</div>}
-@@ -230,10 +276,36 @@ export function ContentManager({ xboxIp, drive, initialTitleId = '', initialGame
+@@ -230,19 +276,46 @@ export function ContentManager({ xboxIp, drive, initialTitleId = '', initialGame
    const { t } = useI18n(); const [titleId, setTitleId] = useState(initialTitleId); const [gameName, setGameName] = useState(initialGameName)
    const [manifest, setManifest] = useState<ContentManifest | null>(null); const [tus, setTus] = useState<ContentItem[]>([]); const [drives, setDrives] = useState<string[]>([]); const [error, setError] = useState(''); const [notice, setNotice] = useState(''); const [busy, setBusy] = useState(false)
    const [selectedDrive, setSelectedDrive] = useState(drive)
@@ -2478,6 +2925,7 @@ index 794d0c6..a0258e2 100644
    useEffect(() => { setSelectedDrive(drive) }, [drive])
    useEffect(() => { if (embedded && initialTitleId) void load() }, [embedded, initialTitleId, xboxIp])
 -  async function load() { if (!titleId.trim()) return; setBusy(true); setError(''); try { const [content, updates] = await Promise.all([getContent(titleId.trim(), gameName.trim(), xboxIp, selectedDrive), getTitleUpdates(titleId.trim())]); setManifest(content); const installed = content.title_updates || []; const seen = new Set(installed.map(item => `${item.file_name}:${item.source}`)); setTus([...installed, ...updates.filter(item => !seen.has(`${item.file_name}:${item.source}`))]) } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
+-  async function queue(item: ContentItem) { setBusy(true); setError(''); try { await queueContent(item, gameName.trim(), xboxIp, selectedDrive) } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
 +  // While a rescan is queued or running, poll so the panel updates itself
 +  // once the console frees up, instead of showing stale data until someone
 +  // clicks refresh again.
@@ -2504,10 +2952,10 @@ index 794d0c6..a0258e2 100644
 +    } catch (cause) { setError(errorText(cause)) }
 +    finally { setBusy(false) }
 +  }
-   async function queue(item: ContentItem) { setBusy(true); setError(''); try { await queueContent(item, gameName.trim(), xboxIp, selectedDrive) } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
++  async function queue(item: ContentItem) { setBusy(true); setError(''); try { await queueContent(item, gameName.trim() || manifest?.game_name?.trim() || titleId.trim().toUpperCase(), xboxIp, selectedDrive) } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
    async function toggle(item: ContentItem) { setBusy(true); setError(''); try { await setTitleUpdateActive(item, xboxIp, item.drive || selectedDrive, !item.active); await load() } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
    async function deleteItem(item: ContentItem) { if (!window.confirm(t('confirmDeleteContent', { name: item.display_name }))) return; setBusy(true); setError(''); setNotice(''); try { await deleteInstalledContent(item, xboxIp, selectedDrive); setNotice(t('contentDeleted', { name: item.display_name })); await load() } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
-@@ -241,8 +313,9 @@ export function ContentManager({ xboxIp, drive, initialTitleId = '', initialGame
+   async function moveItem(item: ContentItem, target: string) { setBusy(true); setError(''); setNotice(''); try { await moveInstalledContent(item, xboxIp, selectedDrive, target); setNotice(t('contentMoved', { name: item.display_name, drive: target })); await load() } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
    return <div className={embedded ? 'inline-content' : 'page-content tool-page'}>
      {!embedded && <div className="page-intro"><span className="eyebrow">XBOX / CONTENT</span><h1>{t('contentTitle')}</h1><p>{t('contentDescription')}</p></div>}
      {!xboxIp ? <div className="empty-state panel-message"><p>{t('xboxRequired')}</p></div> : <>
@@ -2519,21 +2967,34 @@ index 794d0c6..a0258e2 100644
        {embedded && error && <p className="inline-error">{error}</p>}{embedded && notice && <p className="connection-message success">{notice}</p>}
        {busy && !manifest && <div className="empty-table">{t('loadingContent')}</div>}
        {manifest && <div className={embedded ? 'inline-content-panels' : 'stacked-panels'}><ContentRows title={t('availableDlc')} items={manifest.dlcs || []} drives={drives} busy={busy} onQueue={item => void queue(item)} onDelete={item => void deleteItem(item)} onMove={(item, target) => void moveItem(item, target)} /><ContentRows title={t('titleUpdates')} items={tus} drives={drives} busy={busy} onQueue={item => void queue(item)} onToggle={item => void toggle(item)} onDelete={item => void deleteItem(item)} onMove={(item, target) => void moveItem(item, target)} /></div>}
+diff --git a/src/queue.tsx b/src/queue.tsx
+index 0313e66..69d1c5a 100644
+--- a/src/queue.tsx
++++ b/src/queue.tsx
+@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+ import { HttpError, getDrives, getSchedulerState, importIsoFromUrl, schedulerAction, uploadIso, type InstallType, type QueueItem, type SchedulerAction, type SchedulerState } from './api'
+ import { useI18n, type Translate, type TranslationKey } from './i18n'
+ 
+-const sourceKeys = { local: 'sourceLocal', minerva: 'sourceMinerva', ia: 'sourceIa', rom: 'sourceRom' } as const satisfies Record<string, TranslationKey>
++const sourceKeys = { local: 'sourceLocal', minerva: 'sourceMinerva', ia: 'sourceIa', rom: 'sourceRom', dlxb: 'sourceDlxb' } as const satisfies Record<string, TranslationKey>
+ const installTypes: InstallType[] = ['god', 'content', 'xex']
+ 
+ function errorText(error: unknown): string { return error instanceof Error ? error.message : 'Unknown error' }
 diff --git a/src/settings-tools.tsx b/src/settings-tools.tsx
-index 31d9f15..3472d9e 100644
+index 31d9f15..02165aa 100644
 --- a/src/settings-tools.tsx
 +++ b/src/settings-tools.tsx
 @@ -1,6 +1,7 @@
 -import { useCallback, useEffect, useState } from 'react'
 -import { clearServerData, getArtworkSyncConfig, getCacheStatus, getDataStatus, refreshCaches, saveArtworkSyncConfig, testXboxCredentials, uploadAuroraScripts, type CacheStatus, type DataStatus } from './api'
 +import { useCallback, useEffect, useRef, useState } from 'react'
-+import { clearServerData, getArtworkSyncConfig, getCacheStatus, getDataStatus, getWebUISettings, refreshCaches, saveArtworkSyncConfig, saveWebUISettings, testXboxCredentials, uploadAuroraScripts, type CacheStatus, type DataStatus } from './api'
++import { DLXB_SETTING_EVENT, clearServerData, getArtworkSyncConfig, getCacheStatus, getDataStatus, getWebUISettings, refreshCaches, saveArtworkSyncConfig, saveWebUISettings, testXboxCredentials, uploadAuroraScripts, type CacheStatus, type DataStatus } from './api'
  import { useI18n } from './i18n'
 +import { DEFAULT_AURORA_ROOT, auroraScriptsPath, rememberAuroraRoot, resolveAuroraRoot, storedAuroraRoot } from './aurora-root'
  
  function errorText(cause: unknown): string { return cause instanceof Error ? cause.message : String(cause) }
  
-@@ -12,17 +13,21 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+@@ -12,17 +13,31 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
    const [notice, setNotice] = useState('')
    const [busy, setBusy] = useState(false)
    const [scriptsDir, setScriptsDir] = useState('')
@@ -2554,10 +3015,20 @@ index 31d9f15..3472d9e 100644
 +  const [cfSolver, setCfSolver] = useState('')
 +  const [cfBusy, setCfBusy] = useState(false)
 +  const [cfMessage, setCfMessage] = useState('')
++  const [dlxbEnabled, setDlxbEnabled] = useState(false)
++  const [dlxbBusy, setDlxbBusy] = useState(false)
++  // Credential inputs start empty every time: the server never sends stored
++  // values back, only whether each one is set.
++  const [iaCookie, setIaCookie] = useState('')
++  const [iaAuth, setIaAuth] = useState('')
++  const [iaCookieSet, setIaCookieSet] = useState(false)
++  const [iaAuthSet, setIaAuthSet] = useState(false)
++  const [iaBusy, setIaBusy] = useState(false)
++  const [iaMessage, setIaMessage] = useState('')
  
    const load = useCallback(async () => {
      try {
-@@ -35,7 +40,22 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+@@ -35,7 +50,22 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
      const url = new URL(serverUrl || window.location.origin)
      setServerIp(url.hostname); setServerPort(serverUrl ? url.port || '8080' : '8080')
    }, [serverUrl])
@@ -2581,14 +3052,20 @@ index 31d9f15..3472d9e 100644
  
    async function perform(action: () => Promise<void>, success: string) {
      setBusy(true); setError(''); setNotice('')
-@@ -53,10 +73,32 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+@@ -53,10 +83,68 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
      finally { setTestingFtp(false) }
    }
  
 +  useEffect(() => {
 +    let active = true
 +    void getWebUISettings()
-+      .then(stored => { if (active) setCfSolver(stored.cf_solver_url || '') })
++      .then(stored => {
++        if (!active) return
++        setCfSolver(stored.cf_solver_url || '')
++        setDlxbEnabled(Boolean(stored.dlxb_enabled))
++        setIaCookieSet(Boolean(stored.ia_cookie_set))
++        setIaAuthSet(Boolean(stored.ia_authorization_set))
++      })
 +      .catch(() => { /* Older servers have no settings endpoint. */ })
 +    return () => { active = false }
 +  }, [serverUrl])
@@ -2604,6 +3081,36 @@ index 31d9f15..3472d9e 100644
 +    finally { setCfBusy(false) }
 +  }
 +
++  async function toggleDlxb(next: boolean) {
++    setDlxbBusy(true)
++    try {
++      const saved = await saveWebUISettings({ dlxb_enabled: next })
++      const enabled = Boolean(saved.dlxb_enabled)
++      setDlxbEnabled(enabled)
++      window.dispatchEvent(new CustomEvent(DLXB_SETTING_EVENT, { detail: enabled }))
++    } catch (cause) { setCfMessage(errorText(cause)) }
++    finally { setDlxbBusy(false) }
++  }
++
++  async function saveIaCredentials(clear = false) {
++    setIaBusy(true); setIaMessage('')
++    try {
++      // Only send what was typed, so saving one field never wipes the other.
++      const patch: { ia_cookie?: string; ia_authorization?: string } = {}
++      if (clear) { patch.ia_cookie = ''; patch.ia_authorization = '' }
++      else {
++        if (iaCookie.trim()) patch.ia_cookie = iaCookie.trim()
++        if (iaAuth.trim()) patch.ia_authorization = iaAuth.trim()
++      }
++      if (!clear && !patch.ia_cookie && !patch.ia_authorization) { setIaMessage(t('iaNothingToSave')); return }
++      const saved = await saveWebUISettings(patch)
++      setIaCookieSet(Boolean(saved.ia_cookie_set)); setIaAuthSet(Boolean(saved.ia_authorization_set))
++      setIaCookie(''); setIaAuth('')
++      setIaMessage(t(clear ? 'iaCleared' : 'iaSaved'))
++    } catch (cause) { setIaMessage(errorText(cause)) }
++    finally { setIaBusy(false) }
++  }
++
    async function saveArtworkConfig() {
      setArtworkBusy(true); setArtworkMessage('')
      try {
@@ -2615,7 +3122,7 @@ index 31d9f15..3472d9e 100644
        setArtworkMessage(t('artworkSyncSaved'))
      } catch (cause) { setArtworkMessage(errorText(cause)) }
      finally { setArtworkBusy(false) }
-@@ -74,16 +116,22 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+@@ -74,16 +162,37 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
      <section className="settings-panel scripts-panel">
        <div className="section-heading"><div><span className="eyebrow">AURORA</span><h2>{t('installAuroraScripts')}</h2></div></div>
        <p>{t('installAuroraScriptsHint')}</p>
@@ -2636,6 +3143,21 @@ index 31d9f15..3472d9e 100644
 +      <p>{t('cfSolverHint')}</p>
 +      <div className="settings-form"><label className="field"><span>{t('cfSolverUrl')}</span><input type="url" inputMode="url" value={cfSolver} onChange={event => setCfSolver(event.target.value)} placeholder="http://127.0.0.1:8191/v1" /></label><button className="button primary" disabled={cfBusy} onClick={() => void saveSolver()}>{cfBusy ? t('connecting') : t('saveSolver')}</button></div>
 +      {cfMessage && <p className="connection-message">{cfMessage}</p>}
++    </section>
++    <section className="settings-panel catalog-sources-panel">
++      <div className="section-heading"><div><span className="eyebrow">SOURCES</span><h2>{t('catalogSourcesTitle')}</h2></div></div>
++      <label className="check-field"><input type="checkbox" checked={dlxbEnabled} disabled={dlxbBusy} onChange={event => void toggleDlxb(event.target.checked)} />{t('dlxbToggle')}</label>
++      <p>{t('dlxbHint')}</p>
++    </section>
++    <section className="settings-panel ia-credentials-panel">
++      <div className="section-heading"><div><span className="eyebrow">SOURCES</span><h2>{t('iaTitle')}</h2></div></div>
++      <p>{t('iaHint')}</p>
++      <div className="settings-grid">
++        <label className="field"><span>{t('iaCookie')} · {t(iaCookieSet ? 'credentialSet' : 'credentialNotSet')}</span><input type="password" autoComplete="off" spellCheck={false} value={iaCookie} onChange={event => setIaCookie(event.target.value)} placeholder="logged-in-user=…; logged-in-sig=…" /></label>
++        <label className="field"><span>{t('iaAuthorization')} · {t(iaAuthSet ? 'credentialSet' : 'credentialNotSet')}</span><input type="password" autoComplete="off" spellCheck={false} value={iaAuth} onChange={event => setIaAuth(event.target.value)} placeholder="LOW accesskey:secret" /></label>
++      </div>
++      <div className="maintenance-actions"><button className="button primary" disabled={iaBusy} onClick={() => void saveIaCredentials()}>{t('iaSave')}</button><button className="button secondary" disabled={iaBusy || (!iaCookieSet && !iaAuthSet)} onClick={() => void saveIaCredentials(true)}>{t('iaClear')}</button></div>
++      {iaMessage && <p className="connection-message">{iaMessage}</p>}
 +    </section>
      <section className="settings-panel ftp-test-panel">
        <div className="section-heading"><div><span className="eyebrow">XBOX FTP</span><h2>{t('ftpCredentialTest')}</h2></div></div>

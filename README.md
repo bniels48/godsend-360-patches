@@ -142,24 +142,46 @@ a post-transfer hook so a retried title update still ends up the active one.
 
 → [ghostyshell/GODSend-360#9](https://github.com/ghostyshell/GODSend-360/issues/9) *·* `godsend-upstream.patch`
 
-### 8. A failed install could corrupt a file on the console
+### 8. A failed RETR shifted every later transfer in the session
 
-`QueueContentDownload` writes a small `.godsend.json` marker and then
-immediately uploads the package: two PASV data channels opened back to back, on
-a server this codebase already documents as mishandling exactly that. The
-marker's bytes have been observed landing in the file the second transfer just
-created — leaving a few hundred bytes of JSON on the console under the
-package's name, with `.godsend.json` left empty.
+On Aurora's FTP server, a RETR that fails (typically `550` for a missing file)
+leaves its data connection queued on the server's single passive port. goftp
+dials that connection *before* sending RETR, so the server never consumes it.
+The next transfer in the same session is handed the stale connection, and the
+shift runs down the rest of the session: the next STOR stores zero bytes, the
+one after it stores the previous one's payload, and a large upload stalls
+writing into a connection nobody reads.
 
-The scanner then reported that JSON as **"Title Update v1, active"**, so the
-console would try to load it as a title update.
+Reproduced on a console in a scratch folder:
 
-Two changes: a settle delay after the marker write, matching the 150ms already
-used between directory lists for this reason; and a floor in the scanner, since
-anything below `0x400` bytes cannot hold a LIVE/PIRS/CON header and is debris
-from a failed transfer rather than installed content.
+```
+RETR does-not-exist       -> 550
+STOR a.txt  "AAAA"        -> a.txt is 0 bytes
+STOR b.txt  "BBBBBBBB"    -> b.txt contains "AAAA"
+(fresh session, no failed RETR: both land correctly)
+```
 
-→ [ghostyshell/GODSend-360#10](https://github.com/ghostyshell/GODSend-360/issues/10) *·* `godsend-upstream.patch` *·* likely cause of [#5](https://github.com/ghostyshell/GODSend-360/issues/5)
+GODsend triggers it on every first content install: `writeContentMarker` reads
+`.godsend.json` before writing it, and on a first install that file does not
+exist. The marker then stored nothing and the package stored the marker's JSON
+- a 229-byte "title update" that the scanner reported as **active**, or a
+330-byte DLC. Large uploads stalled at the start until the write deadline from
+section 6 fired, which is why a retry usually "fixed" it.
+
+An earlier version of this patch added a settle delay after the marker write.
+It did not help - the stale connection does not expire - and it has been
+removed.
+
+Three changes:
+
+- Every RETR goes through `RetrExisting`, which checks with SIZE (control
+  connection only) first, so a missing file never gets a data connection.
+- Every upload is verified by SIZE afterwards. A mismatch is a failure, and the
+  retry path reconnects - a fresh session is what clears a shifted one.
+- A floor in the scanner: anything below `0x400` bytes cannot hold a
+  LIVE/PIRS/CON header, so debris is not reported as installed content.
+
+→ [ghostyshell/GODSend-360#10](https://github.com/ghostyshell/GODSend-360/issues/10) *·* `godsend-upstream.patch`
 
 ### 9. The library loads while a transfer is running
 
@@ -199,6 +221,57 @@ reimplemented, so there is one implementation of the header, marker and
 `.disabled` handling rather than two that can disagree. A **Re-check console**
 button on the library and content pages forces a rescan and says plainly when
 one is queued behind a transfer.
+
+→ `webui-console.patch`
+
+### 11. Title updates go to `000B0000`, under the name the source gives them
+
+Every XboxUnity title update was hardcoded to content type `00005000` and
+renamed to `<titleid>_TU<n>_<mediaid>.bin`. `00005000` is the Original Xbox
+game type - the ISO converter in this same codebase uses it for exactly that -
+so updates landed in a folder the console does not load them from. Aurora's
+file manager labels it "Xbox Title". Moving a file to `000B0000` by hand still
+did not apply it, because the name was still wrong.
+
+XboxUnity already serves the right answer:
+
+```
+Content-Disposition: attachment; filename=tu00000001_00000000
+header: LIVE  contentType=000B0000  mediaID=7CD33B56  titleID=584111F7
+```
+
+`tu00000001_00000000` is the name Xbox Live uses, and the name a working
+update already had on the console. Every Minecraft update uses it.
+
+The install path now keeps the filename from `Content-Disposition`, takes the
+content type from the package header rather than the catalog label, and
+`isTUContentType` no longer accepts `00005000` - which also stops real Original
+Xbox games being listed as title updates. The download is checked against
+`Content-Length` too.
+
+→ [ghostyshell/GODSend-360#11](https://github.com/ghostyshell/GODSend-360/issues/11) *·* `godsend-upstream.patch` *·* likely the main cause of [#5](https://github.com/ghostyshell/GODSend-360/issues/5)
+
+### 12. Content installs no longer leave ghost queue entries
+
+Upload progress for a DLC or title update was posted under the game's name,
+while the job itself lives under `"<game> - <item>"`. Every content install
+created a second queue entry that never received a finished state - named after
+the game, or blank when the game name was empty. Progress now goes to the job's
+own entry, and an empty game name falls back to the title ID.
+
+→ [ghostyshell/GODSend-360#12](https://github.com/ghostyshell/GODSend-360/issues/12) *·* `godsend-upstream.patch`
+
+### 13. Internet Archive credentials and dlxbgame on the Configuration page
+
+Parity with the desktop app. The Internet Archive cookie and S3 authorization
+are stored on the server, applied without a restart, and never returned to the
+browser: the API has no authentication, so `GET /webui/settings` reports only
+whether each one is set. Values with control characters are rejected so a
+pasted newline cannot inject a header into archive.org requests.
+
+dlxbgame.com is an opt-in catalog source with its two platforms - disc ISOs
+(installed as GOD) and Jtag/RGH builds (installed as XEX). The server already
+supported both; the console had no way to reach them.
 
 → `webui-console.patch`
 
