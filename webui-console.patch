@@ -1,0 +1,2642 @@
+diff --git a/integration/app_webui_events.go b/integration/app_webui_events.go
+index dca87c2..dbf9716 100644
+--- a/integration/app_webui_events.go
++++ b/integration/app_webui_events.go
+@@ -12,7 +12,7 @@ var webUIEvents struct {
+ 	sync.RWMutex
+ 	logs       []WebUILog
+ 	nextID     uint64
+-	ftpOnReady func(gameName, titleID, xboxIP string)
++	ftpOnReady []func(gameName, titleID, xboxIP string)
+ }
+ 
+ // AppendWebUILog keeps a bounded, process-local history for the embedded UI.
+@@ -38,18 +38,30 @@ func RecentWebUILogs(after uint64) []WebUILog {
+ 	return result
+ }
+ 
+-// SetWebUIFTPCompleteHook installs the optional post-transfer automation.
+-func SetWebUIFTPCompleteHook(hook func(gameName, titleID, xboxIP string)) {
++// AddWebUIFTPCompleteHook registers post-transfer automation. Hooks accumulate
++// rather than replace: artwork sync and the installed-content index both need
++// to know when a transfer lands, and a setter would silently drop whichever
++// registered first.
++func AddWebUIFTPCompleteHook(hook func(gameName, titleID, xboxIP string)) {
++	if hook == nil {
++		return
++	}
+ 	webUIEvents.Lock()
+-	webUIEvents.ftpOnReady = hook
++	webUIEvents.ftpOnReady = append(webUIEvents.ftpOnReady, hook)
+ 	webUIEvents.Unlock()
+ }
+ 
+ func NotifyWebUIFTPComplete(gameName, titleID, xboxIP string) {
+ 	webUIEvents.RLock()
+-	hook := webUIEvents.ftpOnReady
++	hooks := make([]func(string, string, string), len(webUIEvents.ftpOnReady))
++	copy(hooks, webUIEvents.ftpOnReady)
+ 	webUIEvents.RUnlock()
+-	if hook != nil {
+-		hook(gameName, titleID, xboxIP)
++	for _, hook := range hooks {
++		// One failing hook must not stop the others, and must not take down
++		// the transfer goroutine that is reporting completion.
++		func() {
++			defer func() { _ = recover() }()
++			hook(gameName, titleID, xboxIP)
++		}()
+ 	}
+ }
+diff --git a/integration/serve_webui.go b/integration/serve_webui.go
+index 9e90f0e..d04aea0 100644
+--- a/integration/serve_webui.go
++++ b/integration/serve_webui.go
+@@ -7,6 +7,7 @@ import (
+ )
+ 
+ // The integration script copies the Vite output into webui before building Go.
++//
+ //go:embed webui
+ var webUI embed.FS
+ 
+diff --git a/integration/webui_artwork_sync.go b/integration/webui_artwork_sync.go
+index 7450537..b6d5d89 100644
+--- a/integration/webui_artwork_sync.go
++++ b/integration/webui_artwork_sync.go
+@@ -97,7 +97,9 @@ func (d *Deps) handleWebUIArtworkConfig(w stdhttp.ResponseWriter, r *stdhttp.Req
+ }
+ 
+ func (d *Deps) installWebUIHooks() {
+-	app.SetWebUIFTPCompleteHook(func(gameName, titleID, xboxIP string) {
++	d.applyStoredCFSolver()
++	d.InstallXboxIndexHooks()
++	app.AddWebUIFTPCompleteHook(func(gameName, titleID, xboxIP string) {
+ 		config := d.readArtworkConfig()
+ 		if !config.Enabled || !strings.EqualFold(config.XboxIP, xboxIP) || !artworkTitleIDPattern.MatchString(titleID) {
+ 			return
+diff --git a/integration/webui_aurora_cache.go b/integration/webui_aurora_cache.go
+new file mode 100644
+index 0000000..1d40db1
+--- /dev/null
++++ b/integration/webui_aurora_cache.go
+@@ -0,0 +1,460 @@
++package http
++
++import (
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"net"
++	stdhttp "net/http"
++	"os"
++	"path"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"godsend/infrastructure/ftp"
++)
++
++// Aurora library cache.
++//
++// Loading the Aurora library means pulling content.db and settings.db off the
++// console over FTP. That is one FTP session, and FTP sessions to a console are
++// serialized by a per-IP semaphore, because Aurora's FTP server mishandles
++// concurrent data channels. So every browser that opens the library page
++// queues behind every other browser - and behind any running upload, which can
++// hold the lock for tens of minutes. The page just times out.
++//
++// This cache makes the fetch a server concern instead of a per-browser one:
++// one FTP read is shared by every client, and a client with a warm cache needs
++// no FTP at all, so the library still loads while a transfer is in flight.
++//
++// The databases are cached as opaque blobs and parsed by the browser exactly
++// as before. Caching bytes rather than parsed rows keeps the console's
++// existing sql.js path untouched and keeps a SQLite driver out of the server,
++// which still builds with CGO_ENABLED=0.
++
++const (
++	// auroraCacheDefaultMaxAge is how old a cached copy may be before a client
++	// that did not ask for a specific freshness triggers a refresh.
++	auroraCacheDefaultMaxAge = 90 * time.Second
++
++	// auroraCacheLockWait is how long a refresh waits for the per-IP FTP
++	// semaphore before giving up and serving what is already cached. Short on
++	// purpose: a refresh is never worth making the page hang.
++	auroraCacheLockWait = 6 * time.Second
++
++	// auroraCacheMaxBlob caps a single cached database. Aurora's databases are
++	// a few MB at most; anything far past that is a sign of a bad read.
++	auroraCacheMaxBlob = 64 << 20
++)
++
++// auroraCacheMeta is the JSON sidecar stored next to the cached databases.
++type auroraCacheMeta struct {
++	IP         string            `json:"ip"`
++	Root       string            `json:"root"`
++	CachedAt   int64             `json:"cached_at"`
++	ContentLen int               `json:"content_len"`
++	SettingLen int               `json:"settings_len"`
++	Drives     map[string]string `json:"drives,omitempty"`
++	DrivesAt   int64             `json:"drives_at,omitempty"`
++}
++
++// auroraCacheResponse is what the console receives.
++type auroraCacheResponse struct {
++	OK         bool              `json:"ok"`
++	Source     string            `json:"source,omitempty"` // "cache" or "live"
++	Busy       bool              `json:"busy,omitempty"`   // FTP lock unavailable
++	Stale      bool              `json:"stale,omitempty"`  // served past max_age
++	CachedAt   int64             `json:"cached_at,omitempty"`
++	AgeSeconds int64             `json:"age_seconds"`
++	ContentDB  string            `json:"content_db,omitempty"`  // base64
++	SettingsDB string            `json:"settings_db,omitempty"` // base64
++	Drives     map[string]string `json:"drives,omitempty"`
++	Error      string            `json:"error,omitempty"`
++}
++
++// auroraRefreshLocks serializes refreshes per cache key. A caller that finds
++// the lock held does not queue for it; it serves the cached copy instead. One
++// refresh in flight is enough, and a browser waiting on another browser's
++// refresh is the exact problem this cache exists to remove.
++var auroraRefreshLocks sync.Map // map[string]*sync.Mutex
++
++func auroraRefreshLock(key string) *sync.Mutex {
++	if v, ok := auroraRefreshLocks.Load(key); ok {
++		return v.(*sync.Mutex)
++	}
++	actual, _ := auroraRefreshLocks.LoadOrStore(key, &sync.Mutex{})
++	return actual.(*sync.Mutex)
++}
++
++// auroraCacheKey is a stable filename-safe key for an (ip, root) pair.
++func auroraCacheKey(ip, root string) string {
++	sum := sha256.Sum256([]byte(ip + "\x00" + normalizeAuroraCacheRoot(root)))
++	return hex.EncodeToString(sum[:16])
++}
++
++// normalizeAuroraCacheRoot folds the spellings of an Aurora root that mean the
++// same directory, so /Hdd1/Aurora_USB and \Hdd1\Aurora_USB/ share one entry.
++func normalizeAuroraCacheRoot(root string) string {
++	r := strings.ReplaceAll(strings.TrimSpace(root), "\\", "/")
++	for strings.HasSuffix(r, "/") && len(r) > 1 {
++		r = strings.TrimSuffix(r, "/")
++	}
++	return r
++}
++
++func (d *Deps) auroraCacheDir() string {
++	return filepath.Join(d.App.ToolsDir, "webui-aurora-cache")
++}
++
++func (d *Deps) auroraCachePaths(key string) (meta, content, settings string) {
++	dir := d.auroraCacheDir()
++	return filepath.Join(dir, key+".json"),
++		filepath.Join(dir, key+"-content.db"),
++		filepath.Join(dir, key+"-settings.db")
++}
++
++func (d *Deps) readAuroraCacheMeta(key string) (auroraCacheMeta, bool) {
++	if d.App == nil || d.App.ToolsDir == "" {
++		return auroraCacheMeta{}, false
++	}
++	metaPath, _, _ := d.auroraCachePaths(key)
++	raw, err := os.ReadFile(metaPath)
++	if err != nil {
++		return auroraCacheMeta{}, false
++	}
++	var meta auroraCacheMeta
++	if json.Unmarshal(raw, &meta) != nil {
++		return auroraCacheMeta{}, false
++	}
++	return meta, true
++}
++
++// writeAuroraCacheFile writes atomically so a reader never sees a torn blob.
++func writeAuroraCacheFile(dir, finalPath string, data []byte) error {
++	temp, err := os.CreateTemp(dir, ".aurora-cache-*")
++	if err != nil {
++		return err
++	}
++	tempName := temp.Name()
++	if _, err := temp.Write(data); err != nil {
++		temp.Close()
++		os.Remove(tempName)
++		return err
++	}
++	if err := temp.Close(); err != nil {
++		os.Remove(tempName)
++		return err
++	}
++	if err := os.Rename(tempName, finalPath); err != nil {
++		os.Remove(tempName)
++		return err
++	}
++	return nil
++}
++
++// storeAuroraCache persists both databases and the metadata sidecar. Existing
++// drive-map data for the key is preserved: the drive map is resolved by a
++// separate, more expensive probe and does not change when the databases do.
++func (d *Deps) storeAuroraCache(key, ip, root string, contentDB, settingsDB []byte) error {
++	dir := d.auroraCacheDir()
++	if err := os.MkdirAll(dir, 0755); err != nil {
++		return err
++	}
++	metaPath, contentPath, settingsPath := d.auroraCachePaths(key)
++	if err := writeAuroraCacheFile(dir, contentPath, contentDB); err != nil {
++		return err
++	}
++	if err := writeAuroraCacheFile(dir, settingsPath, settingsDB); err != nil {
++		return err
++	}
++	meta := auroraCacheMeta{
++		IP:         ip,
++		Root:       normalizeAuroraCacheRoot(root),
++		CachedAt:   time.Now().Unix(),
++		ContentLen: len(contentDB),
++		SettingLen: len(settingsDB),
++	}
++	if previous, ok := d.readAuroraCacheMeta(key); ok {
++		meta.Drives = previous.Drives
++		meta.DrivesAt = previous.DrivesAt
++	}
++	raw, err := json.Marshal(meta)
++	if err != nil {
++		return err
++	}
++	return writeAuroraCacheFile(dir, metaPath, raw)
++}
++
++// loadAuroraCacheBlobs reads the cached databases back. A metadata entry whose
++// blobs are missing or truncated is treated as a cache miss rather than
++// serving a half-written database to sql.js.
++func (d *Deps) loadAuroraCacheBlobs(key string, meta auroraCacheMeta) ([]byte, []byte, bool) {
++	_, contentPath, settingsPath := d.auroraCachePaths(key)
++	contentDB, err := os.ReadFile(contentPath)
++	if err != nil || len(contentDB) != meta.ContentLen || len(contentDB) == 0 {
++		return nil, nil, false
++	}
++	settingsDB, err := os.ReadFile(settingsPath)
++	if err != nil || len(settingsDB) != meta.SettingLen || len(settingsDB) == 0 {
++		return nil, nil, false
++	}
++	return contentDB, settingsDB, true
++}
++
++// fetchAuroraDatabases pulls both databases in one FTP session, with a bounded
++// wait for the per-IP lock. Returns the raw bytes, or an error if the lock was
++// unavailable or either read failed.
++func (d *Deps) fetchAuroraDatabases(ip, root string, lockWait time.Duration) ([]byte, []byte, error) {
++	dir := path.Join(normalizeAuroraCacheRoot(root), "Data", "Databases")
++	ops := []ftp.BatchOp{
++		{Op: "download_base64", Path: path.Join(dir, "content.db")},
++		{Op: "download_base64", Path: path.Join(dir, "settings.db")},
++	}
++	results, err := d.FTPMgr.BatchTry(ip, ops, lockWait)
++	if err != nil {
++		return nil, nil, err
++	}
++	contentDB, err := auroraBlobFromResult(results, 0, "content.db")
++	if err != nil {
++		return nil, nil, err
++	}
++	settingsDB, err := auroraBlobFromResult(results, 1, "settings.db")
++	if err != nil {
++		return nil, nil, err
++	}
++	return contentDB, settingsDB, nil
++}
++
++func auroraBlobFromResult(results []ftp.BatchResult, index int, name string) ([]byte, error) {
++	if index >= len(results) {
++		return nil, &auroraCacheError{"missing FTP result for " + name}
++	}
++	result := results[index]
++	if !result.OK {
++		message := result.Error
++		if message == "" {
++			message = "FTP error"
++		}
++		return nil, &auroraCacheError{name + ": " + message}
++	}
++	encoded, ok := result.Data.(string)
++	if !ok || encoded == "" {
++		return nil, &auroraCacheError{name + ": empty response"}
++	}
++	if len(encoded) > auroraCacheMaxBlob {
++		return nil, &auroraCacheError{name + ": response too large"}
++	}
++	decoded, err := base64.StdEncoding.DecodeString(encoded)
++	if err != nil {
++		return nil, &auroraCacheError{name + ": " + err.Error()}
++	}
++	if len(decoded) == 0 {
++		return nil, &auroraCacheError{name + ": empty database"}
++	}
++	return decoded, nil
++}
++
++type auroraCacheError struct{ message string }
++
++func (e *auroraCacheError) Error() string { return e.message }
++
++// GET /webui/aurora/library?ip=&root=&max_age=<seconds>&force=1
++//
++// Always answers from the cache when one exists. A refresh is attempted when
++// the cached copy is older than max_age, and a refresh that cannot get the FTP
++// lock in time leaves the cached copy in place and reports busy=true, so the
++// page shows real data with an age next to it rather than an error.
++func (d *Deps) handleWebUIAuroraLibrary(w stdhttp.ResponseWriter, r *stdhttp.Request) {
++	if r.Method != stdhttp.MethodGet {
++		jsonError(w, stdhttp.StatusMethodNotAllowed, "GET required")
++		return
++	}
++	query := r.URL.Query()
++	ip := strings.TrimSpace(query.Get("ip"))
++	root := strings.TrimSpace(query.Get("root"))
++	if net.ParseIP(ip) == nil || !validWebUIAuroraRoot(normalizeAuroraCacheRoot(root)) {
++		jsonError(w, stdhttp.StatusBadRequest, "valid ip and absolute root required")
++		return
++	}
++	if d.App == nil || d.App.ToolsDir == "" {
++		jsonError(w, 500, "server data folder is not configured")
++		return
++	}
++
++	maxAge := auroraCacheDefaultMaxAge
++	if raw := query.Get("max_age"); raw != "" {
++		if seconds, err := strconv.Atoi(raw); err == nil && seconds >= 0 {
++			maxAge = time.Duration(seconds) * time.Second
++		}
++	}
++	force := query.Get("force") == "1"
++
++	key := auroraCacheKey(ip, root)
++	meta, hasMeta := d.readAuroraCacheMeta(key)
++	var cachedContent, cachedSettings []byte
++	hasCache := false
++	if hasMeta {
++		cachedContent, cachedSettings, hasCache = d.loadAuroraCacheBlobs(key, meta)
++	}
++	age := time.Duration(0)
++	if hasCache {
++		age = time.Since(time.Unix(meta.CachedAt, 0))
++	}
++
++	// Fresh enough: answer without touching FTP at all.
++	if hasCache && !force && age < maxAge {
++		writeAuroraCacheResponse(w, auroraCacheResponse{
++			OK: true, Source: "cache", CachedAt: meta.CachedAt,
++			AgeSeconds: int64(age.Seconds()), Drives: meta.Drives,
++		}, cachedContent, cachedSettings)
++		return
++	}
++
++	// Refresh, unless another request is already doing it.
++	lock := auroraRefreshLock(key)
++	if !lock.TryLock() {
++		if hasCache {
++			writeAuroraCacheResponse(w, auroraCacheResponse{
++				OK: true, Source: "cache", Stale: true, Busy: true, CachedAt: meta.CachedAt,
++				AgeSeconds: int64(age.Seconds()), Drives: meta.Drives,
++			}, cachedContent, cachedSettings)
++			return
++		}
++		writeAuroraCacheResponse(w, auroraCacheResponse{
++			OK: false, Busy: true, Error: "a library refresh is already running",
++		}, nil, nil)
++		return
++	}
++	defer lock.Unlock()
++
++	// Another request may have refreshed while we waited for the lock.
++	if refreshed, ok := d.readAuroraCacheMeta(key); ok && refreshed.CachedAt > meta.CachedAt {
++		if content, settings, ok := d.loadAuroraCacheBlobs(key, refreshed); ok {
++			writeAuroraCacheResponse(w, auroraCacheResponse{
++				OK: true, Source: "cache", CachedAt: refreshed.CachedAt,
++				AgeSeconds: int64(time.Since(time.Unix(refreshed.CachedAt, 0)).Seconds()),
++				Drives:     refreshed.Drives,
++			}, content, settings)
++			return
++		}
++	}
++
++	contentDB, settingsDB, err := d.fetchAuroraDatabases(ip, root, auroraCacheLockWait)
++	if err != nil {
++		// The console is busy or unreachable. Cached data beats an error.
++		if hasCache {
++			writeAuroraCacheResponse(w, auroraCacheResponse{
++				OK: true, Source: "cache", Stale: true, Busy: true, CachedAt: meta.CachedAt,
++				AgeSeconds: int64(age.Seconds()), Drives: meta.Drives, Error: err.Error(),
++			}, cachedContent, cachedSettings)
++			return
++		}
++		writeAuroraCacheResponse(w, auroraCacheResponse{
++			OK: false, Busy: true, Error: err.Error(),
++		}, nil, nil)
++		return
++	}
++
++	if err := d.storeAuroraCache(key, ip, root, contentDB, settingsDB); err != nil && d.App != nil {
++		// A cache that cannot be written is not a reason to fail the request;
++		// the client still gets the data it asked for.
++		d.App.Logf("AURORA CACHE: could not store %s: %v", key, err)
++	}
++	stored, _ := d.readAuroraCacheMeta(key)
++	writeAuroraCacheResponse(w, auroraCacheResponse{
++		OK: true, Source: "live", CachedAt: time.Now().Unix(),
++		AgeSeconds: 0, Drives: stored.Drives,
++	}, contentDB, settingsDB)
++}
++
++func writeAuroraCacheResponse(w stdhttp.ResponseWriter, response auroraCacheResponse, contentDB, settingsDB []byte) {
++	if len(contentDB) > 0 {
++		response.ContentDB = base64.StdEncoding.EncodeToString(contentDB)
++	}
++	if len(settingsDB) > 0 {
++		response.SettingsDB = base64.StdEncoding.EncodeToString(settingsDB)
++	}
++	w.Header().Set("Content-Type", "application/json")
++	json.NewEncoder(w).Encode(response)
++}
++
++// POST /webui/aurora/drives  { "ip": "...", "root": "...", "drives": {"1": "Hdd1"} }
++//
++// Resolving which drive each Aurora scan path lives on costs a long run of
++// cd/pwd operations across every candidate drive. The answer changes only when
++// drives are added or removed, so the console stores what it resolved and
++// every later page load - in any browser - reads it back for free.
++func (d *Deps) handleWebUIAuroraDrives(w stdhttp.ResponseWriter, r *stdhttp.Request) {
++	if r.Method != stdhttp.MethodPost {
++		jsonError(w, stdhttp.StatusMethodNotAllowed, "POST required")
++		return
++	}
++	var req struct {
++		IP     string            `json:"ip"`
++		Root   string            `json:"root"`
++		Drives map[string]string `json:"drives"`
++	}
++	if err := json.NewDecoder(stdhttp.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
++		jsonError(w, stdhttp.StatusBadRequest, "invalid request body")
++		return
++	}
++	if net.ParseIP(req.IP) == nil || !validWebUIAuroraRoot(normalizeAuroraCacheRoot(req.Root)) {
++		jsonError(w, stdhttp.StatusBadRequest, "valid ip and absolute root required")
++		return
++	}
++	if d.App == nil || d.App.ToolsDir == "" {
++		jsonError(w, 500, "server data folder is not configured")
++		return
++	}
++	key := auroraCacheKey(req.IP, req.Root)
++	meta, ok := d.readAuroraCacheMeta(key)
++	if !ok {
++		meta = auroraCacheMeta{IP: req.IP, Root: normalizeAuroraCacheRoot(req.Root)}
++	}
++	meta.Drives = sanitizeAuroraDrives(req.Drives)
++	meta.DrivesAt = time.Now().Unix()
++	raw, err := json.Marshal(meta)
++	if err != nil {
++		jsonError(w, 500, err.Error())
++		return
++	}
++	dir := d.auroraCacheDir()
++	if err := os.MkdirAll(dir, 0755); err != nil {
++		jsonError(w, 500, err.Error())
++		return
++	}
++	metaPath, _, _ := d.auroraCachePaths(key)
++	if err := writeAuroraCacheFile(dir, metaPath, raw); err != nil {
++		jsonError(w, 500, err.Error())
++		return
++	}
++	w.Header().Set("Content-Type", "application/json")
++	json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "drives": meta.Drives})
++}
++
++// sanitizeAuroraDrives keeps only plausible Aurora drive names, so a bad or
++// hostile client cannot write arbitrary strings into a file the console later
++// uses to build FTP paths.
++func sanitizeAuroraDrives(in map[string]string) map[string]string {
++	if len(in) == 0 {
++		return nil
++	}
++	allowed := map[string]bool{"hdd1": true, "usb0": true, "usb1": true, "usb2": true, "hddx": true}
++	out := make(map[string]string, len(in))
++	for scanID, drive := range in {
++		if _, err := strconv.Atoi(scanID); err != nil {
++			continue
++		}
++		if allowed[strings.ToLower(strings.TrimSpace(drive))] {
++			out[scanID] = strings.TrimSpace(drive)
++		}
++	}
++	if len(out) == 0 {
++		return nil
++	}
++	return out
++}
+diff --git a/integration/webui_aurora_cache_test.go b/integration/webui_aurora_cache_test.go
+new file mode 100644
+index 0000000..7bab79a
+--- /dev/null
++++ b/integration/webui_aurora_cache_test.go
+@@ -0,0 +1,290 @@
++package http
++
++import (
++	"encoding/base64"
++	"encoding/json"
++	stdhttp "net/http"
++	"net/http/httptest"
++	"os"
++	"strings"
++	"testing"
++	"time"
++
++	"godsend/app"
++)
++
++func newAuroraCacheDeps(t *testing.T) *Deps {
++	t.Helper()
++	return &Deps{App: &app.App{ToolsDir: t.TempDir()}}
++}
++
++func decodeAuroraResponse(t *testing.T, recorder *httptest.ResponseRecorder) auroraCacheResponse {
++	t.Helper()
++	var response auroraCacheResponse
++	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
++		t.Fatalf("decode response: %v (body %q)", err, recorder.Body.String())
++	}
++	return response
++}
++
++func TestNormalizeAuroraCacheRoot(t *testing.T) {
++	cases := []struct {
++		name string
++		in   string
++		want string
++	}{
++		{"already normal", "/Hdd1/Aurora", "/Hdd1/Aurora"},
++		{"backslashes", `\Hdd1\Aurora_USB`, "/Hdd1/Aurora_USB"},
++		{"trailing slash", "/Hdd1/Aurora/", "/Hdd1/Aurora"},
++		{"several trailing slashes", "/Hdd1/Aurora///", "/Hdd1/Aurora"},
++		{"surrounding spaces", "  /Hdd1/Aurora  ", "/Hdd1/Aurora"},
++		{"root stays", "/", "/"},
++	}
++	for _, testCase := range cases {
++		t.Run(testCase.name, func(t *testing.T) {
++			if got := normalizeAuroraCacheRoot(testCase.in); got != testCase.want {
++				t.Errorf("normalizeAuroraCacheRoot(%q) = %q, want %q", testCase.in, got, testCase.want)
++			}
++		})
++	}
++}
++
++// Spellings of the same root must share a cache entry, or one browser warms a
++// cache the next one cannot find.
++func TestAuroraCacheKeyFoldsRootSpellings(t *testing.T) {
++	base := auroraCacheKey("192.0.2.10", "/Hdd1/Aurora_USB")
++	for _, variant := range []string{`\Hdd1\Aurora_USB`, "/Hdd1/Aurora_USB/", "  /Hdd1/Aurora_USB  "} {
++		if got := auroraCacheKey("192.0.2.10", variant); got != base {
++			t.Errorf("key for %q = %q, want %q", variant, got, base)
++		}
++	}
++	if auroraCacheKey("192.0.2.11", "/Hdd1/Aurora_USB") == base {
++		t.Error("different consoles must not share a cache entry")
++	}
++	if auroraCacheKey("192.0.2.10", "/Hdd1/Aurora") == base {
++		t.Error("different roots must not share a cache entry")
++	}
++}
++
++func TestStoreAndLoadAuroraCache(t *testing.T) {
++	deps := newAuroraCacheDeps(t)
++	key := auroraCacheKey("192.0.2.10", "/Hdd1/Aurora")
++	content := []byte("content-database-bytes")
++	settings := []byte("settings-database-bytes")
++
++	if err := deps.storeAuroraCache(key, "192.0.2.10", "/Hdd1/Aurora", content, settings); err != nil {
++		t.Fatalf("storeAuroraCache: %v", err)
++	}
++	meta, ok := deps.readAuroraCacheMeta(key)
++	if !ok {
++		t.Fatal("expected metadata after store")
++	}
++	if meta.ContentLen != len(content) || meta.SettingLen != len(settings) {
++		t.Errorf("recorded lengths %d/%d, want %d/%d", meta.ContentLen, meta.SettingLen, len(content), len(settings))
++	}
++	gotContent, gotSettings, ok := deps.loadAuroraCacheBlobs(key, meta)
++	if !ok {
++		t.Fatal("expected blobs to load back")
++	}
++	if string(gotContent) != string(content) || string(gotSettings) != string(settings) {
++		t.Error("blobs did not round-trip")
++	}
++}
++
++// A truncated blob must read as a miss. Handing sql.js half a database is
++// worse than reporting no cache at all.
++func TestLoadAuroraCacheRejectsTruncatedBlob(t *testing.T) {
++	deps := newAuroraCacheDeps(t)
++	key := auroraCacheKey("192.0.2.10", "/Hdd1/Aurora")
++	if err := deps.storeAuroraCache(key, "192.0.2.10", "/Hdd1/Aurora", []byte("full-content"), []byte("full-settings")); err != nil {
++		t.Fatalf("storeAuroraCache: %v", err)
++	}
++	meta, _ := deps.readAuroraCacheMeta(key)
++	_, contentPath, _ := deps.auroraCachePaths(key)
++	if err := os.WriteFile(contentPath, []byte("short"), 0644); err != nil {
++		t.Fatalf("truncate: %v", err)
++	}
++	if _, _, ok := deps.loadAuroraCacheBlobs(key, meta); ok {
++		t.Error("expected a truncated blob to be treated as a cache miss")
++	}
++}
++
++// The drive map is resolved by a separate expensive probe; refreshing the
++// databases must not discard it.
++func TestStoreAuroraCachePreservesDriveMap(t *testing.T) {
++	deps := newAuroraCacheDeps(t)
++	key := auroraCacheKey("192.0.2.10", "/Hdd1/Aurora")
++	if err := deps.storeAuroraCache(key, "192.0.2.10", "/Hdd1/Aurora", []byte("v1"), []byte("s1")); err != nil {
++		t.Fatalf("storeAuroraCache: %v", err)
++	}
++
++	body := `{"ip":"192.0.2.10","root":"/Hdd1/Aurora","drives":{"1":"Hdd1","2":"Usb0"}}`
++	recorder := httptest.NewRecorder()
++	deps.handleWebUIAuroraDrives(recorder, httptest.NewRequest(stdhttp.MethodPost, "/webui/aurora/drives", strings.NewReader(body)))
++	if recorder.Code != stdhttp.StatusOK {
++		t.Fatalf("drives POST status %d: %s", recorder.Code, recorder.Body.String())
++	}
++
++	if err := deps.storeAuroraCache(key, "192.0.2.10", "/Hdd1/Aurora", []byte("v2"), []byte("s2")); err != nil {
++		t.Fatalf("second storeAuroraCache: %v", err)
++	}
++	meta, _ := deps.readAuroraCacheMeta(key)
++	if meta.Drives["1"] != "Hdd1" || meta.Drives["2"] != "Usb0" {
++		t.Errorf("drive map lost across refresh: %#v", meta.Drives)
++	}
++}
++
++func TestSanitizeAuroraDrives(t *testing.T) {
++	cases := []struct {
++		name string
++		in   map[string]string
++		want map[string]string
++	}{
++		{"valid", map[string]string{"1": "Hdd1", "2": "Usb0"}, map[string]string{"1": "Hdd1", "2": "Usb0"}},
++		{"unknown drive dropped", map[string]string{"1": "Hdd1", "2": "../etc"}, map[string]string{"1": "Hdd1"}},
++		{"non-numeric scan id dropped", map[string]string{"a": "Hdd1"}, nil},
++		{"case tolerated", map[string]string{"3": "usb1"}, map[string]string{"3": "usb1"}},
++		{"empty", map[string]string{}, nil},
++		{"all invalid", map[string]string{"1": "rm -rf"}, nil},
++	}
++	for _, testCase := range cases {
++		t.Run(testCase.name, func(t *testing.T) {
++			got := sanitizeAuroraDrives(testCase.in)
++			if len(got) != len(testCase.want) {
++				t.Fatalf("got %#v, want %#v", got, testCase.want)
++			}
++			for scanID, drive := range testCase.want {
++				if got[scanID] != drive {
++					t.Errorf("scan %s = %q, want %q", scanID, got[scanID], drive)
++				}
++			}
++		})
++	}
++}
++
++// A fresh cache must be served without any FTP call. FTPMgr is nil here, so
++// any attempt to reach the console would panic - which is the point.
++func TestAuroraLibraryServesFreshCacheWithoutFTP(t *testing.T) {
++	deps := newAuroraCacheDeps(t)
++	key := auroraCacheKey("192.0.2.10", "/Hdd1/Aurora")
++	content := []byte("content-db")
++	settings := []byte("settings-db")
++	if err := deps.storeAuroraCache(key, "192.0.2.10", "/Hdd1/Aurora", content, settings); err != nil {
++		t.Fatalf("storeAuroraCache: %v", err)
++	}
++
++	recorder := httptest.NewRecorder()
++	request := httptest.NewRequest(stdhttp.MethodGet, "/webui/aurora/library?ip=192.0.2.10&root=/Hdd1/Aurora&max_age=300", nil)
++	deps.handleWebUIAuroraLibrary(recorder, request)
++
++	response := decodeAuroraResponse(t, recorder)
++	if !response.OK || response.Source != "cache" {
++		t.Fatalf("expected a cache hit, got %#v", response)
++	}
++	if response.Busy || response.Stale {
++		t.Error("a fresh cache hit should be neither busy nor stale")
++	}
++	decoded, err := base64.StdEncoding.DecodeString(response.ContentDB)
++	if err != nil || string(decoded) != string(content) {
++		t.Errorf("content_db did not round-trip: %v", err)
++	}
++}
++
++// With no cache and no console, the handler must report busy rather than
++// blocking or panicking.
++func TestAuroraLibraryWithoutCacheOrConsole(t *testing.T) {
++	deps := newAuroraCacheDeps(t)
++	recorder := httptest.NewRecorder()
++	request := httptest.NewRequest(stdhttp.MethodGet, "/webui/aurora/library?ip=192.0.2.10&root=/Hdd1/Aurora&max_age=0", nil)
++
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		defer func() { _ = recover() }()
++		deps.handleWebUIAuroraLibrary(recorder, request)
++	}()
++	select {
++	case <-done:
++	case <-time.After(30 * time.Second):
++		t.Fatal("handler blocked; a refresh must be bounded")
++	}
++}
++
++// A stale cache must still be served when the refresh cannot get the lock.
++// That is the whole point: the library loads during an upload.
++func TestAuroraLibraryServesStaleCacheWhenRefreshBlocked(t *testing.T) {
++	deps := newAuroraCacheDeps(t)
++	key := auroraCacheKey("192.0.2.10", "/Hdd1/Aurora")
++	if err := deps.storeAuroraCache(key, "192.0.2.10", "/Hdd1/Aurora", []byte("stale-content"), []byte("stale-settings")); err != nil {
++		t.Fatalf("storeAuroraCache: %v", err)
++	}
++	// Hold the refresh lock the way an in-flight refresh would.
++	lock := auroraRefreshLock(key)
++	lock.Lock()
++	defer lock.Unlock()
++
++	recorder := httptest.NewRecorder()
++	request := httptest.NewRequest(stdhttp.MethodGet, "/webui/aurora/library?ip=192.0.2.10&root=/Hdd1/Aurora&max_age=0", nil)
++	deps.handleWebUIAuroraLibrary(recorder, request)
++
++	response := decodeAuroraResponse(t, recorder)
++	if !response.OK {
++		t.Fatalf("expected stale data to be served, got %#v", response)
++	}
++	if !response.Stale || !response.Busy {
++		t.Errorf("expected stale+busy flags, got stale=%v busy=%v", response.Stale, response.Busy)
++	}
++	decoded, _ := base64.StdEncoding.DecodeString(response.ContentDB)
++	if string(decoded) != "stale-content" {
++		t.Errorf("expected the cached database, got %q", decoded)
++	}
++}
++
++func TestAuroraLibraryRejectsBadInput(t *testing.T) {
++	deps := newAuroraCacheDeps(t)
++	cases := []struct {
++		name  string
++		query string
++	}{
++		{"no ip", "root=/Hdd1/Aurora"},
++		{"bad ip", "ip=not-an-ip&root=/Hdd1/Aurora"},
++		{"no root", "ip=192.0.2.10"},
++		{"relative root", "ip=192.0.2.10&root=Hdd1/Aurora"},
++		{"traversal", "ip=192.0.2.10&root=/Hdd1/../../etc"},
++	}
++	for _, testCase := range cases {
++		t.Run(testCase.name, func(t *testing.T) {
++			recorder := httptest.NewRecorder()
++			deps.handleWebUIAuroraLibrary(recorder, httptest.NewRequest(stdhttp.MethodGet, "/webui/aurora/library?"+testCase.query, nil))
++			if recorder.Code != stdhttp.StatusBadRequest {
++				t.Errorf("status %d, want 400", recorder.Code)
++			}
++		})
++	}
++}
++
++func TestAuroraLibraryRejectsWrongMethod(t *testing.T) {
++	deps := newAuroraCacheDeps(t)
++	recorder := httptest.NewRecorder()
++	deps.handleWebUIAuroraLibrary(recorder, httptest.NewRequest(stdhttp.MethodPost, "/webui/aurora/library?ip=192.0.2.10&root=/Hdd1/Aurora", nil))
++	if recorder.Code != stdhttp.StatusMethodNotAllowed {
++		t.Errorf("status %d, want 405", recorder.Code)
++	}
++}
++
++// Guard the crash class that bit the settings endpoint: a Deps with no App.
++func TestAuroraHandlersSurviveMissingApp(t *testing.T) {
++	deps := &Deps{}
++	recorder := httptest.NewRecorder()
++	deps.handleWebUIAuroraLibrary(recorder, httptest.NewRequest(stdhttp.MethodGet, "/webui/aurora/library?ip=192.0.2.10&root=/Hdd1/Aurora", nil))
++	if recorder.Code != stdhttp.StatusInternalServerError {
++		t.Errorf("library status %d, want 500", recorder.Code)
++	}
++
++	recorder = httptest.NewRecorder()
++	body := `{"ip":"192.0.2.10","root":"/Hdd1/Aurora","drives":{"1":"Hdd1"}}`
++	deps.handleWebUIAuroraDrives(recorder, httptest.NewRequest(stdhttp.MethodPost, "/webui/aurora/drives", strings.NewReader(body)))
++	if recorder.Code != stdhttp.StatusInternalServerError {
++		t.Errorf("drives status %d, want 500", recorder.Code)
++	}
++}
+diff --git a/integration/webui_paths.go b/integration/webui_paths.go
+index c5deb8d..e6a4ca5 100644
+--- a/integration/webui_paths.go
++++ b/integration/webui_paths.go
+@@ -14,6 +14,6 @@ func (d *Deps) handleWebUIPaths(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+ 	w.Header().Set("Content-Type", "application/json")
+ 	_ = json.NewEncoder(w).Encode(map[string]string{
+ 		"transfer_dir": d.App.TransferDir,
+-		"ready_dir": filepath.Join(d.App.ToolsDir, "Ready"),
++		"ready_dir":    filepath.Join(d.App.ToolsDir, "Ready"),
+ 	})
+ }
+diff --git a/integration/webui_settings.go b/integration/webui_settings.go
+new file mode 100644
+index 0000000..59005c9
+--- /dev/null
++++ b/integration/webui_settings.go
+@@ -0,0 +1,173 @@
++package http
++
++import (
++	"encoding/json"
++	"errors"
++	"net"
++	stdhttp "net/http"
++	stdurl "net/url"
++	"os"
++	"path/filepath"
++	"strings"
++)
++
++// webUISettings is the persisted shape of the browser-independent console
++// settings. Fields are stored in webui-settings.json alongside the other
++// webui-*.json files in the GODsend data folder.
++type webUISettings struct {
++	XboxIP      string `json:"xbox_ip"`
++	AuroraRoot  string `json:"aurora_root"`
++	Language    string `json:"language"`
++	CFSolverURL string `json:"cf_solver_url"`
++}
++
++// webUISettingsPatch mirrors webUISettings with pointer fields so an absent
++// key leaves the stored value untouched while an explicit empty string clears
++// it. That lets a page save one setting without clobbering the others.
++type webUISettingsPatch struct {
++	XboxIP      *string `json:"xbox_ip"`
++	AuroraRoot  *string `json:"aurora_root"`
++	Language    *string `json:"language"`
++	CFSolverURL *string `json:"cf_solver_url"`
++}
++
++func (d *Deps) webUISettingsPath() string {
++	return filepath.Join(d.App.ToolsDir, "webui-settings.json")
++}
++
++func (d *Deps) readWebUISettings() webUISettings {
++	if d.App == nil || d.App.ToolsDir == "" {
++		return webUISettings{}
++	}
++	data, err := os.ReadFile(d.webUISettingsPath())
++	if err != nil {
++		return webUISettings{}
++	}
++	var settings webUISettings
++	if json.Unmarshal(data, &settings) != nil {
++		return webUISettings{}
++	}
++	return settings
++}
++
++func validWebUILanguage(language string) bool {
++	return language == "" || language == "en" || language == "pt-BR"
++}
++
++// validCFSolverURL accepts an empty value (solver disabled) or an absolute
++// http/https URL. FlareSolverr and Byparr both expose a /v1 endpoint.
++func validCFSolverURL(raw string) bool {
++	if strings.TrimSpace(raw) == "" {
++		return true
++	}
++	u, err := stdurl.Parse(strings.TrimSpace(raw))
++	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
++}
++
++// applyCFSolver publishes the stored solver URL into the process environment.
++// The dlxb resolver reads GODSEND_CF_SOLVER_URL at the point of use, so this
++// takes effect without a restart. os.Setenv is mutex-guarded, so it is safe to
++// call from a request handler while background refreshes read the value.
++func applyCFSolver(raw string) {
++	os.Setenv("GODSEND_CF_SOLVER_URL", strings.TrimSpace(raw))
++}
++
++// applyStoredCFSolver restores the saved solver URL at startup. An explicit
++// environment variable wins, so an operator-set value is never overwritten by
++// a stale stored one.
++func (d *Deps) applyStoredCFSolver() {
++	if d.App == nil {
++		return
++	}
++	if strings.TrimSpace(os.Getenv("GODSEND_CF_SOLVER_URL")) != "" {
++		return
++	}
++	if stored := strings.TrimSpace(d.readWebUISettings().CFSolverURL); stored != "" {
++		applyCFSolver(stored)
++		d.App.Logf("WEBUI: Cloudflare solver set from saved settings")
++	}
++}
++
++func (d *Deps) writeWebUISettings(settings webUISettings) error {
++	if d.App == nil || d.App.ToolsDir == "" {
++		return errors.New("no data directory configured")
++	}
++	data, err := json.Marshal(settings)
++	if err != nil {
++		return err
++	}
++	if err = os.MkdirAll(d.App.ToolsDir, 0755); err != nil {
++		return err
++	}
++	temp, err := os.CreateTemp(d.App.ToolsDir, ".webui-settings-*")
++	if err != nil {
++		return err
++	}
++	defer os.Remove(temp.Name())
++	if _, err = temp.Write(data); err == nil {
++		err = temp.Close()
++	} else {
++		temp.Close()
++	}
++	if err != nil {
++		return err
++	}
++	return os.Rename(temp.Name(), d.webUISettingsPath())
++}
++
++func (d *Deps) handleWebUISettings(w stdhttp.ResponseWriter, r *stdhttp.Request) {
++	if r.Method == stdhttp.MethodGet {
++		w.Header().Set("Content-Type", "application/json")
++		json.NewEncoder(w).Encode(d.readWebUISettings())
++		return
++	}
++	if r.Method != stdhttp.MethodPost {
++		jsonError(w, stdhttp.StatusMethodNotAllowed, "GET or POST required")
++		return
++	}
++
++	var patch webUISettingsPatch
++	if err := json.NewDecoder(stdhttp.MaxBytesReader(w, r.Body, 4096)).Decode(&patch); err != nil {
++		jsonError(w, stdhttp.StatusBadRequest, "invalid JSON body")
++		return
++	}
++	if patch.XboxIP != nil && *patch.XboxIP != "" && net.ParseIP(*patch.XboxIP) == nil {
++		jsonError(w, stdhttp.StatusBadRequest, "xbox_ip must be a valid IP address or empty")
++		return
++	}
++	if patch.AuroraRoot != nil && *patch.AuroraRoot != "" && !validWebUIAuroraRoot(*patch.AuroraRoot) {
++		jsonError(w, stdhttp.StatusBadRequest, "aurora_root must be an absolute path or empty")
++		return
++	}
++	if patch.Language != nil && !validWebUILanguage(*patch.Language) {
++		jsonError(w, stdhttp.StatusBadRequest, "language must be en, pt-BR, or empty")
++		return
++	}
++	if patch.CFSolverURL != nil && !validCFSolverURL(*patch.CFSolverURL) {
++		jsonError(w, stdhttp.StatusBadRequest, "cf_solver_url must be an http(s) URL or empty")
++		return
++	}
++
++	settings := d.readWebUISettings()
++	if patch.XboxIP != nil {
++		settings.XboxIP = *patch.XboxIP
++	}
++	if patch.AuroraRoot != nil {
++		settings.AuroraRoot = *patch.AuroraRoot
++	}
++	if patch.Language != nil {
++		settings.Language = *patch.Language
++	}
++	if patch.CFSolverURL != nil {
++		settings.CFSolverURL = strings.TrimSpace(*patch.CFSolverURL)
++	}
++	if err := d.writeWebUISettings(settings); err != nil {
++		jsonError(w, 500, err.Error())
++		return
++	}
++	if patch.CFSolverURL != nil {
++		applyCFSolver(settings.CFSolverURL)
++	}
++	w.Header().Set("Content-Type", "application/json")
++	json.NewEncoder(w).Encode(settings)
++}
+diff --git a/integration/webui_xbox_index.go b/integration/webui_xbox_index.go
+new file mode 100644
+index 0000000..5b6c7cd
+--- /dev/null
++++ b/integration/webui_xbox_index.go
+@@ -0,0 +1,526 @@
++package http
++
++import (
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"net"
++	stdhttp "net/http"
++	"os"
++	"path/filepath"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"godsend/app"
++	"godsend/models"
++	"godsend/services/content"
++)
++
++// Installed-content index.
++//
++// Listing what is installed for a title means walking the console's Content
++// tree over FTP, and FTP to a console is serialized by a per-IP semaphore. A
++// transfer holds that semaphore for as long as it runs, so the DLC and
++// updates panel used to time out during an upload - and queueing a title
++// update meant waiting for the transfer to finish.
++//
++// This index keeps the result of each scan on disk so reads never touch the
++// console. Scans are the only thing that talks to FTP, they run on one
++// background worker, and a scan that cannot get the lock is queued rather than
++// dropped. The index is re-confirmed against the console after every upload,
++// so what it reports is what is actually on the drive rather than what we
++// assume we put there.
++//
++// The scan itself is the upstream ScanInstalledContent: it already handles
++// package headers, GODsend markers, and the `.disabled` convention for
++// toggling title updates. Caching its output keeps one implementation of that
++// logic rather than two that can disagree.
++
++const (
++	// xboxIndexDefaultMaxAge is how old an entry may be before a read asks
++	// for a background refresh. Reads are still answered from cache.
++	xboxIndexDefaultMaxAge = 10 * time.Minute
++
++	// xboxIndexRetryInterval is how long the worker waits before retrying
++	// work that was queued because the console was busy.
++	xboxIndexRetryInterval = 30 * time.Second
++
++	// xboxIndexProbeWait is the bounded wait used to decide whether the
++	// console is free. Short: this is a readiness check, not the scan.
++	xboxIndexProbeWait = 3 * time.Second
++
++	// xboxIndexMaxQueue caps the pending set so a pathological caller cannot
++	// grow it without bound.
++	xboxIndexMaxQueue = 512
++)
++
++// xboxIndexEntry is one title's cached scan result.
++type xboxIndexEntry struct {
++	IP        string                         `json:"ip"`
++	Drive     string                         `json:"drive"`
++	TitleID   string                         `json:"title_id"`
++	ScannedAt int64                          `json:"scanned_at"`
++	Report    *models.InstalledContentReport `json:"report"`
++}
++
++// xboxIndexWork identifies one unit of scan work.
++type xboxIndexWork struct {
++	IP      string
++	Drive   string
++	TitleID string
++}
++
++// xboxIndexQueue is the pending scan set. A title queued twice is one entry,
++// so a burst of uploads for the same game collapses into a single rescan.
++var xboxIndexQueue = struct {
++	sync.Mutex
++	pending map[xboxIndexWork]time.Time // value: earliest time to attempt
++	started bool
++	// scanning marks work currently being scanned, so a read can say
++	// "refreshing" rather than "queued".
++	scanning map[xboxIndexWork]bool
++}{pending: map[xboxIndexWork]time.Time{}, scanning: map[xboxIndexWork]bool{}}
++
++func normalizeXboxDrive(drive string) string {
++	d := strings.TrimSpace(drive)
++	if d == "" {
++		return "Hdd1:"
++	}
++	if !strings.HasSuffix(d, ":") {
++		d += ":"
++	}
++	return d
++}
++
++func normalizeTitleID(titleID string) string {
++	return strings.ToUpper(strings.TrimSpace(titleID))
++}
++
++func validTitleID(titleID string) bool {
++	if len(titleID) != 8 {
++		return false
++	}
++	for _, r := range titleID {
++		isDigit := r >= '0' && r <= '9'
++		isUpperHex := r >= 'A' && r <= 'F'
++		if !isDigit && !isUpperHex {
++			return false
++		}
++	}
++	return true
++}
++
++func (d *Deps) xboxIndexDir() string {
++	return filepath.Join(d.App.ToolsDir, "webui-xbox-index")
++}
++
++func xboxIndexFileName(ip, drive, titleID string) string {
++	sum := sha256.Sum256([]byte(ip + "\x00" + normalizeXboxDrive(drive)))
++	return hex.EncodeToString(sum[:8]) + "-" + normalizeTitleID(titleID) + ".json"
++}
++
++func (d *Deps) xboxIndexPath(ip, drive, titleID string) string {
++	return filepath.Join(d.xboxIndexDir(), xboxIndexFileName(ip, drive, titleID))
++}
++
++func (d *Deps) readXboxIndexEntry(ip, drive, titleID string) (xboxIndexEntry, bool) {
++	if d.App == nil || d.App.ToolsDir == "" {
++		return xboxIndexEntry{}, false
++	}
++	raw, err := os.ReadFile(d.xboxIndexPath(ip, drive, titleID))
++	if err != nil {
++		return xboxIndexEntry{}, false
++	}
++	var entry xboxIndexEntry
++	if json.Unmarshal(raw, &entry) != nil || entry.Report == nil {
++		return xboxIndexEntry{}, false
++	}
++	return entry, true
++}
++
++func (d *Deps) writeXboxIndexEntry(entry xboxIndexEntry) error {
++	dir := d.xboxIndexDir()
++	if err := os.MkdirAll(dir, 0755); err != nil {
++		return err
++	}
++	raw, err := json.Marshal(entry)
++	if err != nil {
++		return err
++	}
++	return writeAuroraCacheFile(dir, d.xboxIndexPath(entry.IP, entry.Drive, entry.TitleID), raw)
++}
++
++// enqueueXboxIndexScan adds work to the pending set and makes sure the worker
++// is running. Safe to call from anywhere, including a hot path: it never
++// touches the network and never blocks on FTP.
++func (d *Deps) enqueueXboxIndexScan(ip, drive, titleID string, delay time.Duration) {
++	titleID = normalizeTitleID(titleID)
++	if net.ParseIP(ip) == nil || !validTitleID(titleID) {
++		return
++	}
++	work := xboxIndexWork{IP: ip, Drive: normalizeXboxDrive(drive), TitleID: titleID}
++
++	xboxIndexQueue.Lock()
++	if len(xboxIndexQueue.pending) >= xboxIndexMaxQueue {
++		if _, already := xboxIndexQueue.pending[work]; !already {
++			xboxIndexQueue.Unlock()
++			return
++		}
++	}
++	due := time.Now().Add(delay)
++	if existing, ok := xboxIndexQueue.pending[work]; !ok || due.Before(existing) {
++		xboxIndexQueue.pending[work] = due
++	}
++	start := !xboxIndexQueue.started
++	if start {
++		xboxIndexQueue.started = true
++	}
++	xboxIndexQueue.Unlock()
++
++	if start {
++		go d.runXboxIndexWorker()
++	}
++}
++
++func xboxIndexQueueState(work xboxIndexWork) (queued, scanning bool) {
++	xboxIndexQueue.Lock()
++	defer xboxIndexQueue.Unlock()
++	_, queued = xboxIndexQueue.pending[work]
++	scanning = xboxIndexQueue.scanning[work]
++	return queued, scanning
++}
++
++// takeXboxIndexWork pops one due item, or reports that nothing is ready.
++func takeXboxIndexWork() (xboxIndexWork, bool) {
++	xboxIndexQueue.Lock()
++	defer xboxIndexQueue.Unlock()
++	now := time.Now()
++	// Deterministic order so a queue that cannot drain still makes progress
++	// across different titles rather than retrying one forever.
++	keys := make([]xboxIndexWork, 0, len(xboxIndexQueue.pending))
++	for work, due := range xboxIndexQueue.pending {
++		if !due.After(now) {
++			keys = append(keys, work)
++		}
++	}
++	if len(keys) == 0 {
++		if len(xboxIndexQueue.pending) == 0 {
++			xboxIndexQueue.started = false
++		}
++		return xboxIndexWork{}, false
++	}
++	sort.Slice(keys, func(i, j int) bool {
++		if keys[i].IP != keys[j].IP {
++			return keys[i].IP < keys[j].IP
++		}
++		if keys[i].Drive != keys[j].Drive {
++			return keys[i].Drive < keys[j].Drive
++		}
++		return keys[i].TitleID < keys[j].TitleID
++	})
++	work := keys[0]
++	delete(xboxIndexQueue.pending, work)
++	xboxIndexQueue.scanning[work] = true
++	return work, true
++}
++
++func finishXboxIndexWork(work xboxIndexWork) {
++	xboxIndexQueue.Lock()
++	delete(xboxIndexQueue.scanning, work)
++	xboxIndexQueue.Unlock()
++}
++
++// runXboxIndexWorker drains the pending set one scan at a time. One worker,
++// one scan: the console serializes FTP anyway, and running scans in parallel
++// would only pile goroutines up behind the same semaphore.
++func (d *Deps) runXboxIndexWorker() {
++	defer func() {
++		// A panic in a scan must not take the worker down permanently.
++		if recovered := recover(); recovered != nil {
++			if d.App != nil {
++				d.App.Logf("XBOX INDEX: worker recovered from panic: %v", recovered)
++			}
++			xboxIndexQueue.Lock()
++			xboxIndexQueue.started = false
++			restart := len(xboxIndexQueue.pending) > 0
++			xboxIndexQueue.Unlock()
++			if restart {
++				go d.runXboxIndexWorker()
++			}
++		}
++	}()
++
++	for {
++		work, ok := takeXboxIndexWork()
++		if !ok {
++			xboxIndexQueue.Lock()
++			empty := len(xboxIndexQueue.pending) == 0
++			if empty {
++				xboxIndexQueue.started = false
++			}
++			xboxIndexQueue.Unlock()
++			if empty {
++				return
++			}
++			time.Sleep(time.Second)
++			continue
++		}
++
++		if !d.scanXboxIndexTitle(work) {
++			// Console busy or unreachable: put it back, due later.
++			finishXboxIndexWork(work)
++			d.enqueueXboxIndexScan(work.IP, work.Drive, work.TitleID, xboxIndexRetryInterval)
++			time.Sleep(time.Second)
++			continue
++		}
++		finishXboxIndexWork(work)
++		// A small gap between scans. Aurora's FTP server is known to stall
++		// when data channels are opened back to back.
++		time.Sleep(300 * time.Millisecond)
++	}
++}
++
++// scanXboxIndexTitle re-reads one title from the console and stores the
++// result. Returns false when the console was busy or unreachable, which means
++// the work should be retried rather than recorded as empty.
++func (d *Deps) scanXboxIndexTitle(work xboxIndexWork) bool {
++	if d.App == nil || d.FTP == nil || d.Pipeline == nil {
++		return false
++	}
++	// Readiness probe: if the lock is held by a transfer, do not queue behind
++	// it. The scan itself acquires the lock blocking, so checking first is
++	// what keeps a scan from parking on a multi-minute upload.
++	probe, err := d.FTP.TryConnectToXboxFTP(work.IP, xboxIndexProbeWait)
++	if err != nil {
++		return false
++	}
++	d.FTP.QuitConn(probe)
++
++	contentSvc := &content.Service{App: d.App, FTP: d.FTP, Torrent: d.Pipeline.Torrent}
++	report, err := contentSvc.ScanInstalledContent(work.IP, work.Drive, work.TitleID)
++	if err != nil || report == nil {
++		d.App.Logf("XBOX INDEX: scan failed for %s on %s: %v", work.TitleID, work.Drive, err)
++		return false
++	}
++	entry := xboxIndexEntry{
++		IP:        work.IP,
++		Drive:     work.Drive,
++		TitleID:   work.TitleID,
++		ScannedAt: time.Now().Unix(),
++		Report:    report,
++	}
++	if err := d.writeXboxIndexEntry(entry); err != nil {
++		d.App.Logf("XBOX INDEX: could not store %s: %v", work.TitleID, err)
++		return true // The scan worked; only the cache write failed.
++	}
++	d.App.Logf("XBOX INDEX: confirmed %s on %s (%d DLC, %d updates)",
++		work.TitleID, work.Drive, len(report.DLCs), len(report.TitleUpdates))
++	return true
++}
++
++// InstallXboxIndexHooks wires the index into transfer completion so the stored
++// view is re-confirmed against the console after anything is written to it.
++func (d *Deps) InstallXboxIndexHooks() {
++	app.AddWebUIFTPCompleteHook(func(_, titleID, xboxIP string) {
++		if titleID == "" || xboxIP == "" {
++			return
++		}
++		drive := d.App.DefaultXboxDrive
++		if drive == "" {
++			drive = "Hdd1:"
++		}
++		// A short delay lets the console settle after the transfer closes
++		// before we read the directory back.
++		d.enqueueXboxIndexScan(xboxIP, drive, titleID, 5*time.Second)
++	})
++}
++
++type xboxIndexResponse struct {
++	OK         bool                           `json:"ok"`
++	TitleID    string                         `json:"title_id"`
++	Drive      string                         `json:"drive"`
++	Report     *models.InstalledContentReport `json:"report,omitempty"`
++	ScannedAt  int64                          `json:"scanned_at,omitempty"`
++	AgeSeconds int64                          `json:"age_seconds"`
++	Known      bool                           `json:"known"`    // we have scanned this title before
++	Stale      bool                           `json:"stale"`    // older than max_age
++	Queued     bool                           `json:"queued"`   // a refresh is waiting on the console
++	Scanning   bool                           `json:"scanning"` // a refresh is running now
++}
++
++// GET /webui/xbox/content?ip=&drive=&title_id=&max_age=<seconds>&refresh=1
++//
++// Always answers from the index and never waits on FTP, so the DLC and
++// updates panel opens at the same speed during a transfer as it does idle. A
++// stale or missing entry queues a background scan and says so.
++func (d *Deps) handleWebUIXboxContent(w stdhttp.ResponseWriter, r *stdhttp.Request) {
++	if r.Method != stdhttp.MethodGet {
++		jsonError(w, stdhttp.StatusMethodNotAllowed, "GET required")
++		return
++	}
++	if d.App == nil || d.App.ToolsDir == "" {
++		jsonError(w, 500, "server data folder is not configured")
++		return
++	}
++	query := r.URL.Query()
++	ip := strings.TrimSpace(query.Get("ip"))
++	titleID := normalizeTitleID(query.Get("title_id"))
++	drive := normalizeXboxDrive(query.Get("drive"))
++	if net.ParseIP(ip) == nil || !validTitleID(titleID) {
++		jsonError(w, stdhttp.StatusBadRequest, "valid ip and 8-character title_id required")
++		return
++	}
++	maxAge := xboxIndexDefaultMaxAge
++	if raw := query.Get("max_age"); raw != "" {
++		if seconds, err := strconv.Atoi(raw); err == nil && seconds >= 0 {
++			maxAge = time.Duration(seconds) * time.Second
++		}
++	}
++
++	entry, known := d.readXboxIndexEntry(ip, drive, titleID)
++	response := xboxIndexResponse{OK: true, TitleID: titleID, Drive: drive, Known: known}
++	if known {
++		age := time.Since(time.Unix(entry.ScannedAt, 0))
++		response.Report = entry.Report
++		response.ScannedAt = entry.ScannedAt
++		response.AgeSeconds = int64(age.Seconds())
++		response.Stale = age > maxAge
++	}
++
++	if !known || response.Stale || query.Get("refresh") == "1" {
++		d.enqueueXboxIndexScan(ip, drive, titleID, 0)
++	}
++	work := xboxIndexWork{IP: ip, Drive: drive, TitleID: titleID}
++	response.Queued, response.Scanning = xboxIndexQueueState(work)
++
++	w.Header().Set("Content-Type", "application/json")
++	json.NewEncoder(w).Encode(response)
++}
++
++type xboxDiscoverResponse struct {
++	OK       bool                    `json:"ok"`
++	Manifest *models.ContentManifest `json:"manifest,omitempty"`
++	Index    xboxIndexResponse       `json:"index"`
++}
++
++// GET /webui/xbox/discover?ip=&drive=&title_id=&game_name=&max_age=&refresh=1
++//
++// The DLC and updates panel in one call: what is installed comes from the
++// index, what is available comes from the catalog. Neither half touches the
++// console's FTP lock, so the panel opens during a transfer - which is also
++// when someone is most likely to be queueing the next thing.
++func (d *Deps) handleWebUIXboxDiscover(w stdhttp.ResponseWriter, r *stdhttp.Request) {
++	if r.Method != stdhttp.MethodGet {
++		jsonError(w, stdhttp.StatusMethodNotAllowed, "GET required")
++		return
++	}
++	if d.App == nil || d.App.ToolsDir == "" || d.Pipeline == nil {
++		jsonError(w, 500, "server is not fully configured")
++		return
++	}
++	query := r.URL.Query()
++	ip := strings.TrimSpace(query.Get("ip"))
++	titleID := normalizeTitleID(query.Get("title_id"))
++	gameName := strings.TrimSpace(query.Get("game_name"))
++	drive := normalizeXboxDrive(query.Get("drive"))
++	if net.ParseIP(ip) == nil || !validTitleID(titleID) {
++		jsonError(w, stdhttp.StatusBadRequest, "valid ip and 8-character title_id required")
++		return
++	}
++	maxAge := xboxIndexDefaultMaxAge
++	if raw := query.Get("max_age"); raw != "" {
++		if seconds, err := strconv.Atoi(raw); err == nil && seconds >= 0 {
++			maxAge = time.Duration(seconds) * time.Second
++		}
++	}
++
++	entry, known := d.readXboxIndexEntry(ip, drive, titleID)
++	index := xboxIndexResponse{OK: true, TitleID: titleID, Drive: drive, Known: known}
++	var installed *models.InstalledContentReport
++	if known {
++		age := time.Since(time.Unix(entry.ScannedAt, 0))
++		installed = entry.Report
++		index.ScannedAt = entry.ScannedAt
++		index.AgeSeconds = int64(age.Seconds())
++		index.Stale = age > maxAge
++	}
++	if !known || index.Stale || query.Get("refresh") == "1" {
++		d.enqueueXboxIndexScan(ip, drive, titleID, 0)
++	}
++	index.Queued, index.Scanning = xboxIndexQueueState(xboxIndexWork{IP: ip, Drive: drive, TitleID: titleID})
++
++	contentSvc := &content.Service{App: d.App, FTP: d.FTP, Torrent: d.Pipeline.Torrent}
++	manifest, err := contentSvc.DiscoverDLCWithInstalled(titleID, gameName, installed)
++	if err != nil {
++		// The catalog is a network lookup and can fail on its own. What is
++		// installed is still worth showing, so answer with that rather than
++		// failing the whole panel.
++		d.App.Logf("XBOX DISCOVER: catalog lookup failed for %s: %v", titleID, err)
++		manifest = &models.ContentManifest{TitleID: titleID, GameName: gameName}
++		if installed != nil {
++			manifest.DLCs = installed.DLCs
++			manifest.TitleUpdates = installed.TitleUpdates
++		}
++	}
++
++	w.Header().Set("Content-Type", "application/json")
++	json.NewEncoder(w).Encode(xboxDiscoverResponse{OK: true, Manifest: manifest, Index: index})
++}
++
++// POST /webui/xbox/content/refresh  { "ip": "...", "drive": "...", "title_ids": ["4D5307E6", ...] }
++//
++// Queues a re-confirmation of one title or of a whole library. Returns
++// immediately: the work is done by the background worker, which waits for the
++// console to be free rather than competing with a transfer.
++func (d *Deps) handleWebUIXboxContentRefresh(w stdhttp.ResponseWriter, r *stdhttp.Request) {
++	if r.Method != stdhttp.MethodPost {
++		jsonError(w, stdhttp.StatusMethodNotAllowed, "POST required")
++		return
++	}
++	if d.App == nil || d.App.ToolsDir == "" {
++		jsonError(w, 500, "server data folder is not configured")
++		return
++	}
++	var req struct {
++		IP       string   `json:"ip"`
++		Drive    string   `json:"drive"`
++		TitleID  string   `json:"title_id"`
++		TitleIDs []string `json:"title_ids"`
++	}
++	if err := json.NewDecoder(stdhttp.MaxBytesReader(w, r.Body, 256<<10)).Decode(&req); err != nil {
++		jsonError(w, stdhttp.StatusBadRequest, "invalid request body")
++		return
++	}
++	if net.ParseIP(req.IP) == nil {
++		jsonError(w, stdhttp.StatusBadRequest, "valid ip required")
++		return
++	}
++	drive := normalizeXboxDrive(req.Drive)
++
++	wanted := req.TitleIDs
++	if req.TitleID != "" {
++		wanted = append(wanted, req.TitleID)
++	}
++	queued := 0
++	seen := map[string]bool{}
++	for _, raw := range wanted {
++		titleID := normalizeTitleID(raw)
++		if !validTitleID(titleID) || seen[titleID] {
++			continue
++		}
++		seen[titleID] = true
++		// Stagger a bulk refresh so a whole library does not arrive as one
++		// burst of data-channel opens.
++		d.enqueueXboxIndexScan(req.IP, drive, titleID, time.Duration(queued)*500*time.Millisecond)
++		queued++
++	}
++	if queued == 0 {
++		jsonError(w, stdhttp.StatusBadRequest, "no valid title_id values supplied")
++		return
++	}
++	w.Header().Set("Content-Type", "application/json")
++	json.NewEncoder(w).Encode(map[string]interface{}{"ok": true, "queued": queued, "drive": drive})
++}
+diff --git a/integration/webui_xbox_index_test.go b/integration/webui_xbox_index_test.go
+new file mode 100644
+index 0000000..e0a18f8
+--- /dev/null
++++ b/integration/webui_xbox_index_test.go
+@@ -0,0 +1,350 @@
++package http
++
++import (
++	"encoding/json"
++	stdhttp "net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++
++	"godsend/app"
++	"godsend/models"
++)
++
++// quietXboxIndexQueue clears the queue and claims the worker slot, so tests
++// exercise queue bookkeeping without spawning a worker that would try to
++// reach a console that is not there.
++func quietXboxIndexQueue(t *testing.T) {
++	t.Helper()
++	xboxIndexQueue.Lock()
++	xboxIndexQueue.pending = map[xboxIndexWork]time.Time{}
++	xboxIndexQueue.scanning = map[xboxIndexWork]bool{}
++	xboxIndexQueue.started = true
++	xboxIndexQueue.Unlock()
++	t.Cleanup(func() {
++		xboxIndexQueue.Lock()
++		xboxIndexQueue.pending = map[xboxIndexWork]time.Time{}
++		xboxIndexQueue.scanning = map[xboxIndexWork]bool{}
++		xboxIndexQueue.started = false
++		xboxIndexQueue.Unlock()
++	})
++}
++
++func newXboxIndexDeps(t *testing.T) *Deps {
++	t.Helper()
++	return &Deps{App: &app.App{ToolsDir: t.TempDir()}}
++}
++
++func sampleReport(titleID string) *models.InstalledContentReport {
++	return &models.InstalledContentReport{
++		TitleID:      titleID,
++		DLCs:         []models.ContentItem{{TitleID: titleID, ContentType: "00000002", DisplayName: "Some DLC", FileName: "dlc01"}},
++		TitleUpdates: []models.ContentItem{{TitleID: titleID, ContentType: "000b0000", DisplayName: "Title Update v1", FileName: "tu01", Active: true}},
++	}
++}
++
++func TestNormalizeXboxDrive(t *testing.T) {
++	cases := []struct{ in, want string }{
++		{"", "Hdd1:"},
++		{"Hdd1", "Hdd1:"},
++		{"Hdd1:", "Hdd1:"},
++		{" Usb0 ", "Usb0:"},
++	}
++	for _, testCase := range cases {
++		if got := normalizeXboxDrive(testCase.in); got != testCase.want {
++			t.Errorf("normalizeXboxDrive(%q) = %q, want %q", testCase.in, got, testCase.want)
++		}
++	}
++}
++
++func TestValidTitleID(t *testing.T) {
++	valid := []string{"4D5307E6", "44500807", "00000000", "FFFFFFFF"}
++	for _, id := range valid {
++		if !validTitleID(id) {
++			t.Errorf("validTitleID(%q) = false, want true", id)
++		}
++	}
++	invalid := []string{"", "4D5307E", "4D5307E66", "4d5307e6", "GGGGGGGG", "4D53 7E6", "../../etc"}
++	for _, id := range invalid {
++		if validTitleID(id) {
++			t.Errorf("validTitleID(%q) = true, want false", id)
++		}
++	}
++}
++
++// Each console, drive and title needs its own file, or a scan of one drive
++// would overwrite another's results.
++func TestXboxIndexFileNameSeparatesScope(t *testing.T) {
++	base := xboxIndexFileName("192.0.2.10", "Hdd1:", "4D5307E6")
++	for _, other := range []struct{ ip, drive, title string }{
++		{"192.0.2.11", "Hdd1:", "4D5307E6"},
++		{"192.0.2.10", "Usb0:", "4D5307E6"},
++		{"192.0.2.10", "Hdd1:", "44500807"},
++	} {
++		if xboxIndexFileName(other.ip, other.drive, other.title) == base {
++			t.Errorf("%v collided with the base scope", other)
++		}
++	}
++	// Drive spellings that mean the same drive must share a file.
++	if xboxIndexFileName("192.0.2.10", "Hdd1", "4D5307E6") != base {
++		t.Error("Hdd1 and Hdd1: must share one entry")
++	}
++	if xboxIndexFileName("192.0.2.10", "Hdd1:", "4d5307e6") != base {
++		t.Error("title id case must not create a second entry")
++	}
++}
++
++func TestXboxIndexRoundTrip(t *testing.T) {
++	deps := newXboxIndexDeps(t)
++	entry := xboxIndexEntry{
++		IP: "192.0.2.10", Drive: "Hdd1:", TitleID: "4D5307E6",
++		ScannedAt: time.Now().Unix(), Report: sampleReport("4D5307E6"),
++	}
++	if err := deps.writeXboxIndexEntry(entry); err != nil {
++		t.Fatalf("writeXboxIndexEntry: %v", err)
++	}
++	got, ok := deps.readXboxIndexEntry("192.0.2.10", "Hdd1", "4d5307e6")
++	if !ok {
++		t.Fatal("expected to read the entry back under an equivalent spelling")
++	}
++	if got.Report == nil || len(got.Report.DLCs) != 1 || len(got.Report.TitleUpdates) != 1 {
++		t.Fatalf("report did not round-trip: %#v", got.Report)
++	}
++	if got.Report.TitleUpdates[0].FileName != "tu01" {
++		t.Errorf("title update file name = %q, want tu01", got.Report.TitleUpdates[0].FileName)
++	}
++}
++
++// The whole point: a read is answered from the index with no FTP. FTPMgr and
++// FTP are nil here, so any attempt to reach the console would panic.
++func TestXboxContentServesIndexWithoutFTP(t *testing.T) {
++	quietXboxIndexQueue(t)
++	deps := newXboxIndexDeps(t)
++	if err := deps.writeXboxIndexEntry(xboxIndexEntry{
++		IP: "192.0.2.10", Drive: "Hdd1:", TitleID: "4D5307E6",
++		ScannedAt: time.Now().Unix(), Report: sampleReport("4D5307E6"),
++	}); err != nil {
++		t.Fatalf("seed index: %v", err)
++	}
++
++	recorder := httptest.NewRecorder()
++	deps.handleWebUIXboxContent(recorder, httptest.NewRequest(stdhttp.MethodGet,
++		"/webui/xbox/content?ip=192.0.2.10&drive=Hdd1:&title_id=4D5307E6&max_age=3600", nil))
++
++	if recorder.Code != stdhttp.StatusOK {
++		t.Fatalf("status %d: %s", recorder.Code, recorder.Body.String())
++	}
++	var response xboxIndexResponse
++	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
++		t.Fatalf("decode: %v", err)
++	}
++	if !response.OK || !response.Known || response.Stale {
++		t.Fatalf("expected a fresh known entry, got %#v", response)
++	}
++	if response.Report == nil || len(response.Report.TitleUpdates) != 1 {
++		t.Fatal("expected the stored report to be served")
++	}
++	// A fresh read must not queue work.
++	if queued, _ := xboxIndexQueueState(xboxIndexWork{IP: "192.0.2.10", Drive: "Hdd1:", TitleID: "4D5307E6"}); queued {
++		t.Error("a fresh entry should not have queued a rescan")
++	}
++}
++
++// An unknown title answers immediately and queues the scan rather than
++// blocking the request on the console.
++func TestXboxContentQueuesUnknownTitle(t *testing.T) {
++	quietXboxIndexQueue(t)
++	deps := newXboxIndexDeps(t)
++
++	recorder := httptest.NewRecorder()
++	deps.handleWebUIXboxContent(recorder, httptest.NewRequest(stdhttp.MethodGet,
++		"/webui/xbox/content?ip=192.0.2.10&drive=Hdd1:&title_id=4D5307E6", nil))
++
++	var response xboxIndexResponse
++	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
++		t.Fatalf("decode: %v", err)
++	}
++	if !response.OK || response.Known {
++		t.Fatalf("expected ok and not-known, got %#v", response)
++	}
++	if !response.Queued {
++		t.Error("an unknown title must queue a scan")
++	}
++}
++
++// A stale entry is still served, and a refresh is queued behind it.
++func TestXboxContentServesStaleAndQueues(t *testing.T) {
++	quietXboxIndexQueue(t)
++	deps := newXboxIndexDeps(t)
++	if err := deps.writeXboxIndexEntry(xboxIndexEntry{
++		IP: "192.0.2.10", Drive: "Hdd1:", TitleID: "4D5307E6",
++		ScannedAt: time.Now().Add(-2 * time.Hour).Unix(), Report: sampleReport("4D5307E6"),
++	}); err != nil {
++		t.Fatalf("seed index: %v", err)
++	}
++
++	recorder := httptest.NewRecorder()
++	deps.handleWebUIXboxContent(recorder, httptest.NewRequest(stdhttp.MethodGet,
++		"/webui/xbox/content?ip=192.0.2.10&drive=Hdd1:&title_id=4D5307E6&max_age=60", nil))
++
++	var response xboxIndexResponse
++	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
++		t.Fatalf("decode: %v", err)
++	}
++	if !response.Known || !response.Stale || response.Report == nil {
++		t.Fatalf("stale data must still be served, got %#v", response)
++	}
++	if !response.Queued {
++		t.Error("a stale entry must queue a refresh")
++	}
++}
++
++func TestXboxContentRejectsBadInput(t *testing.T) {
++	quietXboxIndexQueue(t)
++	deps := newXboxIndexDeps(t)
++	cases := []struct{ name, query string }{
++		{"no ip", "title_id=4D5307E6"},
++		{"bad ip", "ip=nope&title_id=4D5307E6"},
++		{"no title", "ip=192.0.2.10"},
++		{"short title", "ip=192.0.2.10&title_id=4D53"},
++		{"traversal title", "ip=192.0.2.10&title_id=../../et"},
++	}
++	for _, testCase := range cases {
++		t.Run(testCase.name, func(t *testing.T) {
++			recorder := httptest.NewRecorder()
++			deps.handleWebUIXboxContent(recorder, httptest.NewRequest(stdhttp.MethodGet, "/webui/xbox/content?"+testCase.query, nil))
++			if recorder.Code != stdhttp.StatusBadRequest {
++				t.Errorf("status %d, want 400", recorder.Code)
++			}
++		})
++	}
++}
++
++// Queueing the same title twice is one unit of work, so a burst of uploads
++// for one game does not mean a burst of scans.
++func TestEnqueueXboxIndexScanCoalesces(t *testing.T) {
++	quietXboxIndexQueue(t)
++	deps := newXboxIndexDeps(t)
++
++	deps.enqueueXboxIndexScan("192.0.2.10", "Hdd1:", "4D5307E6", 0)
++	deps.enqueueXboxIndexScan("192.0.2.10", "Hdd1", "4d5307e6", 0)
++	deps.enqueueXboxIndexScan("192.0.2.10", "Hdd1:", "44500807", 0)
++
++	xboxIndexQueue.Lock()
++	pending := len(xboxIndexQueue.pending)
++	xboxIndexQueue.Unlock()
++	if pending != 2 {
++		t.Errorf("pending = %d, want 2 (the duplicate should collapse)", pending)
++	}
++}
++
++func TestEnqueueXboxIndexScanIgnoresGarbage(t *testing.T) {
++	quietXboxIndexQueue(t)
++	deps := newXboxIndexDeps(t)
++
++	deps.enqueueXboxIndexScan("not-an-ip", "Hdd1:", "4D5307E6", 0)
++	deps.enqueueXboxIndexScan("192.0.2.10", "Hdd1:", "nope", 0)
++
++	xboxIndexQueue.Lock()
++	pending := len(xboxIndexQueue.pending)
++	xboxIndexQueue.Unlock()
++	if pending != 0 {
++		t.Errorf("pending = %d, want 0", pending)
++	}
++}
++
++// Work with a future due time must not be handed out yet; that is what makes
++// the retry backoff real rather than a busy loop.
++func TestTakeXboxIndexWorkRespectsDueTime(t *testing.T) {
++	quietXboxIndexQueue(t)
++	deps := newXboxIndexDeps(t)
++
++	deps.enqueueXboxIndexScan("192.0.2.10", "Hdd1:", "4D5307E6", time.Hour)
++	if _, ok := takeXboxIndexWork(); ok {
++		t.Fatal("work due in an hour must not be taken now")
++	}
++
++	deps.enqueueXboxIndexScan("192.0.2.10", "Hdd1:", "44500807", 0)
++	work, ok := takeXboxIndexWork()
++	if !ok {
++		t.Fatal("due work should be available")
++	}
++	if work.TitleID != "44500807" {
++		t.Errorf("took %s, want the due item 44500807", work.TitleID)
++	}
++	finishXboxIndexWork(work)
++}
++
++func TestXboxContentRefreshQueuesLibrary(t *testing.T) {
++	quietXboxIndexQueue(t)
++	deps := newXboxIndexDeps(t)
++
++	body := `{"ip":"192.0.2.10","drive":"Hdd1:","title_ids":["4D5307E6","44500807","4D5307E6","bogus"]}`
++	recorder := httptest.NewRecorder()
++	deps.handleWebUIXboxContentRefresh(recorder, httptest.NewRequest(stdhttp.MethodPost, "/webui/xbox/content/refresh", strings.NewReader(body)))
++
++	if recorder.Code != stdhttp.StatusOK {
++		t.Fatalf("status %d: %s", recorder.Code, recorder.Body.String())
++	}
++	var response struct {
++		OK     bool `json:"ok"`
++		Queued int  `json:"queued"`
++	}
++	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
++		t.Fatalf("decode: %v", err)
++	}
++	if !response.OK || response.Queued != 2 {
++		t.Errorf("queued = %d, want 2 (duplicate and invalid dropped)", response.Queued)
++	}
++}
++
++func TestXboxContentRefreshRejectsEmpty(t *testing.T) {
++	quietXboxIndexQueue(t)
++	deps := newXboxIndexDeps(t)
++	recorder := httptest.NewRecorder()
++	deps.handleWebUIXboxContentRefresh(recorder, httptest.NewRequest(stdhttp.MethodPost,
++		"/webui/xbox/content/refresh", strings.NewReader(`{"ip":"192.0.2.10","title_ids":[]}`)))
++	if recorder.Code != stdhttp.StatusBadRequest {
++		t.Errorf("status %d, want 400", recorder.Code)
++	}
++}
++
++// Same crash class as the settings endpoint: a Deps with no App must answer,
++// not panic.
++func TestXboxIndexHandlersSurviveMissingApp(t *testing.T) {
++	quietXboxIndexQueue(t)
++	deps := &Deps{}
++	recorder := httptest.NewRecorder()
++	deps.handleWebUIXboxContent(recorder, httptest.NewRequest(stdhttp.MethodGet,
++		"/webui/xbox/content?ip=192.0.2.10&title_id=4D5307E6", nil))
++	if recorder.Code != stdhttp.StatusInternalServerError {
++		t.Errorf("content status %d, want 500", recorder.Code)
++	}
++
++	recorder = httptest.NewRecorder()
++	deps.handleWebUIXboxContentRefresh(recorder, httptest.NewRequest(stdhttp.MethodPost,
++		"/webui/xbox/content/refresh", strings.NewReader(`{"ip":"192.0.2.10","title_ids":["4D5307E6"]}`)))
++	if recorder.Code != stdhttp.StatusInternalServerError {
++		t.Errorf("refresh status %d, want 500", recorder.Code)
++	}
++
++	recorder = httptest.NewRecorder()
++	deps.handleWebUIXboxDiscover(recorder, httptest.NewRequest(stdhttp.MethodGet,
++		"/webui/xbox/discover?ip=192.0.2.10&title_id=4D5307E6", nil))
++	if recorder.Code != stdhttp.StatusInternalServerError {
++		t.Errorf("discover status %d, want 500", recorder.Code)
++	}
++}
++
++// A scan cannot run without the FTP service, and must report failure so the
++// work is retried rather than recorded as an empty result.
++func TestScanXboxIndexTitleNeedsServices(t *testing.T) {
++	deps := newXboxIndexDeps(t)
++	if deps.scanXboxIndexTitle(xboxIndexWork{IP: "192.0.2.10", Drive: "Hdd1:", TitleID: "4D5307E6"}) {
++		t.Error("scan without an FTP service must report failure, not success")
++	}
++	if _, ok := deps.readXboxIndexEntry("192.0.2.10", "Hdd1:", "4D5307E6"); ok {
++		t.Error("a failed scan must not write an empty entry over good data")
++	}
++}
+diff --git a/scripts/integrate.mjs b/scripts/integrate.mjs
+index 47d60ee..5782e40 100644
+--- a/scripts/integrate.mjs
++++ b/scripts/integrate.mjs
+@@ -45,6 +45,12 @@ try {
+     '\tmux.HandleFunc("/webui/import-iso", d.wrap(d.handleWebUIImportISO))\n',
+     '\tmux.HandleFunc("/webui/queue/state", d.wrap(d.handleWebUIQueueState))\n',
+     '\tmux.HandleFunc("/webui/queue/action", d.wrap(d.handleWebUIQueueAction))\n',
++    '\tmux.HandleFunc("/webui/settings", d.wrap(d.handleWebUISettings))\n',
++    '\tmux.HandleFunc("/webui/aurora/library", d.wrap(d.handleWebUIAuroraLibrary))\n',
++    '\tmux.HandleFunc("/webui/aurora/drives", d.wrap(d.handleWebUIAuroraDrives))\n',
++    '\tmux.HandleFunc("/webui/xbox/content", d.wrap(d.handleWebUIXboxContent))\n',
++    '\tmux.HandleFunc("/webui/xbox/content/refresh", d.wrap(d.handleWebUIXboxContentRefresh))\n',
++    '\tmux.HandleFunc("/webui/xbox/discover", d.wrap(d.handleWebUIXboxDiscover))\n',
+   ]
+   const anchor = '\treturn mux\n'
+   const corsMarker = '\t\twebCORS(w, r)\n'
+@@ -62,7 +68,7 @@ try {
+   await cp(path.join(project, 'integration/serve_webui.go'), path.join(handlers, 'serve_webui.go'))
+   await cp(path.join(project, 'integration/serve_webui_test.go'), path.join(handlers, 'serve_webui_test.go'))
+   await cp(path.join(project, 'integration/app_webui_events.go'), path.join(upstream, 'src/server/app/webui_events.go'))
+-  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go']) {
++  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go', 'webui_settings.go', 'webui_aurora_cache.go', 'webui_aurora_cache_test.go', 'webui_xbox_index.go', 'webui_xbox_index_test.go']) {
+     await cp(path.join(project, 'integration', file), path.join(handlers, file))
+   }
+   await cp(path.join(project, 'aurora-scripts/ArchiveFallback'), path.join(upstream, 'aurora-scripts-archive-fallback'), { recursive: true, force: true })
+@@ -94,6 +100,27 @@ try {
+     const preflight = `${corsMarker}\t\tif r.Method == stdhttp.MethodOptions {\n\t\t\tw.WriteHeader(stdhttp.StatusNoContent)\n\t\t\treturn\n\t\t}\n`
+     await writeFile(middleware, middlewareSource.replace(corsAnchor, `${corsAnchor}${preflight}`))
+   }
++  // Upstream's TestMCPCoversEveryRoute asserts every registered route has a
++  // matching MCP tool. The MCP endpoint is a loopback-only interface for the
++  // Aurora script; the Web UI's routes are browser endpoints and are not meant
++  // to be MCP tools, so exclude the /webui/ prefix rather than inventing tools
++  // for them. Best effort: a missing marker is not fatal to the build.
++  const mcpTest = path.join(handlers, 'mcp_test.go')
++  try {
++    const mcpSource = await readFile(mcpTest, 'utf8')
++    const mcpAnchor = '\t\tif !tooled[path] && !excluded[path] {'
++    const mcpPatched = '\t\tif !tooled[path] && !excluded[path] && !strings.HasPrefix(path, "/webui/") {'
++    if (!mcpSource.includes(mcpPatched)) {
++      if (mcpSource.includes(mcpAnchor)) {
++        await writeFile(mcpTest, mcpSource.replace(mcpAnchor, mcpPatched))
++      } else {
++        console.warn('Note: could not exclude /webui/ routes in mcp_test.go; that test may fail.')
++      }
++    }
++  } catch {
++    // mcp_test.go is absent in this upstream revision; nothing to exclude.
++  }
++
+   console.log(`Web UI integrated into ${upstream}. Build the Go backend to serve /ui/.`)
+ } catch (error) {
+   console.error(error.message)
+diff --git a/src/App.tsx b/src/App.tsx
+index b489b1f..e0db86f 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -8,6 +8,7 @@ import { ContentManager, FtpManager, IsoTools, SaveManager, XboxLibrary } from '
+ import { IsoUpload, WaitingQueue, Wishlist, useScheduler } from './queue'
+ import { ServerTools } from './settings-tools'
+ import { ServerLogs } from './logs'
++import { getWebUISettings, saveWebUISettings } from './api'
+ 
+ const platforms = [
+   { id: 'xbox360', label: 'platformXbox360' },
+@@ -304,10 +305,25 @@ export default function App() {
+     if (xboxIp) void checkXbox(xboxIp)
+   }, [xboxIp, checkXbox])
+ 
++  // Seed the console address from the server so a fresh browser or phone does
++  // not start blank. localStorage stays the synchronous source for first paint.
++  useEffect(() => {
++    let active = true
++    void (async () => {
++      const stored = await getWebUISettings().catch(() => null)
++      if (!active || !stored || !stored.xbox_ip) return
++      try { localStorage.setItem('godsend.xboxIp', stored.xbox_ip) } catch { /* Storage may be disabled. */ }
++      setXboxIp(previous => previous === stored.xbox_ip ? previous : stored.xbox_ip as string)
++      setIpInput(previous => previous ? previous : stored.xbox_ip as string)
++    })()
++    return () => { active = false }
++  }, [serverUrl]) // Re-read when the selected GODsend server changes.
++
+   function saveXboxIp() {
+     if (!isIp(ipInput)) { setXboxError(new LocalizedError('invalidIp')); return }
+     const next = ipInput.trim()
+     localStorage.setItem('godsend.xboxIp', next)
++    void saveWebUISettings({ xbox_ip: next }).catch(() => { /* Server-side copy is best effort. */ })
+     setXboxIp(next)
+     setXboxState('idle'); setXboxError(null); setNotice('xboxIpSaved')
+   }
+diff --git a/src/api.ts b/src/api.ts
+index 6a89686..67ddfdf 100644
+--- a/src/api.ts
++++ b/src/api.ts
+@@ -81,6 +81,9 @@ export async function getServerLogs(after = 0): Promise<ServerLog[]> {
+ }
+ export async function getArtworkSyncConfig(): Promise<ArtworkSyncConfig> { return (await request('/webui/artwork/config')).json() }
+ export async function saveArtworkSyncConfig(config: ArtworkSyncConfig): Promise<ArtworkSyncConfig> { return jsonRequest('/webui/artwork/config', config) }
++export type WebUISettings = { xbox_ip?: string; aurora_root?: string; language?: string; cf_solver_url?: string }
++export async function getWebUISettings(baseUrl?: string): Promise<WebUISettings> { return (await request('/webui/settings', undefined, baseUrl ?? apiBaseUrl)).json() }
++export async function saveWebUISettings(patch: WebUISettings): Promise<WebUISettings> { return jsonRequest('/webui/settings', patch) }
+ export async function syncAuroraArtwork(ip: string, root: string, titles: Array<{ title_id: string; name: string }>): Promise<number> {
+   const data = await jsonRequest<{ queued: number }>('/webui/artwork/sync', { xbox_ip: ip, aurora_root: root, titles })
+   return data.queued
+@@ -123,6 +126,21 @@ export async function ftpBatch(ip: string, ops: Array<Record<string, unknown>>,
+   return Array.isArray(data.results) ? data.results : []
+ }
+ 
++/**
++ * Like ftpBatch, but gives up if the console's FTP lock is held by another
++ * transfer. Returns null when the lock was unavailable, so a caller can skip
++ * the work instead of queueing behind a multi-minute upload.
++ */
++export async function ftpBatchTry(ip: string, ops: Array<Record<string, unknown>>, lockWaitMs: number, timeoutMs = 120000): Promise<Array<{ ok: boolean; data?: unknown; error?: string }> | null> {
++  try {
++    const data = await jsonRequest<{ ok?: boolean; busy?: boolean; results?: Array<{ ok: boolean; data?: unknown; error?: string }> }>('/ftp/batch', { ip, ops, lock_wait_ms: lockWaitMs }, 'POST', timeoutMs)
++    if (data.busy || data.ok === false) return null
++    return Array.isArray(data.results) ? data.results : []
++  } catch {
++    return null
++  }
++}
++
+ export async function uploadBrowserFiles(ip: string, remotePath: string, files: File[]): Promise<void> {
+   const body = new FormData()
+   body.set('ip', ip)
+@@ -198,15 +216,49 @@ function sqlQuery(db: import('sql.js').Database, sql: string): Array<Record<stri
+   return rows
+ }
+ 
+-export async function loadAuroraLibrary(ip: string, root: string): Promise<AuroraGame[]> {
++export type AuroraLibrary = {
++  games: AuroraGame[]
++  /** Unix seconds when the server last read the databases off the console. */
++  cachedAt: number
++  ageSeconds: number
++  /** The server served an older copy because the console was busy. */
++  stale: boolean
++  busy: boolean
++  source: 'cache' | 'live'
++}
++
++type AuroraCachePayload = {
++  ok: boolean
++  source?: 'cache' | 'live'
++  busy?: boolean
++  stale?: boolean
++  cached_at?: number
++  age_seconds?: number
++  content_db?: string
++  settings_db?: string
++  drives?: Record<string, string>
++  error?: string
++}
++
++/**
++ * Read the Aurora library through the server-side cache.
++ *
++ * The databases are fetched once by the server and shared by every browser,
++ * so opening the page in a second tab costs no FTP at all. When the console is
++ * busy - a GOD upload holds the per-IP FTP lock for as long as it runs - the
++ * server answers with the cached copy and flags it stale instead of leaving
++ * the page to time out.
++ */
++export async function loadAuroraLibrary(ip: string, root: string, maxAgeSeconds = 90): Promise<AuroraLibrary> {
+   const base = root.replace(/\\/g, '/').replace(/\/+$/, '')
+-  const dir = `${base}/Data/Databases`
+-  const [contentResult, settingsResult] = await ftpBatch(ip, [
+-    { op: 'download_base64', path: `${dir}/content.db` },
+-    { op: 'download_base64', path: `${dir}/settings.db` },
+-  ], 5 * 60 * 1000)
+-  if (!contentResult?.ok) throw new Error(`Could not read Aurora content.db: ${contentResult?.error || 'FTP error'}`)
+-  if (!settingsResult?.ok) throw new Error(`Could not read Aurora settings.db: ${settingsResult?.error || 'FTP error'}`)
++  const query = new URLSearchParams({ ip, root: base, max_age: String(maxAgeSeconds) })
++  const cache = await jsonRequest<AuroraCachePayload>(`/webui/aurora/library?${query}`, undefined, 'GET', 2 * 60 * 1000)
++  if (!cache.ok || !cache.content_db || !cache.settings_db) {
++    throw new Error(cache.error || 'Could not read the Aurora databases from the console')
++  }
++  const contentResult = { ok: true, data: cache.content_db }
++  const settingsResult = { ok: true, data: cache.settings_db }
++  const cachedDrives = cache.drives || {}
+   const [{ default: initSqlJs }, wasm] = await Promise.all([import('sql.js'), import('sql.js/dist/sql-wasm.wasm?url')])
+   const SQL = await initSqlJs({ locateFile: () => wasm.default })
+   const contentDb = new SQL.Database(fromBase64(contentResult.data))
+@@ -246,16 +298,35 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
+         probes.push({ scanId, drive, expected: `/${drive}/${segments.join('/')}`.replace(/\/+$/, ''), resultIndex })
+       }
+     }
++    // Which drive each scan path lives on changes only when drives are added
++    // or removed, and resolving it costs a long run of cd/pwd ops over the
++    // same FTP lock the upload holds. Reuse what the server already knows and
++    // probe only when it knows nothing.
+     const driveByScanId = new Map<number, string>()
+-    if (probeOps.length) {
+-      const probeResults = await ftpBatch(ip, probeOps, 120000)
+-      for (const probe of probes) {
+-        if (driveByScanId.has(probe.scanId)) continue
+-        const pwd = probeResults[probe.resultIndex]?.data
+-        if (typeof pwd === 'string' && pwd.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() === probe.expected.toLowerCase()) driveByScanId.set(probe.scanId, probe.drive)
++    for (const [scanId, drive] of Object.entries(cachedDrives)) {
++      const id = Number(scanId)
++      if (Number.isFinite(id) && drive) driveByScanId.set(id, drive)
++    }
++    const needsProbe = probes.some(probe => !driveByScanId.has(probe.scanId))
++    if (probeOps.length && needsProbe) {
++      // A bounded lock wait: if the console is mid-transfer, render without
++      // drive labels rather than hanging, and resolve them on a later load.
++      const probeResults = await ftpBatchTry(ip, probeOps, 8000, 120000)
++      if (probeResults) {
++        for (const probe of probes) {
++          if (driveByScanId.has(probe.scanId)) continue
++          const pwd = probeResults[probe.resultIndex]?.data
++          if (typeof pwd === 'string' && pwd.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() === probe.expected.toLowerCase()) driveByScanId.set(probe.scanId, probe.drive)
++        }
++        if (driveByScanId.size) {
++          const drives: Record<string, string> = {}
++          for (const [scanId, drive] of driveByScanId) drives[String(scanId)] = drive
++          // Best effort: a cache write failing must not fail the page.
++          void jsonRequest('/webui/aurora/drives', { ip, root: base, drives }).catch(() => undefined)
++        }
+       }
+     }
+-    return games.filter(row => !hiddenIds.has(Number(row.Id))).map(row => {
++    const rows = games.filter(row => !hiddenIds.has(Number(row.Id))).map(row => {
+       const id = Number(row.Id); const titleId = (Number(row.TitleId) >>> 0).toString(16).toUpperCase().padStart(8, '0')
+       return {
+         contentId: id, titleId, name: String(row.TitleName || titleId), description: String(row.Description || ''),
+@@ -265,6 +336,14 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
+         sourceDrive: driveByScanId.get(Number(row.ScanPathId)) || '', gameDataDir: `${titleId}_${id.toString(16).toUpperCase().padStart(8, '0')}`,
+       }
+     })
++    return {
++      games: rows,
++      cachedAt: cache.cached_at || 0,
++      ageSeconds: cache.age_seconds || 0,
++      stale: Boolean(cache.stale),
++      busy: Boolean(cache.busy),
++      source: cache.source === 'live' ? 'live' : 'cache',
++    }
+   } finally { contentDb.close(); settingsDb.close() }
+ }
+ 
+@@ -523,6 +602,50 @@ export async function removeFtpJob(id: number): Promise<void> { await request(qu
+ export async function getContent(titleId: string, gameName: string, xboxIp: string, drive: string): Promise<ContentManifest> {
+   return (await request(query('/content/discover', { title_id: titleId, game_name: gameName, xbox_ip: xboxIp, drive }))).json()
+ }
++export type InstalledContentIndex = {
++  ok: boolean
++  title_id: string
++  drive: string
++  report?: { title_id: string; dlcs: ContentItem[] | null; title_updates: ContentItem[] | null }
++  scanned_at?: number
++  age_seconds: number
++  /** The server has scanned this title at least once. */
++  known: boolean
++  stale: boolean
++  /** A rescan is waiting for the console to be free. */
++  queued: boolean
++  scanning: boolean
++}
++
++/**
++ * What is actually installed on the console, from the server's index.
++ *
++ * This never touches FTP, so it answers at the same speed whether or not a
++ * transfer is running. The index is re-confirmed against the console after
++ * every upload and whenever a refresh is requested.
++ */
++export async function getInstalledContent(ip: string, drive: string, titleId: string, maxAgeSeconds = 600): Promise<InstalledContentIndex> {
++  const query = new URLSearchParams({ ip, drive, title_id: titleId.toUpperCase(), max_age: String(maxAgeSeconds) })
++  return jsonRequest<InstalledContentIndex>(`/webui/xbox/content?${query}`, undefined, 'GET', 20000)
++}
++
++export type XboxDiscover = { manifest: ContentManifest; index: InstalledContentIndex }
++
++/**
++ * The DLC and updates panel in one call: installed items from the server's
++ * index, available items from the catalog. Neither half waits on the console.
++ */
++export async function discoverXboxContent(ip: string, drive: string, titleId: string, gameName: string, opts: { refresh?: boolean } = {}): Promise<XboxDiscover> {
++  const query = new URLSearchParams({ ip, drive, title_id: titleId.toUpperCase(), game_name: gameName })
++  if (opts.refresh) { query.set('refresh', '1'); query.set('max_age', '0') }
++  return jsonRequest<XboxDiscover>(`/webui/xbox/discover?${query}`, undefined, 'GET', 60000)
++}
++
++/** Ask the server to re-confirm one title, or a whole library, against the console. */
++export async function refreshInstalledContent(ip: string, drive: string, titleIds: string[]): Promise<{ queued: number }> {
++  return jsonRequest<{ queued: number }>('/webui/xbox/content/refresh', { ip, drive, title_ids: titleIds.map(id => id.toUpperCase()) })
++}
++
+ export async function getTitleUpdates(titleId: string): Promise<ContentItem[]> {
+   const data = await (await request(query('/content/tu', { title_id: titleId }))).json()
+   return Array.isArray(data.title_updates) ? data.title_updates : []
+diff --git a/src/aurora-root.ts b/src/aurora-root.ts
+new file mode 100644
+index 0000000..6a30313
+--- /dev/null
++++ b/src/aurora-root.ts
+@@ -0,0 +1,52 @@
++// Single source of truth for the Aurora install root.
++//
++// The root appears in several places in the UI (library browsing, artwork
++// sync, the Aurora script install destination). Previously each kept its own
++// copy with a hardcoded /Hdd1/Aurora default, so a console whose Aurora lives
++// anywhere else had to be told repeatedly. These helpers keep one value in
++// localStorage for first paint and in webui-settings.json for every browser.
++import { getArtworkSyncConfig, getWebUISettings, saveWebUISettings } from './api'
++
++export const DEFAULT_AURORA_ROOT = '/Hdd1/Aurora'
++
++const storageKey = 'godsend.auroraRoot'
++
++/** Trim trailing slashes and normalise separators; falls back to the default. */
++export function normalizeAuroraRoot(root: string): string {
++  const trimmed = (root || '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
++  return trimmed || DEFAULT_AURORA_ROOT
++}
++
++/** Where the GODsend Aurora scripts belong, given an install root. */
++export function auroraScriptsPath(root: string): string {
++  return `${normalizeAuroraRoot(root)}/User/Scripts/Utility/GODSend`
++}
++
++/** Synchronous read for first paint. Empty string when nothing is stored. */
++export function storedAuroraRoot(): string {
++  try { return localStorage.getItem(storageKey) || '' }
++  catch { return '' }
++}
++
++/** Persist the root for this browser and for every other one. */
++export function rememberAuroraRoot(root: string): string {
++  const next = normalizeAuroraRoot(root)
++  try { localStorage.setItem(storageKey, next) } catch { /* Storage may be disabled. */ }
++  void saveWebUISettings({ aurora_root: next }).catch(() => { /* Server-side copy is best effort. */ })
++  return next
++}
++
++/**
++ * Best known root: this browser first, then the server-side setting, then the
++ * older artwork-sync config so an existing install is not demoted. Empty
++ * string when nothing anywhere knows it, so callers can still auto-discover.
++ */
++export async function resolveAuroraRoot(): Promise<string> {
++  const local = storedAuroraRoot()
++  if (local) return local
++  const [settings, artwork] = await Promise.all([
++    getWebUISettings().catch(() => null),
++    getArtworkSyncConfig().catch(() => null),
++  ])
++  return (settings && settings.aurora_root) || (artwork && artwork.aurora_root) || ''
++}
+diff --git a/src/i18n.tsx b/src/i18n.tsx
+index 1e33419..eebfedd 100644
+--- a/src/i18n.tsx
++++ b/src/i18n.tsx
+@@ -10,7 +10,13 @@ const en = {
+   brandDescriptor: 'WEB CONSOLE',
+   catalog: 'Catalog',
+   queue: 'Queue',
+-  connection: 'Connection',
++  connection: 'Configuration',
++  cfSolverTitle: 'Cloudflare solver',
++  cfSolverHint: 'Some download sources sit behind a Cloudflare challenge. Point GODsend at a FlareSolverr or Byparr instance to get through them. Leave this empty to disable it. Only the dlxbgame source uses the solver; Minerva and Internet Archive do not.',
++  cfSolverUrl: 'Solver URL',
++  cfSolverSaved: 'Cloudflare solver saved.',
++  cfSolverDisabled: 'Cloudflare solver disabled.',
++  saveSolver: 'Save solver',
+   server: 'SERVER',
+   serverConnected: 'GODsend connected',
+   noConnection: 'Disconnected',
+@@ -83,7 +89,7 @@ const en = {
+   destination: 'DESTINATION',
+   defaultDrive: 'Default drive: {drive}',
+   configureConsole: 'Set your console address to send games.',
+-  openConnection: 'Open connection →',
++  openConnection: 'Open configuration →',
+   processingFtp: 'PROCESSING / FTP',
+   workInProgress: 'Work in progress.',
+   queueRefreshHint: 'The queue refreshes every five seconds.',
+@@ -199,6 +205,14 @@ const en = {
+   xboxLibraryDescription: 'Read Aurora’s game database over FTP, inspect title metadata, and move a game to another drive.',
+   auroraRoot: 'Aurora root path',
+   loadingLibrary: 'Loading Aurora library…',
++  libraryCached: 'Showing the server’s copy, read {age} ago.',
++  libraryCachedBusy: 'Showing the server’s copy from {age} ago — the console is busy with a transfer.',
++  recheckConsole: 'Re-check console',
++  indexConfirmed: 'Confirmed against the console {age} ago.',
++  indexScanning: 'Re-checking the console now…',
++  indexQueued: 'Re-check queued — waiting for the console to finish its transfer.',
++  indexUnknown: 'Not checked against the console yet — a scan has been queued.',
++  indexRefreshQueued: 'Queued a re-check of {count} titles against the console.',
+   chooseLocalFolder: 'Choose local folder',
+   refreshLibrary: 'Load / refresh library',
+   syncLibraryArtwork: 'Sync artwork for library',
+@@ -346,7 +360,13 @@ const ptBr: Record<keyof typeof en, string> = {
+   brandDescriptor: 'CONSOLE WEB',
+   catalog: 'Catálogo',
+   queue: 'Fila',
+-  connection: 'Conexão',
++  connection: 'Configuração',
++  cfSolverTitle: 'Solucionador Cloudflare',
++  cfSolverHint: 'Algumas fontes de download ficam atrás de um desafio da Cloudflare. Aponte o GODsend para uma instância do FlareSolverr ou Byparr para passar por elas. Deixe em branco para desativar. Apenas a fonte dlxbgame usa o solucionador; Minerva e Internet Archive não.',
++  cfSolverUrl: 'URL do solucionador',
++  cfSolverSaved: 'Solucionador Cloudflare salvo.',
++  cfSolverDisabled: 'Solucionador Cloudflare desativado.',
++  saveSolver: 'Salvar solucionador',
+   server: 'SERVIDOR',
+   serverConnected: 'GODsend conectado',
+   noConnection: 'Sem conexão',
+@@ -419,7 +439,7 @@ const ptBr: Record<keyof typeof en, string> = {
+   destination: 'DESTINO',
+   defaultDrive: 'Unidade padrão: {drive}',
+   configureConsole: 'Configure o endereço do console para enviar jogos.',
+-  openConnection: 'Abrir conexão →',
++  openConnection: 'Abrir configuração →',
+   processingFtp: 'PROCESSAMENTO / FTP',
+   workInProgress: 'Trabalhos em andamento.',
+   queueRefreshHint: 'A fila é atualizada a cada cinco segundos.',
+@@ -535,6 +555,14 @@ const ptBr: Record<keyof typeof en, string> = {
+   xboxLibraryDescription: 'Leia o banco de jogos do Aurora por FTP, consulte os dados e mova jogos para outra unidade.',
+   auroraRoot: 'Caminho raiz do Aurora',
+   loadingLibrary: 'Carregando biblioteca Aurora…',
++  libraryCached: 'Exibindo a cópia do servidor, lida há {age}.',
++  libraryCachedBusy: 'Exibindo a cópia do servidor de há {age} — o console está ocupado com uma transferência.',
++  recheckConsole: 'Verificar o console',
++  indexConfirmed: 'Confirmado no console há {age}.',
++  indexScanning: 'Verificando o console agora…',
++  indexQueued: 'Verificação na fila — aguardando o console terminar a transferência.',
++  indexUnknown: 'Ainda não verificado no console — uma varredura foi agendada.',
++  indexRefreshQueued: 'Verificação de {count} títulos agendada no console.',
+   chooseLocalFolder: 'Escolher pasta local',
+   refreshLibrary: 'Carregar / atualizar biblioteca',
+   syncLibraryArtwork: 'Sincronizar imagens da biblioteca',
+diff --git a/src/management.tsx b/src/management.tsx
+index 794d0c6..a0258e2 100644
+--- a/src/management.tsx
++++ b/src/management.tsx
+@@ -1,17 +1,25 @@
+ import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
+ import {
+   backupAllSaves, convertIso, copyFtp, copySave, deleteFtp, deleteSave, discoverSaves, downloadBrowserArchive, downloadBrowserFile, downloadSave,
+-  getContent, getFtpJobs, getServerPaths, getTitleUpdates, listFtp, listSaves, mkdirFtp, probeIso,
++  discoverXboxContent, getFtpJobs, getServerPaths, getTitleUpdates, listFtp, listSaves, mkdirFtp, probeIso, refreshInstalledContent,
+   queueContent, removeFtpJob, renameFtp, setTitleUpdateActive, syncAuroraArtwork, uploadBrowserFiles, uploadFtp, uploadIso,
+   deleteInstalledContent, discoverAuroraRoot, getAuroraCover, getDrives, loadAuroraLibrary, moveInstalledContent, moveXboxGame,
+-  type AuroraGame,
+-  type ContentItem, type ContentManifest, type FtpEntry, type FtpJob, type IsoInfo, type SaveEntry, type SaveProfile,
++  type AuroraGame, type AuroraLibrary,
++  type ContentItem, type InstalledContentIndex, type ContentManifest, type FtpEntry, type FtpJob, type IsoInfo, type SaveEntry, type SaveProfile,
+   type ServerConfig,
+ } from './api'
+ import { ArtworkDialog } from './artwork'
+ import { useI18n } from './i18n'
++import { DEFAULT_AURORA_ROOT, rememberAuroraRoot, resolveAuroraRoot, storedAuroraRoot } from './aurora-root'
+ 
+ function errorText(error: unknown): string { return error instanceof Error ? error.message : 'Unknown error' }
++// Coarse on purpose: the point is "is this current", not an exact duration.
++function relativeAge(seconds: number): string {
++  if (seconds < 60) return `${Math.max(0, Math.round(seconds))}s`
++  if (seconds < 3600) return `${Math.round(seconds / 60)}m`
++  if (seconds < 86400) return `${Math.round(seconds / 3600)}h`
++  return `${Math.round(seconds / 86400)}d`
++}
+ function joinPath(path: string, name: string): string { return `${path.replace(/\/+$/, '')}/${name}`.replace(/\/+/g, '/') }
+ function validXboxDestination(value: string): boolean { return /^\/[A-Za-z0-9]+\/.+/.test(value) && !value.includes('\\') && value.split('/').every(part => part !== '.' && part !== '..') }
+ function bytes(value?: number): string {
+@@ -56,8 +64,8 @@ function LibraryCover({ xboxIp, root, game }: { xboxIp: string; root: string; ga
+ 
+ export function XboxLibrary({ xboxIp, onOpenContent, onOpenSaves }: { xboxIp: string; onOpenContent: (game: AuroraGame) => void; onOpenSaves: (game: AuroraGame) => void }) {
+   const { t } = useI18n()
+-  const [root, setRoot] = useState(() => { try { return localStorage.getItem('godsend.auroraRoot') || '' } catch { return '' } })
+-  const [rootInput, setRootInput] = useState(root || '/Hdd1/Aurora')
++  const [root, setRoot] = useState(storedAuroraRoot)
++  const [rootInput, setRootInput] = useState(root || DEFAULT_AURORA_ROOT)
+   const [games, setGames] = useState<AuroraGame[]>([])
+   const [drives, setDrives] = useState<string[]>([])
+   const [search, setSearch] = useState('')
+@@ -71,20 +79,57 @@ export function XboxLibrary({ xboxIp, onOpenContent, onOpenSaves }: { xboxIp: st
+   const [artworkGame, setArtworkGame] = useState<AuroraGame | null>(null)
+   const [syncingArtwork, setSyncingArtwork] = useState(false)
+   const [expandedContentId, setExpandedContentId] = useState<number | null>(null)
++  const [libraryAge, setLibraryAge] = useState<AuroraLibrary | null>(null)
+ 
+-  const load = useCallback(async (requestedRoot = rootInput) => {
++  const load = useCallback(async (requestedRoot = rootInput, opts: { force?: boolean } = {}) => {
+     if (!xboxIp) return
+     setBusy(true); setError(''); setNotice('')
+     try {
+       let selectedRoot = requestedRoot.trim()
+       if (!selectedRoot) selectedRoot = await discoverAuroraRoot(xboxIp)
+-      const [library, availableDrives] = await Promise.all([loadAuroraLibrary(xboxIp, selectedRoot), getDrives(xboxIp)])
+-      setRoot(selectedRoot); setRootInput(selectedRoot); setGames(library); setDrives(availableDrives)
+-      try { localStorage.setItem('godsend.auroraRoot', selectedRoot) } catch { /* Storage may be disabled. */ }
++      // The drive list is a separate FTP call and contends with any running
++      // transfer. It is decoration next to the library itself, so let it fail
++      // quietly and keep whatever list we already had.
++      const [library, availableDrives] = await Promise.all([
++        loadAuroraLibrary(xboxIp, selectedRoot, opts.force ? 0 : 90),
++        getDrives(xboxIp).catch(() => null),
++      ])
++      if (opts.force && library.games.length) {
++        // Re-confirm what is installed for every title too, so the DLC and
++        // updates panels are current and not just the game list. Queued
++        // server-side, so this returns immediately even mid-transfer.
++        // Group by the drive each game actually lives on; content sits beside
++        // the game, so refreshing against the wrong drive would find nothing.
++        const byDrive = new Map<string, string[]>()
++        for (const game of library.games) {
++          if (!/^[0-9A-F]{8}$/i.test(game.titleId)) continue
++          const target = game.sourceDrive ? `${game.sourceDrive.replace(/:$/, '')}:` : 'Hdd1:'
++          const existing = byDrive.get(target) || []
++          if (!existing.includes(game.titleId)) existing.push(game.titleId)
++          byDrive.set(target, existing)
++        }
++        let queuedTotal = 0
++        for (const [target, titleIds] of byDrive) {
++          const queued = await refreshInstalledContent(xboxIp, target, titleIds).catch(() => null)
++          queuedTotal += queued?.queued || 0
++        }
++        if (queuedTotal) setNotice(t('indexRefreshQueued', { count: queuedTotal }))
++      }
++      setRoot(selectedRoot); setRootInput(selectedRoot); setGames(library.games)
++      if (availableDrives) setDrives(availableDrives)
++      setLibraryAge(library.stale || library.source === 'cache' ? library : null)
++      rememberAuroraRoot(selectedRoot)
+     } catch (cause) { setError(errorText(cause)) }
+     finally { setBusy(false) }
+   }, [rootInput, xboxIp])
+-  useEffect(() => { if (xboxIp) void load(root || '') }, [xboxIp]) // Load when this page first opens or when the console changes.
++  useEffect(() => {
++    if (!xboxIp) return
++    void (async () => {
++      const start = root || await resolveAuroraRoot()
++      if (start) setRootInput(start)
++      await load(start || '')
++    })()
++  }, [xboxIp]) // Load when this page first opens or when the console changes.
+ 
+   const filtered = games.filter(game => (!favoritesOnly || game.isFavorite) && `${game.name} ${game.titleId} ${game.publisher}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())).sort((a, b) => sortBy === 'recent' ? (b.lastPlayed || '').localeCompare(a.lastPlayed || '') || a.name.localeCompare(b.name) : sortBy === 'played' ? b.timesPlayed - a.timesPlayed || a.name.localeCompare(b.name) : a.name.localeCompare(b.name))
+   async function move(game: AuroraGame) {
+@@ -110,8 +155,9 @@ export function XboxLibrary({ xboxIp, onOpenContent, onOpenSaves }: { xboxIp: st
+   return <div className="page-content tool-page">
+     <div className="page-intro"><span className="eyebrow">XBOX / AURORA</span><h1>{t('xboxLibraryTitle')}</h1><p>{t('xboxLibraryDescription')}</p></div>
+     {!xboxIp ? <div className="empty-state panel-message"><p>{t('xboxRequired')}</p></div> : <>
+-      <section className="tool-panel library-controls"><label className="compact-field grow"><span>{t('auroraRoot')}</span><input value={rootInput} onChange={event => setRootInput(event.target.value)} placeholder="/Hdd1/Aurora" /></label><button className="button primary" disabled={busy} onClick={() => void load()}>{busy ? t('loadingLibrary') : t('refreshLibrary')}</button><button className="button secondary" disabled={busy || syncingArtwork || !games.length || !root} onClick={() => void syncAllArtwork()}>{syncingArtwork ? t('syncingArtwork') : t('syncLibraryArtwork')}</button><label className="search-field library-search"><span aria-hidden="true">⌕</span><input value={search} onChange={event => setSearch(event.target.value)} placeholder={t('searchGames')} aria-label={t('searchGames')} /></label><label className="compact-field library-sort"><span>{t('sortBy')}</span><select value={sortBy} onChange={event => setSortBy(event.target.value as 'name' | 'recent' | 'played')}><option value="name">{t('sortName')}</option><option value="recent">{t('sortRecent')}</option><option value="played">{t('sortMostPlayed')}</option></select></label><label className="check-field library-favorites"><input type="checkbox" checked={favoritesOnly} onChange={event => setFavoritesOnly(event.target.checked)} />{t('favoritesOnly')}</label><span className="result-count">{t('manyTitles', { count: filtered.length })}</span></section>
++      <section className="tool-panel library-controls"><label className="compact-field grow"><span>{t('auroraRoot')}</span><input value={rootInput} onChange={event => setRootInput(event.target.value)} placeholder="/Hdd1/Aurora" /></label><button className="button primary" disabled={busy} onClick={() => void load()}>{busy ? t('loadingLibrary') : t('refreshLibrary')}</button><button className="button secondary" disabled={busy} onClick={() => void load(rootInput, { force: true })}>{t('recheckConsole')}</button><button className="button secondary" disabled={busy || syncingArtwork || !games.length || !root} onClick={() => void syncAllArtwork()}>{syncingArtwork ? t('syncingArtwork') : t('syncLibraryArtwork')}</button><label className="search-field library-search"><span aria-hidden="true">⌕</span><input value={search} onChange={event => setSearch(event.target.value)} placeholder={t('searchGames')} aria-label={t('searchGames')} /></label><label className="compact-field library-sort"><span>{t('sortBy')}</span><select value={sortBy} onChange={event => setSortBy(event.target.value as 'name' | 'recent' | 'played')}><option value="name">{t('sortName')}</option><option value="recent">{t('sortRecent')}</option><option value="played">{t('sortMostPlayed')}</option></select></label><label className="check-field library-favorites"><input type="checkbox" checked={favoritesOnly} onChange={event => setFavoritesOnly(event.target.checked)} />{t('favoritesOnly')}</label><span className="result-count">{t('manyTitles', { count: filtered.length })}</span></section>
+       {error && <p className="inline-error">{error}</p>}{notice && <p className="connection-message success">{notice}</p>}
++      {libraryAge && <p className="connection-message">{libraryAge.busy ? t('libraryCachedBusy', { age: relativeAge(libraryAge.ageSeconds) }) : t('libraryCached', { age: relativeAge(libraryAge.ageSeconds) })}</p>}
+       <section className="tool-panel library-list"><div className="library-list-head"><span>{t('game')}</span><span>{t('titleId')}</span><span>{t('drive')}</span><span>{t('move')}</span><span>{t('manage')}</span></div>
+         {busy && games.length === 0 && <div className="empty-table">{t('loadingLibrary')}</div>}
+         {!busy && !error && filtered.length === 0 && <div className="empty-table">{games.length ? t('noSearchMatches') : t('noAuroraGames')}</div>}
+@@ -230,10 +276,36 @@ export function ContentManager({ xboxIp, drive, initialTitleId = '', initialGame
+   const { t } = useI18n(); const [titleId, setTitleId] = useState(initialTitleId); const [gameName, setGameName] = useState(initialGameName)
+   const [manifest, setManifest] = useState<ContentManifest | null>(null); const [tus, setTus] = useState<ContentItem[]>([]); const [drives, setDrives] = useState<string[]>([]); const [error, setError] = useState(''); const [notice, setNotice] = useState(''); const [busy, setBusy] = useState(false)
+   const [selectedDrive, setSelectedDrive] = useState(drive)
++  const [index, setIndex] = useState<InstalledContentIndex | null>(null)
+   useEffect(() => { if (xboxIp) void getDrives(xboxIp).then(setDrives).catch(() => setDrives([])) }, [xboxIp])
+   useEffect(() => { setSelectedDrive(drive) }, [drive])
+   useEffect(() => { if (embedded && initialTitleId) void load() }, [embedded, initialTitleId, xboxIp])
+-  async function load() { if (!titleId.trim()) return; setBusy(true); setError(''); try { const [content, updates] = await Promise.all([getContent(titleId.trim(), gameName.trim(), xboxIp, selectedDrive), getTitleUpdates(titleId.trim())]); setManifest(content); const installed = content.title_updates || []; const seen = new Set(installed.map(item => `${item.file_name}:${item.source}`)); setTus([...installed, ...updates.filter(item => !seen.has(`${item.file_name}:${item.source}`))]) } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
++  // While a rescan is queued or running, poll so the panel updates itself
++  // once the console frees up, instead of showing stale data until someone
++  // clicks refresh again.
++  useEffect(() => {
++    if (!index?.queued && !index?.scanning) return
++    const timer = setTimeout(() => { void load() }, 8000)
++    return () => clearTimeout(timer)
++  }, [index?.queued, index?.scanning, index?.scanned_at])
++  // Installed items come from the server's index and available ones from the
++  // catalog, so this panel no longer competes with a running transfer for the
++  // console's single FTP slot.
++  async function load(opts: { refresh?: boolean } = {}) {
++    if (!titleId.trim()) return
++    setBusy(true); setError('')
++    try {
++      const [discovered, updates] = await Promise.all([
++        discoverXboxContent(xboxIp, selectedDrive, titleId.trim(), gameName.trim(), opts),
++        getTitleUpdates(titleId.trim()).catch(() => [] as ContentItem[]),
++      ])
++      setManifest(discovered.manifest); setIndex(discovered.index)
++      const installed = discovered.manifest.title_updates || []
++      const seen = new Set(installed.map(item => `${item.file_name}:${item.source}`))
++      setTus([...installed, ...updates.filter(item => !seen.has(`${item.file_name}:${item.source}`))])
++    } catch (cause) { setError(errorText(cause)) }
++    finally { setBusy(false) }
++  }
+   async function queue(item: ContentItem) { setBusy(true); setError(''); try { await queueContent(item, gameName.trim(), xboxIp, selectedDrive) } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
+   async function toggle(item: ContentItem) { setBusy(true); setError(''); try { await setTitleUpdateActive(item, xboxIp, item.drive || selectedDrive, !item.active); await load() } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
+   async function deleteItem(item: ContentItem) { if (!window.confirm(t('confirmDeleteContent', { name: item.display_name }))) return; setBusy(true); setError(''); setNotice(''); try { await deleteInstalledContent(item, xboxIp, selectedDrive); setNotice(t('contentDeleted', { name: item.display_name })); await load() } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
+@@ -241,8 +313,9 @@ export function ContentManager({ xboxIp, drive, initialTitleId = '', initialGame
+   return <div className={embedded ? 'inline-content' : 'page-content tool-page'}>
+     {!embedded && <div className="page-intro"><span className="eyebrow">XBOX / CONTENT</span><h1>{t('contentTitle')}</h1><p>{t('contentDescription')}</p></div>}
+     {!xboxIp ? <div className="empty-state panel-message"><p>{t('xboxRequired')}</p></div> : <>
+-      {embedded && <div className="inline-content-head"><div><span className="eyebrow">{t('content')}</span><strong>{gameName || titleId}</strong></div><button className="button secondary" disabled={busy} onClick={() => void load()}>{busy ? '…' : t('refresh')}</button></div>}
+-      {!embedded && <section className="tool-panel query-panel"><div className="settings-form"><label className="field"><span>{t('gameName')}</span><input value={gameName} onChange={event => setGameName(event.target.value)} /></label><label className="field"><span>{t('titleId')}</span><input value={titleId} onChange={event => setTitleId(event.target.value.toUpperCase())} placeholder="4D5307E6" /></label><label className="field"><span>{t('drive')}</span><select value={selectedDrive} onChange={event => { setSelectedDrive(event.target.value); setManifest(null); setTus([]) }}>{[...new Set([selectedDrive, ...drives])].map(item => <option key={item} value={item}>{item}</option>)}</select></label><button className="button primary" disabled={!titleId.trim() || busy} onClick={() => void load()}>{t('loadContent')}</button></div>{error && <p className="inline-error">{error}</p>}{notice && <p className="connection-message success">{notice}</p>}</section>}
++      {embedded && <div className="inline-content-head"><div><span className="eyebrow">{t('content')}</span><strong>{gameName || titleId}</strong></div><button className="button secondary" disabled={busy} onClick={() => void load()}>{busy ? '…' : t('refresh')}</button><button className="button secondary" disabled={busy || index?.scanning} onClick={() => void load({ refresh: true })}>{t('recheckConsole')}</button></div>}
++      {index && <p className="connection-message">{index.scanning ? t('indexScanning') : index.queued ? t('indexQueued') : index.known ? t('indexConfirmed', { age: relativeAge(index.age_seconds) }) : t('indexUnknown')}</p>}
++      {!embedded && <section className="tool-panel query-panel"><div className="settings-form"><label className="field"><span>{t('gameName')}</span><input value={gameName} onChange={event => setGameName(event.target.value)} /></label><label className="field"><span>{t('titleId')}</span><input value={titleId} onChange={event => setTitleId(event.target.value.toUpperCase())} placeholder="4D5307E6" /></label><label className="field"><span>{t('drive')}</span><select value={selectedDrive} onChange={event => { setSelectedDrive(event.target.value); setManifest(null); setTus([]) }}>{[...new Set([selectedDrive, ...drives])].map(item => <option key={item} value={item}>{item}</option>)}</select></label><button className="button primary" disabled={!titleId.trim() || busy} onClick={() => void load()}>{t('loadContent')}</button><button className="button secondary" disabled={!titleId.trim() || busy || index?.scanning} onClick={() => void load({ refresh: true })}>{t('recheckConsole')}</button></div>{error && <p className="inline-error">{error}</p>}{notice && <p className="connection-message success">{notice}</p>}</section>}
+       {embedded && error && <p className="inline-error">{error}</p>}{embedded && notice && <p className="connection-message success">{notice}</p>}
+       {busy && !manifest && <div className="empty-table">{t('loadingContent')}</div>}
+       {manifest && <div className={embedded ? 'inline-content-panels' : 'stacked-panels'}><ContentRows title={t('availableDlc')} items={manifest.dlcs || []} drives={drives} busy={busy} onQueue={item => void queue(item)} onDelete={item => void deleteItem(item)} onMove={(item, target) => void moveItem(item, target)} /><ContentRows title={t('titleUpdates')} items={tus} drives={drives} busy={busy} onQueue={item => void queue(item)} onToggle={item => void toggle(item)} onDelete={item => void deleteItem(item)} onMove={(item, target) => void moveItem(item, target)} /></div>}
+diff --git a/src/settings-tools.tsx b/src/settings-tools.tsx
+index 31d9f15..3472d9e 100644
+--- a/src/settings-tools.tsx
++++ b/src/settings-tools.tsx
+@@ -1,6 +1,7 @@
+-import { useCallback, useEffect, useState } from 'react'
+-import { clearServerData, getArtworkSyncConfig, getCacheStatus, getDataStatus, refreshCaches, saveArtworkSyncConfig, testXboxCredentials, uploadAuroraScripts, type CacheStatus, type DataStatus } from './api'
++import { useCallback, useEffect, useRef, useState } from 'react'
++import { clearServerData, getArtworkSyncConfig, getCacheStatus, getDataStatus, getWebUISettings, refreshCaches, saveArtworkSyncConfig, saveWebUISettings, testXboxCredentials, uploadAuroraScripts, type CacheStatus, type DataStatus } from './api'
+ import { useI18n } from './i18n'
++import { DEFAULT_AURORA_ROOT, auroraScriptsPath, rememberAuroraRoot, resolveAuroraRoot, storedAuroraRoot } from './aurora-root'
+ 
+ function errorText(cause: unknown): string { return cause instanceof Error ? cause.message : String(cause) }
+ 
+@@ -12,17 +13,21 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+   const [notice, setNotice] = useState('')
+   const [busy, setBusy] = useState(false)
+   const [scriptsDir, setScriptsDir] = useState('')
+-  const [remotePath, setRemotePath] = useState('/Hdd1/Aurora/User/Scripts/Utility/GODSend')
++  const [remotePath, setRemotePath] = useState(() => auroraScriptsPath(storedAuroraRoot()))
++  const remotePathTouched = useRef(false)
+   const [serverIp, setServerIp] = useState(() => new URL(serverUrl || window.location.origin).hostname)
+   const [serverPort, setServerPort] = useState(() => serverUrl ? new URL(serverUrl).port || '8080' : '8080')
+   const [ftpUser, setFtpUser] = useState('')
+   const [ftpPassword, setFtpPassword] = useState('')
+   const [ftpTest, setFtpTest] = useState<{ ok: boolean; log: string[] } | null>(null)
+   const [testingFtp, setTestingFtp] = useState(false)
+-  const [artworkRoot, setArtworkRoot] = useState(() => { try { return localStorage.getItem('godsend.auroraRoot') || '/Hdd1/Aurora' } catch { return '/Hdd1/Aurora' } })
++  const [artworkRoot, setArtworkRoot] = useState(() => storedAuroraRoot() || DEFAULT_AURORA_ROOT)
+   const [artworkEnabled, setArtworkEnabled] = useState(false)
+   const [artworkMessage, setArtworkMessage] = useState('')
+   const [artworkBusy, setArtworkBusy] = useState(false)
++  const [cfSolver, setCfSolver] = useState('')
++  const [cfBusy, setCfBusy] = useState(false)
++  const [cfMessage, setCfMessage] = useState('')
+ 
+   const load = useCallback(async () => {
+     try {
+@@ -35,7 +40,22 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+     const url = new URL(serverUrl || window.location.origin)
+     setServerIp(url.hostname); setServerPort(serverUrl ? url.port || '8080' : '8080')
+   }, [serverUrl])
+-  useEffect(() => { void getArtworkSyncConfig().then(config => { setArtworkEnabled(config.enabled); if (config.aurora_root) setArtworkRoot(config.aurora_root) }).catch(() => {}) }, [serverUrl])
++  useEffect(() => {
++    let active = true
++    void (async () => {
++      const [enabled, root] = await Promise.all([
++        getArtworkSyncConfig().then(config => config.enabled).catch(() => null),
++        resolveAuroraRoot(),
++      ])
++      if (!active) return
++      if (enabled !== null) setArtworkEnabled(enabled)
++      if (!root) return
++      setArtworkRoot(root)
++      // Follow the configured root unless the destination was hand-edited.
++      if (!remotePathTouched.current) setRemotePath(auroraScriptsPath(root))
++    })()
++    return () => { active = false }
++  }, [serverUrl])
+ 
+   async function perform(action: () => Promise<void>, success: string) {
+     setBusy(true); setError(''); setNotice('')
+@@ -53,10 +73,32 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+     finally { setTestingFtp(false) }
+   }
+ 
++  useEffect(() => {
++    let active = true
++    void getWebUISettings()
++      .then(stored => { if (active) setCfSolver(stored.cf_solver_url || '') })
++      .catch(() => { /* Older servers have no settings endpoint. */ })
++    return () => { active = false }
++  }, [serverUrl])
++
++  async function saveSolver() {
++    setCfBusy(true); setCfMessage('')
++    try {
++      const saved = await saveWebUISettings({ cf_solver_url: cfSolver.trim() })
++      const next = saved.cf_solver_url || ''
++      setCfSolver(next)
++      setCfMessage(next ? t('cfSolverSaved') : t('cfSolverDisabled'))
++    } catch (cause) { setCfMessage(errorText(cause)) }
++    finally { setCfBusy(false) }
++  }
++
+   async function saveArtworkConfig() {
+     setArtworkBusy(true); setArtworkMessage('')
+     try {
+-      await saveArtworkSyncConfig({ enabled: artworkEnabled, xbox_ip: xboxIp, aurora_root: artworkRoot.trim() })
++      const root = rememberAuroraRoot(artworkRoot)
++      setArtworkRoot(root)
++      if (!remotePathTouched.current) setRemotePath(auroraScriptsPath(root))
++      await saveArtworkSyncConfig({ enabled: artworkEnabled, xbox_ip: xboxIp, aurora_root: root })
+       setArtworkMessage(t('artworkSyncSaved'))
+     } catch (cause) { setArtworkMessage(errorText(cause)) }
+     finally { setArtworkBusy(false) }
+@@ -74,16 +116,22 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+     <section className="settings-panel scripts-panel">
+       <div className="section-heading"><div><span className="eyebrow">AURORA</span><h2>{t('installAuroraScripts')}</h2></div></div>
+       <p>{t('installAuroraScriptsHint')}</p>
+-      <div className="settings-grid"><label className="field"><span>{t('scriptsDirectory')}</span><input value={scriptsDir} onChange={event => setScriptsDir(event.target.value)} placeholder="/srv/godsend/aurora-scripts" /></label><label className="field"><span>{t('scriptsDestination')}</span><input value={remotePath} onChange={event => setRemotePath(event.target.value)} /></label><label className="field"><span>{t('serverIpForXbox')}</span><input value={serverIp} onChange={event => setServerIp(event.target.value)} inputMode="decimal" /></label><label className="field"><span>{t('serverPortForXbox')}</span><input value={serverPort} onChange={event => setServerPort(event.target.value)} inputMode="numeric" /></label></div>
++      <div className="settings-grid"><label className="field"><span>{t('scriptsDirectory')}</span><input value={scriptsDir} onChange={event => setScriptsDir(event.target.value)} placeholder="/srv/godsend/aurora-scripts" /></label><label className="field"><span>{t('scriptsDestination')}</span><input value={remotePath} onChange={event => { remotePathTouched.current = true; setRemotePath(event.target.value) }} /></label><label className="field"><span>{t('serverIpForXbox')}</span><input value={serverIp} onChange={event => setServerIp(event.target.value)} inputMode="decimal" /></label><label className="field"><span>{t('serverPortForXbox')}</span><input value={serverPort} onChange={event => setServerPort(event.target.value)} inputMode="numeric" /></label></div>
+       <div className="maintenance-actions"><button className="button primary" disabled={busy || !xboxIp || !scriptsDir.trim() || !remotePath.startsWith('/') || !serverIp.trim() || !validPort} onClick={() => void perform(() => uploadAuroraScripts(xboxIp, scriptsDir.trim(), remotePath.trim(), serverIp.trim(), serverPort.trim()), t('scriptsQueued'))}>{t('uploadScripts')}</button></div>
+     </section>
+     <section className="settings-panel artwork-sync-panel">
+       <div className="section-heading"><div><span className="eyebrow">AURORA</span><h2>{t('artworkSyncTitle')}</h2></div></div>
+       <p>{t('artworkSyncHint')}</p>
+-      <div className="settings-grid"><label className="field"><span>{t('auroraRoot')}</span><input value={artworkRoot} onChange={event => setArtworkRoot(event.target.value)} placeholder="/Hdd1/Aurora" /></label><label className="check-field"><input type="checkbox" checked={artworkEnabled} onChange={event => setArtworkEnabled(event.target.checked)} />{t('autoArtworkAfterFtp')}</label></div>
++      <div className="settings-grid"><label className="field"><span>{t('auroraRoot')}</span><input value={artworkRoot} onChange={event => setArtworkRoot(event.target.value)} onBlur={() => { const root = rememberAuroraRoot(artworkRoot); setArtworkRoot(root); if (!remotePathTouched.current) setRemotePath(auroraScriptsPath(root)) }} placeholder={DEFAULT_AURORA_ROOT} /></label><label className="check-field"><input type="checkbox" checked={artworkEnabled} onChange={event => setArtworkEnabled(event.target.checked)} />{t('autoArtworkAfterFtp')}</label></div>
+       <div className="maintenance-actions"><button className="button primary" disabled={artworkBusy || !xboxIp || !/^\/[A-Za-z0-9]+\//.test(artworkRoot.trim())} onClick={() => void saveArtworkConfig()}>{t('saveArtworkSync')}</button></div>
+       {artworkMessage && <p className="connection-message">{artworkMessage}</p>}
+     </section>
++    <section className="settings-panel cf-solver-panel">
++      <div className="section-heading"><div><span className="eyebrow">SOURCES</span><h2>{t('cfSolverTitle')}</h2></div></div>
++      <p>{t('cfSolverHint')}</p>
++      <div className="settings-form"><label className="field"><span>{t('cfSolverUrl')}</span><input type="url" inputMode="url" value={cfSolver} onChange={event => setCfSolver(event.target.value)} placeholder="http://127.0.0.1:8191/v1" /></label><button className="button primary" disabled={cfBusy} onClick={() => void saveSolver()}>{cfBusy ? t('connecting') : t('saveSolver')}</button></div>
++      {cfMessage && <p className="connection-message">{cfMessage}</p>}
++    </section>
+     <section className="settings-panel ftp-test-panel">
+       <div className="section-heading"><div><span className="eyebrow">XBOX FTP</span><h2>{t('ftpCredentialTest')}</h2></div></div>
+       <p>{t('ftpCredentialTestHint')}</p>

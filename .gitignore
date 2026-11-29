@@ -1,0 +1,11 @@
+# Build output. The deploy script compiles the binary from upstream + patches;
+# it is not checked in.
+godsend
+godsend-v*
+*.tar.gz
+
+# Local build trees
+upstream/
+console/
+dist/
+node_modules/
