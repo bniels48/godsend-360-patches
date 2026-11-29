@@ -3202,7 +3202,7 @@ index 0000000..b01f4ee
 +  return storedAuroraRoot()
 +}
 diff --git a/src/i18n.tsx b/src/i18n.tsx
-index 1e33419..aabd5b2 100644
+index 1e33419..220f85b 100644
 --- a/src/i18n.tsx
 +++ b/src/i18n.tsx
 @@ -10,7 +10,37 @@ const en = {
@@ -3279,11 +3279,12 @@ index 1e33419..aabd5b2 100644
    install: 'Install',
    activate: 'Activate',
    deactivate: 'Deactivate',
-@@ -198,7 +235,16 @@ const en = {
+@@ -198,7 +235,17 @@ const en = {
    xboxLibraryTitle: 'Browse games installed on your Xbox.',
    xboxLibraryDescription: 'Read Aurora’s game database over FTP, inspect title metadata, and move a game to another drive.',
    auroraRoot: 'Aurora root path',
 +  auroraRootFromSettings: 'Set in Configuration',
++  gameNameSearch: 'Start typing, e.g. minecraft',
    loadingLibrary: 'Loading Aurora library…',
 +  libraryCached: 'Showing the server’s copy, read {age} ago.',
 +  libraryCachedBusy: 'Showing the server’s copy from {age} ago — the console is busy with a transfer.',
@@ -3296,7 +3297,7 @@ index 1e33419..aabd5b2 100644
    chooseLocalFolder: 'Choose local folder',
    refreshLibrary: 'Load / refresh library',
    syncLibraryArtwork: 'Sync artwork for library',
-@@ -346,7 +392,37 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -346,7 +393,37 @@ const ptBr: Record<keyof typeof en, string> = {
    brandDescriptor: 'CONSOLE WEB',
    catalog: 'Catálogo',
    queue: 'Fila',
@@ -3335,7 +3336,7 @@ index 1e33419..aabd5b2 100644
    server: 'SERVIDOR',
    serverConnected: 'GODsend conectado',
    noConnection: 'Sem conexão',
-@@ -419,7 +495,7 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -419,7 +496,7 @@ const ptBr: Record<keyof typeof en, string> = {
    destination: 'DESTINO',
    defaultDrive: 'Unidade padrão: {drive}',
    configureConsole: 'Configure o endereço do console para enviar jogos.',
@@ -3344,7 +3345,7 @@ index 1e33419..aabd5b2 100644
    processingFtp: 'PROCESSAMENTO / FTP',
    workInProgress: 'Trabalhos em andamento.',
    queueRefreshHint: 'A fila é atualizada a cada cinco segundos.',
-@@ -441,11 +517,15 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -441,11 +518,15 @@ const ptBr: Record<keyof typeof en, string> = {
    sourceMinerva: 'Minerva',
    sourceIa: 'Internet Archive',
    sourceRom: 'ROMs retrô',
@@ -3360,7 +3361,7 @@ index 1e33419..aabd5b2 100644
    platformXbox360: 'Xbox 360',
    platformXbox: 'Xbox original',
    platformXbla: 'XBLA',
-@@ -500,6 +580,9 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -500,6 +581,9 @@ const ptBr: Record<keyof typeof en, string> = {
    titleUpdates: 'Atualizações de título',
    installed: 'Instalado',
    active: 'Ativo',
@@ -3370,11 +3371,12 @@ index 1e33419..aabd5b2 100644
    install: 'Instalar',
    activate: 'Ativar',
    deactivate: 'Desativar',
-@@ -534,7 +617,16 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -534,7 +618,17 @@ const ptBr: Record<keyof typeof en, string> = {
    xboxLibraryTitle: 'Navegue pelos jogos instalados no Xbox.',
    xboxLibraryDescription: 'Leia o banco de jogos do Aurora por FTP, consulte os dados e mova jogos para outra unidade.',
    auroraRoot: 'Caminho raiz do Aurora',
 +  auroraRootFromSettings: 'Definido em Configuração',
++  gameNameSearch: 'Comece a digitar, ex.: minecraft',
    loadingLibrary: 'Carregando biblioteca Aurora…',
 +  libraryCached: 'Exibindo a cópia do servidor, lida há {age}.',
 +  libraryCachedBusy: 'Exibindo a cópia do servidor de há {age} — o console está ocupado com uma transferência.',
@@ -3388,7 +3390,7 @@ index 1e33419..aabd5b2 100644
    refreshLibrary: 'Carregar / atualizar biblioteca',
    syncLibraryArtwork: 'Sincronizar imagens da biblioteca',
 diff --git a/src/management.tsx b/src/management.tsx
-index 794d0c6..24c0892 100644
+index 794d0c6..5df1a11 100644
 --- a/src/management.tsx
 +++ b/src/management.tsx
 @@ -1,17 +1,25 @@
@@ -3520,7 +3522,7 @@ index 794d0c6..24c0892 100644
          </Fragment>)}
        </section>
        {artworkGame && <ArtworkDialog xboxIp={xboxIp} root={root} game={artworkGame} onClose={() => setArtworkGame(null)} />}
-@@ -216,36 +267,108 @@ export function FtpManager({ xboxIp }: { xboxIp: string }) {
+@@ -216,36 +267,158 @@ export function FtpManager({ xboxIp }: { xboxIp: string }) {
    </div>
  }
  
@@ -3576,6 +3578,54 @@ index 794d0c6..24c0892 100644
 +  return [...merged, ...rest]
 +}
 +
++/**
++ * Game name with suggestions from the console's Aurora library.
++ *
++ * Typing any part of a name (or a title ID) lists matching games; picking one
++ * fills in the title ID and drive, so nobody has to know that Minecraft is
++ * 584111F7. The library comes from the server's shared copy of Aurora's
++ * database, so this costs no FTP.
++ */
++function GameNameField({ xboxIp, value, onChange, onPick }: { xboxIp: string; value: string; onChange: (value: string) => void; onPick: (game: AuroraGame) => void }) {
++  const { t } = useI18n()
++  const [games, setGames] = useState<AuroraGame[]>([])
++  const [open, setOpen] = useState(false)
++  const [highlight, setHighlight] = useState(0)
++  useEffect(() => {
++    if (!xboxIp) return
++    let active = true
++    void (async () => {
++      const root = await resolveAuroraRoot().catch(() => '')
++      if (!root) return
++      const library = await loadAuroraLibrary(xboxIp, root, 24 * 60 * 60).catch(() => null)
++      if (!active || !library) return
++      // One entry per title: multi-disc games appear once per disc in Aurora.
++      const unique = new Map<string, AuroraGame>()
++      for (const game of library.games) if (/^[0-9A-F]{8}$/i.test(game.titleId) && !unique.has(game.titleId.toUpperCase())) unique.set(game.titleId.toUpperCase(), game)
++      setGames([...unique.values()].sort((a, b) => a.name.localeCompare(b.name)))
++    })()
++    return () => { active = false }
++  }, [xboxIp])
++  const query = value.trim().toLocaleLowerCase()
++  const matches = query ? games.filter(game => game.name.toLocaleLowerCase().includes(query) || game.titleId.toLowerCase().startsWith(query))
++    .sort((a, b) => Number(!a.name.toLocaleLowerCase().startsWith(query)) - Number(!b.name.toLocaleLowerCase().startsWith(query)) || a.name.localeCompare(b.name)).slice(0, 8) : []
++  const showList = open && matches.length > 0
++  function pick(game: AuroraGame) { setOpen(false); onPick(game) }
++  return <label className="field game-name-field"><span>{t('gameName')}</span>
++    <input value={value} role="combobox" aria-expanded={showList} aria-autocomplete="list" aria-controls="game-name-options" autoComplete="off" placeholder={games.length ? t('gameNameSearch') : undefined}
++      onChange={event => { onChange(event.target.value); setOpen(true); setHighlight(0) }}
++      onFocus={() => setOpen(true)} onBlur={() => setTimeout(() => setOpen(false), 120)}
++      onKeyDown={event => {
++        if (!showList) return
++        if (event.key === 'ArrowDown') { event.preventDefault(); setHighlight(index => (index + 1) % matches.length) }
++        else if (event.key === 'ArrowUp') { event.preventDefault(); setHighlight(index => (index - 1 + matches.length) % matches.length) }
++        else if (event.key === 'Enter') { event.preventDefault(); pick(matches[Math.min(highlight, matches.length - 1)]) }
++        else if (event.key === 'Escape') setOpen(false)
++      }} />
++    {showList && <ul className="game-suggestions" id="game-name-options" role="listbox">{matches.map((game, index) => <li key={game.titleId} role="option" aria-selected={index === highlight} className={index === highlight ? 'active' : undefined} onMouseDown={event => { event.preventDefault(); pick(game) }} onMouseEnter={() => setHighlight(index)}><strong>{game.name}</strong><small>{game.titleId.toUpperCase()}{game.sourceDrive ? ` · ${game.sourceDrive}` : ''}</small></li>)}</ul>}
++  </label>
++}
++
 +export function ContentManager({ xboxIp, drive, initialTitleId = '', initialGameName = '', embedded = false, auroraRoot = '' }: { xboxIp: string; drive: string; initialTitleId?: string; initialGameName?: string; embedded?: boolean; auroraRoot?: string }) {
    const { t } = useI18n(); const [titleId, setTitleId] = useState(initialTitleId); const [gameName, setGameName] = useState(initialGameName)
    const [manifest, setManifest] = useState<ContentManifest | null>(null); const [tus, setTus] = useState<ContentItem[]>([]); const [drives, setDrives] = useState<string[]>([]); const [error, setError] = useState(''); const [notice, setNotice] = useState(''); const [busy, setBusy] = useState(false)
@@ -3597,13 +3647,15 @@ index 794d0c6..24c0892 100644
 +  // Installed items come from the server's index and available ones from the
 +  // catalog, so this panel no longer competes with a running transfer for the
 +  // console's single FTP slot.
-+  async function load(opts: { refresh?: boolean } = {}) {
-+    if (!titleId.trim()) return
++  async function load(opts: { refresh?: boolean; id?: string; name?: string; drive?: string } = {}) {
++    const id = (opts.id ?? titleId).trim().toUpperCase()
++    const name = (opts.name ?? gameName).trim()
++    const targetDrive = opts.drive ?? selectedDrive
++    if (!id) return
 +    setBusy(true); setError('')
 +    try {
-+      const id = titleId.trim().toUpperCase()
 +      const [discovered, updates, known] = await Promise.all([
-+        discoverXboxContent(xboxIp, selectedDrive, id, gameName.trim(), opts),
++        discoverXboxContent(xboxIp, targetDrive, id, name, { refresh: opts.refresh }),
 +        getTitleUpdates(id).catch(() => [] as ContentItem[]),
 +        // Every update Aurora has a copy of, from the server's shared copy of
 +        // its database. Re-checking the console re-reads that too.
@@ -3630,7 +3682,7 @@ index 794d0c6..24c0892 100644
 -      {!embedded && <section className="tool-panel query-panel"><div className="settings-form"><label className="field"><span>{t('gameName')}</span><input value={gameName} onChange={event => setGameName(event.target.value)} /></label><label className="field"><span>{t('titleId')}</span><input value={titleId} onChange={event => setTitleId(event.target.value.toUpperCase())} placeholder="4D5307E6" /></label><label className="field"><span>{t('drive')}</span><select value={selectedDrive} onChange={event => { setSelectedDrive(event.target.value); setManifest(null); setTus([]) }}>{[...new Set([selectedDrive, ...drives])].map(item => <option key={item} value={item}>{item}</option>)}</select></label><button className="button primary" disabled={!titleId.trim() || busy} onClick={() => void load()}>{t('loadContent')}</button></div>{error && <p className="inline-error">{error}</p>}{notice && <p className="connection-message success">{notice}</p>}</section>}
 +      {embedded && <div className="inline-content-head"><div><span className="eyebrow">{t('content')}</span><strong>{gameName || titleId}</strong></div><button className="button secondary" disabled={busy} onClick={() => void load()}>{busy ? '…' : t('refresh')}</button><button className="button secondary" disabled={busy || index?.scanning} onClick={() => void load({ refresh: true })}>{t('recheckConsole')}</button></div>}
 +      {index && <p className="connection-message">{index.scanning ? t('indexScanning') : index.queued ? t('indexQueued') : index.known ? t('indexConfirmed', { age: relativeAge(index.age_seconds) }) : t('indexUnknown')}</p>}
-+      {!embedded && <section className="tool-panel query-panel"><div className="settings-form"><label className="field"><span>{t('gameName')}</span><input value={gameName} onChange={event => setGameName(event.target.value)} /></label><label className="field"><span>{t('titleId')}</span><input value={titleId} onChange={event => setTitleId(event.target.value.toUpperCase())} placeholder="4D5307E6" /></label><label className="field"><span>{t('drive')}</span><select value={selectedDrive} onChange={event => { setSelectedDrive(event.target.value); setManifest(null); setTus([]) }}>{[...new Set([selectedDrive, ...drives])].map(item => <option key={item} value={item}>{item}</option>)}</select></label><button className="button primary" disabled={!titleId.trim() || busy} onClick={() => void load()}>{t('loadContent')}</button><button className="button secondary" disabled={!titleId.trim() || busy || index?.scanning} onClick={() => void load({ refresh: true })}>{t('recheckConsole')}</button></div>{error && <p className="inline-error">{error}</p>}{notice && <p className="connection-message success">{notice}</p>}</section>}
++      {!embedded && <section className="tool-panel query-panel"><div className="settings-form"><GameNameField xboxIp={xboxIp} value={gameName} onChange={setGameName} onPick={game => { const pickedDrive = game.sourceDrive ? `${game.sourceDrive.replace(/:$/, '')}:` : selectedDrive; setGameName(game.name); setTitleId(game.titleId.toUpperCase()); setSelectedDrive(pickedDrive); setManifest(null); setTus([]); void load({ id: game.titleId, name: game.name, drive: pickedDrive }) }} /><label className="field"><span>{t('titleId')}</span><input value={titleId} onChange={event => setTitleId(event.target.value.toUpperCase())} placeholder="4D5307E6" /></label><label className="field"><span>{t('drive')}</span><select value={selectedDrive} onChange={event => { setSelectedDrive(event.target.value); setManifest(null); setTus([]) }}>{[...new Set([selectedDrive, ...drives])].map(item => <option key={item} value={item}>{item}</option>)}</select></label><button className="button primary" disabled={!titleId.trim() || busy} onClick={() => void load()}>{t('loadContent')}</button><button className="button secondary" disabled={!titleId.trim() || busy || index?.scanning} onClick={() => void load({ refresh: true })}>{t('recheckConsole')}</button></div>{error && <p className="inline-error">{error}</p>}{notice && <p className="connection-message success">{notice}</p>}</section>}
        {embedded && error && <p className="inline-error">{error}</p>}{embedded && notice && <p className="connection-message success">{notice}</p>}
        {busy && !manifest && <div className="empty-table">{t('loadingContent')}</div>}
 -      {manifest && <div className={embedded ? 'inline-content-panels' : 'stacked-panels'}><ContentRows title={t('availableDlc')} items={manifest.dlcs || []} drives={drives} busy={busy} onQueue={item => void queue(item)} onDelete={item => void deleteItem(item)} onMove={(item, target) => void moveItem(item, target)} /><ContentRows title={t('titleUpdates')} items={tus} drives={drives} busy={busy} onQueue={item => void queue(item)} onToggle={item => void toggle(item)} onDelete={item => void deleteItem(item)} onMove={(item, target) => void moveItem(item, target)} /></div>}
@@ -3652,7 +3704,7 @@ index 0313e66..69d1c5a 100644
  
  function errorText(error: unknown): string { return error instanceof Error ? error.message : 'Unknown error' }
 diff --git a/src/settings-tools.tsx b/src/settings-tools.tsx
-index 31d9f15..383fce5 100644
+index 31d9f15..95e7a3e 100644
 --- a/src/settings-tools.tsx
 +++ b/src/settings-tools.tsx
 @@ -1,6 +1,7 @@
@@ -3840,8 +3892,8 @@ index 31d9f15..383fce5 100644
 +    </section>
 +    <section className="settings-panel catalog-sources-panel">
 +      <div className="section-heading"><div><span className="eyebrow">SOURCES</span><h2>{t('catalogSourcesTitle')}</h2></div></div>
-+      <label className="check-field"><input type="checkbox" checked={dlxbEnabled} disabled={dlxbBusy} onChange={event => void toggleDlxb(event.target.checked)} />{t('dlxbToggle')}</label>
 +      <p>{t('dlxbHint')}</p>
++      <div className="settings-grid"><label className="check-field"><input type="checkbox" checked={dlxbEnabled} disabled={dlxbBusy} onChange={event => void toggleDlxb(event.target.checked)} />{t('dlxbToggle')}</label></div>
 +    </section>
 +    <section className="settings-panel ia-credentials-panel">
 +      <div className="section-heading"><div><span className="eyebrow">SOURCES</span><h2>{t('iaTitle')}</h2></div></div>
@@ -3857,7 +3909,7 @@ index 31d9f15..383fce5 100644
        <div className="section-heading"><div><span className="eyebrow">XBOX FTP</span><h2>{t('ftpCredentialTest')}</h2></div></div>
        <p>{t('ftpCredentialTestHint')}</p>
 diff --git a/src/styles.css b/src/styles.css
-index f9c8041..b34f0d6 100644
+index f9c8041..bf739ab 100644
 --- a/src/styles.css
 +++ b/src/styles.css
 @@ -28,7 +28,7 @@ button,input,select{color:inherit}
@@ -3869,8 +3921,9 @@ index f9c8041..b34f0d6 100644
  .save-copy-controls{display:grid;grid-template-columns:minmax(150px,1fr) auto auto;align-items:end;gap:12px;padding:14px 20px;border-top:1px solid #29393d}.check-field{display:flex;align-items:center;gap:7px;min-height:40px;color:var(--muted);font-size:10px;line-height:1.4}.check-field input{accent-color:var(--lime)}
  @media(max-width:1050px){.catalog-layout{grid-template-columns:minmax(0,1fr)}.activity-panel{display:grid;grid-template-columns:minmax(0,1fr) 220px}.activity-panel .info-block{border-top:0;border-left:1px solid var(--line)}.view-all{grid-column:1/-1}}
  @media(max-width:700px){.app-shell{display:block}.rail{position:sticky;inset:auto;top:0;width:auto;height:auto;z-index:5;min-height:0;padding:10px 15px;display:flex;flex-direction:row;align-items:center;justify-content:space-between;border-right:0;border-bottom:1px solid var(--line)}.main-content{min-height:0;margin-left:0}.brand-symbol{font-size:28px;width:28px}.brand-copy strong{font-size:17px}.brand-copy small{font-size:7px}.rail-rule,.rail-bottom{display:none}.rail nav{display:flex;gap:2px}.nav-item{font-size:0;gap:0;padding:10px}.nav-glyph{font-size:19px}.nav-count{font-size:9px;margin-left:3px}.topbar{height:44px;padding:0 20px}.language-control{margin-right:0}.language-control span,.server-label{display:none}.page-content{padding:31px 20px 40px}.page-intro{margin-bottom:27px}.page-intro h1{font-size:39px}.catalog-panel{min-height:490px}.section-heading{padding:19px 16px}.tab-row{padding:0 12px;gap:13px}.platform-row{padding:15px 16px 0}.search-row{padding:17px 16px 12px}.catalog-results{padding:0 16px 18px}.game-row{gap:8px}.game-index{width:23px}.game-action{font-size:0;opacity:1}.game-action span{font-size:17px}.activity-panel{display:block}.activity-panel .info-block{border-left:0;border-top:1px solid var(--line)}.settings-form{display:grid;padding:0 16px}.settings-panel>p{margin:18px 16px}.settings-note{margin:24px 16px 0}.server-alert{margin:15px 20px 0}}
-@@ -83,3 +83,4 @@ button,input,select{color:inherit}
+@@ -83,3 +83,5 @@ button,input,select{color:inherit}
  .catalog-cover{display:grid;place-items:center;flex:none;width:32px;height:42px;border:1px solid #40524b;background:#15231f;color:var(--lime);font:15px Impact,sans-serif;overflow:hidden}.catalog-cover img{width:100%;height:100%;object-fit:cover;display:block}.game-row{min-height:67px}
  .queue-disc-details{padding:12px;margin:12px 0;border:1px solid var(--line);background:#152321}.queue-disc-details>div{display:flex;flex-wrap:wrap;gap:8px 18px;margin-top:9px;color:var(--muted);font:11px Consolas,monospace}.queue-disc-details strong{color:var(--text)}
  .inline-content{grid-column:1/-1;padding:10px 16px 16px;background:#111d1c;border-bottom:1px solid var(--line)}.inline-content-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 0 12px}.inline-content-head>div{display:grid;gap:4px}.inline-content-head strong{font-size:12px}.inline-content-panels{display:grid;gap:12px}.inline-content .content-row{padding:10px 12px}.inline-content .section-heading{padding:12px}
 +.library-root strong{display:flex;align-items:center;min-height:38px;font-family:Consolas,monospace;font-size:12px;font-weight:400;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
++.game-name-field{position:relative}.game-suggestions{position:absolute;top:100%;left:0;min-width:max(100%,340px);z-index:20;margin:2px 0 0;padding:4px 0;list-style:none;background:#0f191c;border:1px solid #425254;border-radius:3px;box-shadow:0 8px 24px rgba(0,0,0,.45);max-height:320px;overflow:auto}.game-suggestions li{display:grid;gap:2px;padding:8px 10px;cursor:pointer}.game-suggestions li.active{background:#1e302a}.game-suggestions strong{font-size:12px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.game-suggestions small{font-family:Consolas,monospace;font-size:10px;color:var(--muted)}

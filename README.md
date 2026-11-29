@@ -366,6 +366,21 @@ console once and saves it.
 
 ---
 
+### 19. Game name suggestions on the DLC and updates page
+
+The DLC and updates page needed a title ID; typing "minecraft" into the game
+name box did nothing. The box now suggests games from the console's Aurora
+library as you type (any part of the name, or the start of a title ID), and
+picking one fills in the title ID and drive and loads the panel. Arrow keys
+and Enter work. The list comes from the server's shared copy of Aurora's
+database, so it costs no FTP.
+
+Also fixes the Catalog sources checkbox sitting flush against the panel edge.
+
+→ `webui-console.patch`
+
+---
+
 ## Install
 
 ```sh
