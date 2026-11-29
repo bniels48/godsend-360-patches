@@ -538,11 +538,61 @@ index 9144575..c5a65e1 100644
  	torrentSvc := &torrent.Service{
  		App:                a,
  		DarwinCandidatesFn: darwinAria2cExtraCandidates,
+diff --git a/src/server/models/content.go b/src/server/models/content.go
+index 2d0d279..c2cc72d 100644
+--- a/src/server/models/content.go
++++ b/src/server/models/content.go
+@@ -3,29 +3,30 @@ package models
+ 
+ // ContentItem represents a single downloadable content package (DLC or TU).
+ type ContentItem struct {
+-	TitleID       string `json:"title_id"`
+-	ContentType   string `json:"content_type"`   // e.g. "00000002" (DLC), "000B0000" (TU)
+-	DisplayName   string `json:"display_name"`
+-	FileName      string `json:"file_name"`
+-	Size          int64  `json:"size,omitempty"`
+-	Version       int    `json:"version,omitempty"` // TU version number
+-	Source        string `json:"source"`            // "ia", "minerva", "xbox_cdn", "local"
+-	SourceURL     string `json:"source_url,omitempty"`
+-	Installed     bool   `json:"installed"`
+-	Active        bool   `json:"active"`            // for TUs: currently active
+-	OfferID       string `json:"offer_id,omitempty"`
++	TitleID     string `json:"title_id"`
++	ContentType string `json:"content_type"` // e.g. "00000002" (DLC), "000B0000" (TU)
++	DisplayName string `json:"display_name"`
++	Description string `json:"description,omitempty"` // from the package header, when known
++	FileName    string `json:"file_name"`
++	Size        int64  `json:"size,omitempty"`
++	Version     int    `json:"version,omitempty"` // TU version number
++	Source      string `json:"source"`            // "ia", "minerva", "xbox_cdn", "local"
++	SourceURL   string `json:"source_url,omitempty"`
++	Installed   bool   `json:"installed"`
++	Active      bool   `json:"active"` // for TUs: currently active
++	OfferID     string `json:"offer_id,omitempty"`
+ 	// Drive is the Xbox drive where an installed item lives (e.g. "Usb0").
+ 	// Empty for catalog candidates. Lets the renderer build the correct FTP
+ 	// path for delete / move when the default drive differs from where the
+ 	// scan actually found the file.
+-	Drive         string `json:"drive,omitempty"`
++	Drive string `json:"drive,omitempty"`
+ }
+ 
+ // ContentManifest is what gets returned by discovery endpoints.
+ type ContentManifest struct {
+-	TitleID   string        `json:"title_id"`
+-	GameName  string        `json:"game_name"`
+-	DLCs      []ContentItem `json:"dlcs"`
++	TitleID      string        `json:"title_id"`
++	GameName     string        `json:"game_name"`
++	DLCs         []ContentItem `json:"dlcs"`
+ 	TitleUpdates []ContentItem `json:"title_updates"`
+ }
+ 
 diff --git a/src/server/services/content/content.go b/src/server/services/content/content.go
-index d295cf1..4dff6f0 100644
+index d295cf1..853c8d0 100644
 --- a/src/server/services/content/content.go
 +++ b/src/server/services/content/content.go
-@@ -8,6 +8,7 @@ import (
+@@ -8,12 +8,15 @@ import (
  	"fmt"
  	"io"
  	"math"
@@ -550,7 +600,15 @@ index d295cf1..4dff6f0 100644
  	"net/http"
  	"os"
  	"path/filepath"
-@@ -45,9 +46,14 @@ type contentMarker struct {
+ 	"strconv"
+ 	"strings"
++	"sync"
+ 	"time"
++	"unicode/utf16"
+ 
+ 	"godsend/app"
+ 	"godsend/infrastructure/ftp"
+@@ -45,9 +48,14 @@ type contentMarker struct {
  
  const godsendMarkerName = ".godsend.json"
  
@@ -566,16 +624,104 @@ index d295cf1..4dff6f0 100644
  	if err != nil {
  		return nil, err
  	}
-@@ -57,7 +63,7 @@ func (s *Service) ftpReadFile(conn *goftp.ServerConn, path string) ([]byte, erro
+@@ -55,21 +63,92 @@ func (s *Service) ftpReadFile(conn *goftp.ServerConn, path string) ([]byte, erro
+ 	return io.ReadAll(r)
+ }
  
- // ftpReadHeader downloads only the first 1 KB of a remote file via FTP.
+-// ftpReadHeader downloads only the first 1 KB of a remote file via FTP.
++// ftpReadHeader downloads the start of a remote package: enough for the
++// content type, title ID, and the English display name and description.
++// It used to read 1 KB, which stops just short of the display name at 0x411.
  func (s *Service) ftpReadHeader(conn *goftp.ServerConn, path string) ([]byte, error) {
 -	r, err := conn.Retr(path)
 +	r, err := ftp.RetrExisting(conn, path)
  	if err != nil {
  		return nil, err
  	}
-@@ -107,7 +113,16 @@ func (s *Service) writeContentMarker(conn *goftp.ServerConn, basePath string, it
+ 	defer r.Close()
+-	buf := make([]byte, 1024)
+-	n, _ := r.Read(buf)
++	buf := make([]byte, packageTextEnd)
++	n, _ := io.ReadFull(r, buf)
+ 	if n < 0x368 {
+ 		return nil, fmt.Errorf("header too short")
+ 	}
+ 	return buf[:n], nil
+ }
+ 
++// Offsets of the first-locale (English) strings in a LIVE/PIRS/CON header.
++// Each locale slot is 0x80 bytes of big-endian UTF-16.
++const (
++	packageNameOffset        = 0x411
++	packageDescriptionOffset = 0xD11
++	packageTextSlot          = 0x80
++	packageTextEnd           = packageDescriptionOffset + packageTextSlot
++)
++
++// parsePackageText returns the English display name and description stored
++// in a package header, which is what the console's own storage screen shows.
++// Missing or unreadable text comes back empty.
++func parsePackageText(h []byte) (name, description string) {
++	if title, _ := parseXboxHeaderBytes(h); title == "" {
++		return "", ""
++	}
++	return utf16BEField(h, packageNameOffset), utf16BEField(h, packageDescriptionOffset)
++}
++
++func utf16BEField(h []byte, offset int) string {
++	if len(h) < offset+packageTextSlot {
++		return ""
++	}
++	units := make([]uint16, 0, packageTextSlot/2)
++	for i := offset; i+1 < offset+packageTextSlot; i += 2 {
++		u := binary.BigEndian.Uint16(h[i : i+2])
++		if u == 0 {
++			break
++		}
++		units = append(units, u)
++	}
++	text := strings.TrimSpace(string(utf16.Decode(units)))
++	// Drop control characters so a malformed header cannot inject layout.
++	return strings.Map(func(r rune) rune {
++		if r < 0x20 || r == 0x7f {
++			return -1
++		}
++		return r
++	}, text)
++}
++
++// packageTextCache remembers names already read, keyed by path and size, so a
++// rescan does not fetch every header again. A replaced file has a new size.
++var packageTextCache sync.Map // map[string][2]string
++
++// packageText reads a remote package's display name and description. Small
++// packages are read whole rather than cut off after the header, so no
++// transfer is aborted midway - Aurora's FTP server is touchy about that.
++func (s *Service) packageText(conn *goftp.ServerConn, path string, size int64) (string, string) {
++	key := fmt.Sprintf("%s|%d", strings.ToLower(path), size)
++	if v, ok := packageTextCache.Load(key); ok {
++		pair := v.([2]string)
++		return pair[0], pair[1]
++	}
++	var h []byte
++	var err error
++	if size > 0 && size <= 512<<10 {
++		h, err = s.ftpReadFile(conn, path)
++	} else {
++		h, err = s.ftpReadHeader(conn, path)
++	}
++	if err != nil {
++		return "", ""
++	}
++	name, description := parsePackageText(h)
++	packageTextCache.Store(key, [2]string{name, description})
++	return name, description
++}
++
+ // writeContentMarker creates or updates the .godsend.json marker in the
+ // Xbox content directory so ScanInstalledContent can recover rich metadata.
+ func (s *Service) writeContentMarker(conn *goftp.ServerConn, basePath string, item models.ContentItem) error {
+@@ -107,7 +186,16 @@ func (s *Service) writeContentMarker(conn *goftp.ServerConn, basePath string, it
  	if err != nil {
  		return err
  	}
@@ -593,7 +739,7 @@ index d295cf1..4dff6f0 100644
  }
  
  // ContentTypeNames maps Xbox content type hex to human-readable names.
-@@ -121,7 +136,7 @@ var ContentTypeNames = map[string]string{
+@@ -121,7 +209,7 @@ var ContentTypeNames = map[string]string{
  	"00000010": "XNA Game",
  	"00001000": "XBLA Title",
  	"00002000": "XNA / XBLIG",
@@ -602,7 +748,7 @@ index d295cf1..4dff6f0 100644
  	"00009000": "DLC / Add-on",
  	"000B0000": "Title Update",
  	"00040000": "System Update",
-@@ -151,6 +166,22 @@ func parseXboxHeaderBytes(h []byte) (string, string) {
+@@ -151,6 +239,22 @@ func parseXboxHeaderBytes(h []byte) (string, string) {
  	return titleID, ct
  }
  
@@ -625,7 +771,7 @@ index d295cf1..4dff6f0 100644
  func joinFtpPath(parts ...string) string {
  	return strings.Join(parts, "/")
  }
-@@ -295,7 +326,7 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
+@@ -295,7 +399,7 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
  		// read file header when the folder name is an unknown / non-DLC/TU type.
  		s.App.Logf("CONTENT SCAN: determining true CT for folder %s (ct=%s)", e.Name, ct)
  		trueCT := ct
@@ -634,7 +780,7 @@ index d295cf1..4dff6f0 100644
  			headerPath := joinFtpPath(base, e.Name, item.FileName)
  			if h, err := s.ftpReadHeader(conn, headerPath); err == nil {
  				_, headerCT := parseXboxHeaderBytes(h)
-@@ -315,7 +346,7 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
+@@ -315,7 +419,7 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
  			s.App.Logf("CONTENT SCAN: using folder name as CT: %s", trueCT)
  		}
  
@@ -643,7 +789,7 @@ index d295cf1..4dff6f0 100644
  			// One row per TU file in the folder so the user can independently
  			// activate / deactivate each one. A file ending in `.disabled` is
  			// treated as installed-but-inactive - Aurora and the Xbox loader
-@@ -332,6 +363,14 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
+@@ -332,6 +436,14 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
  					strings.HasPrefix(strings.ToLower(sf.Name), ".godsend") {
  					continue
  				}
@@ -658,7 +804,7 @@ index d295cf1..4dff6f0 100644
  				bare := strings.TrimSuffix(sf.Name, ".disabled")
  				active := !strings.HasSuffix(strings.ToLower(sf.Name), ".disabled")
  				display, _ := tuMetaFromFiles([]*goftp.Entry{{Name: bare, Type: goftp.EntryTypeFile, Size: sf.Size}})
-@@ -376,6 +415,14 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
+@@ -376,6 +488,14 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
  					strings.HasPrefix(strings.ToLower(sf.Name), ".godsend") {
  					continue
  				}
@@ -673,7 +819,21 @@ index d295cf1..4dff6f0 100644
  				dlcItem := models.ContentItem{
  					TitleID:     strings.ToUpper(titleID),
  					ContentType: trueCT,
-@@ -445,6 +492,41 @@ func (s *Service) SetTUActive(xboxIP, drive, titleID, contentType, fileName stri
+@@ -386,6 +506,13 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
+ 					Drive:       driveClean,
+ 					DisplayName: sf.Name,
+ 				}
++				// The package's own header names it the way the console's
++				// storage screen does. Without this, content installed by the
++				// console or Aurora showed up as a raw 32-character filename.
++				if name, description := s.packageText(conn, joinFtpPath(base, e.Name, sf.Name), int64(sf.Size)); name != "" {
++					dlcItem.DisplayName = name
++					dlcItem.Description = description
++				}
+ 				// Per-file marker enrichment so each bundled DLC keeps its
+ 				// own display name / source / source-url. Without this, the
+ 				// previous code reused fileNames[0]'s marker data for every
+@@ -445,6 +572,41 @@ func (s *Service) SetTUActive(xboxIP, drive, titleID, contentType, fileName stri
  // setTUActiveWithConn is the core of SetTUActive on an already-held FTP
  // session. The upload paths use it directly: they already own the console's
  // per-IP connection slot, and ConnectWithRetry would deadlock on it.
@@ -715,7 +875,7 @@ index d295cf1..4dff6f0 100644
  func (s *Service) setTUActiveWithConn(conn *goftp.ServerConn, drive, titleID, contentType, fileName string, setActive bool) error {
  	driveClean := strings.TrimSuffix(drive, ":")
  	folder := fmt.Sprintf("/%s/Content/0000000000000000/%s/%s",
-@@ -563,16 +645,40 @@ func (s *Service) DiscoverDLC(titleID, gameName string, xboxIP, drive string) (*
+@@ -563,16 +725,40 @@ func (s *Service) DiscoverDLC(titleID, gameName string, xboxIP, drive string) (*
  		TitleUpdates: []models.ContentItem{},
  	}
  
@@ -760,7 +920,7 @@ index d295cf1..4dff6f0 100644
  
  	// Search IA + Minerva for DLC only (no XboxUnity).
  	s.App.Logf("CONTENT DISCOVER: starting Minerva scan for %s", gameName)
-@@ -636,10 +742,14 @@ func (s *Service) DiscoverTitleUpdates(titleID string) []models.ContentItem {
+@@ -636,10 +822,14 @@ func (s *Service) DiscoverTitleUpdates(titleID string) []models.ContentItem {
  // Source helpers
  // ============================================================
  
@@ -778,7 +938,7 @@ index d295cf1..4dff6f0 100644
  }
  
  func (s *Service) containsTU(list []models.ContentItem, candidate models.ContentItem) bool {
-@@ -953,7 +1063,7 @@ func (s *Service) discoverFromXboxUnity(titleID string) []models.ContentItem {
+@@ -953,7 +1143,7 @@ func (s *Service) discoverFromXboxUnity(titleID string) []models.ContentItem {
  			size *= 1024 // Size is in KB
  			items = append(items, models.ContentItem{
  				TitleID:     strings.ToUpper(titleID),
@@ -787,7 +947,7 @@ index d295cf1..4dff6f0 100644
  				DisplayName: fmt.Sprintf("Title Update v%s", u.Version),
  				FileName:    fmt.Sprintf("%s_TU%s_%s.bin", strings.ToUpper(titleID), u.Version, media.MediaID),
  				Source:      "xboxunity",
-@@ -995,7 +1105,7 @@ func (s *Service) matchesGameName(candidateNameLower, searchNameLower, titleID s
+@@ -995,7 +1185,7 @@ func (s *Service) matchesGameName(candidateNameLower, searchNameLower, titleID s
  func guessContentTypeFromName(name string) string {
  	lower := strings.ToLower(name)
  	if isTitleUpdateEntry(name) {
@@ -796,7 +956,7 @@ index d295cf1..4dff6f0 100644
  	}
  	if strings.Contains(lower, "(xbla)") || strings.Contains(lower, "arcade") {
  		return "00001000"
-@@ -1011,6 +1121,11 @@ func guessContentTypeFromName(name string) string {
+@@ -1011,6 +1201,11 @@ func guessContentTypeFromName(name string) string {
  
  // QueueContentDownload prepares a content file for download & FTP.
  func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn *models.XboxConnection) error {
@@ -808,7 +968,7 @@ index d295cf1..4dff6f0 100644
  	queueKey := req.GameName + " - " + req.DisplayName
  	safeName := helpers.SanitizeFilename(req.GameName + "_" + req.DisplayName)
  	gameDir := filepath.Join(s.App.ToolsDir, "Ready", safeName)
-@@ -1043,19 +1158,36 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
+@@ -1043,19 +1238,36 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
  		}
  		localPath := filepath.Join(gameDir, fileName)
  		s.App.LogStatus(queueKey, "Processing", fmt.Sprintf("Downloading %s…", fileName))
@@ -849,7 +1009,7 @@ index d295cf1..4dff6f0 100644
  			}
  			defer s.FTP.QuitConn(fc)
  			ftp.MkdirAll(fc, base)
-@@ -1072,9 +1204,16 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
+@@ -1072,9 +1284,16 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
  				Size:        info.Size(),
  			})
  			var xfer int64
@@ -869,7 +1029,7 @@ index d295cf1..4dff6f0 100644
  			}
  			os.RemoveAll(gameDir)
  			// A fresh TU must leave exactly one active file: disable every
-@@ -1089,7 +1228,7 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
+@@ -1089,7 +1308,7 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
  			}
  			s.App.LogFTPComplete(queueKey, req.TitleID, xboxConn.IP)
  		} else {
@@ -878,7 +1038,7 @@ index d295cf1..4dff6f0 100644
  			s.updateContentINI(gameDir, req.GameName, req.TitleID, fileName, relPath)
  			s.App.LogStatus(queueKey, "Ready", "Ready to Install")
  		}
-@@ -1233,22 +1372,54 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
+@@ -1233,22 +1452,54 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
  	return nil
  }
  
@@ -976,10 +1136,10 @@ index 0000000..f58bbbe
 +}
 diff --git a/src/server/services/content/content_tu_test.go b/src/server/services/content/content_tu_test.go
 new file mode 100644
-index 0000000..ac1b4d2
+index 0000000..ada8a7f
 --- /dev/null
 +++ b/src/server/services/content/content_tu_test.go
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,124 @@
 +package content
 +
 +import (
@@ -1068,6 +1228,40 @@ index 0000000..ac1b4d2
 +	}
 +	if got := packageContentType(filepath.Join(t.TempDir(), "missing")); got != "" {
 +		t.Errorf("missing file read as %q, want empty", got)
++	}
++}
++
++func putUTF16BE(h []byte, offset int, text string) {
++	for i, r := range text {
++		binary.BigEndian.PutUint16(h[offset+i*2:], uint16(r))
++	}
++}
++
++// Console-installed DLC has no GODsend marker, so the header is the only
++// source of a readable name. Without it the UI showed 32-character filenames.
++func TestParsePackageText(t *testing.T) {
++	h := make([]byte, packageTextEnd)
++	copy(h, "PIRS")
++	binary.BigEndian.PutUint32(h[0x344:], 0x00000002)
++	binary.BigEndian.PutUint32(h[0x360:], 0x584111F7)
++	putUTF16BE(h, packageNameOffset, "Festive Skin Pack")
++	putUTF16BE(h, packageDescriptionOffset, "Seasonal skins\tfor every player")
++
++	name, description := parsePackageText(h)
++	if name != "Festive Skin Pack" {
++		t.Errorf("name = %q", name)
++	}
++	if description != "Seasonal skinsfor every player" {
++		t.Errorf("description = %q (control characters should be dropped)", description)
++	}
++
++	if n, d := parsePackageText(h[:0x400]); n != "" || d != "" {
++		t.Errorf("a header cut short of the name should give nothing, got %q / %q", n, d)
++	}
++	notPackage := append([]byte(nil), h...)
++	copy(notPackage, "NOPE")
++	if n, _ := parsePackageText(notPackage); n != "" {
++		t.Errorf("non-package gave a name: %q", n)
 +	}
 +}
 diff --git a/src/server/services/pipeline/digital.go b/src/server/services/pipeline/digital.go

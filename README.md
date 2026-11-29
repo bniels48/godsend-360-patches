@@ -275,6 +275,18 @@ supported both; the console had no way to reach them.
 
 → `webui-console.patch`
 
+### 14. Installed content is listed by name, not by filename
+
+DLC and avatar items installed by the console or by Aurora have no GODsend
+marker, so the panel showed each one as its raw 32-character package filename.
+Every package header already carries the English display name and description
+the console's own storage screen uses (UTF-16 at `0x411` and `0xD11`). The
+scanner now reads them - whole files for small packages, so no transfer is cut
+off midway - and caches them by path and size so rescans do not repeat the
+work. The filename stays available as a tooltip.
+
+→ `godsend-upstream.patch` *·* `webui-console.patch`
+
 ---
 
 ## Install

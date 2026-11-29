@@ -2372,15 +2372,23 @@ index b489b1f..6741384 100644
            <div className="search-row"><label className="search-field"><span aria-hidden="true">⌕</span><input value={search} onChange={event => { setSearch(event.target.value); setLimit(80) }} placeholder={t('searchPlaceholder')} aria-label={t('searchGames')} /></label><span className="result-count">{t(filtered.length === 1 ? 'oneTitle' : 'manyTitles', { count: filtered.length })}</span></div>
            <div className="catalog-results">
 diff --git a/src/api.ts b/src/api.ts
-index 6a89686..54a8552 100644
+index 6a89686..236503a 100644
 --- a/src/api.ts
 +++ b/src/api.ts
-@@ -1,4 +1,4 @@
+@@ -1,11 +1,11 @@
 -export type Source = 'local' | 'minerva' | 'ia' | 'rom'
 +export type Source = 'local' | 'minerva' | 'ia' | 'rom' | 'dlxb'
  export type InstallType = 'god' | 'content' | 'xex'
  export type Job = { game: string; state: string; message: string; kind?: 'game' | 'ftp'; progress?: number; removeId?: number }
  export type ServerConfig = { default_drive?: string; custom_god_path?: string; custom_xex_path?: string }
+ export type BrowseResult = { games: string[]; loading?: { loaded: number; total: number } }
+ export type FtpEntry = { name: string; type: 'dir' | 'file'; size?: number }
+ export type FtpJob = { id: number; name: string; state: string; progress?: number; detail?: string; speed?: string; error?: string }
+-export type ContentItem = { title_id: string; content_type: string; display_name: string; file_name: string; size?: number; version?: number; source: string; source_url?: string; installed: boolean; active: boolean; drive?: string }
++export type ContentItem = { title_id: string; content_type: string; display_name: string; description?: string; file_name: string; size?: number; version?: number; source: string; source_url?: string; installed: boolean; active: boolean; drive?: string }
+ export type ContentManifest = { title_id: string; game_name?: string; dlcs?: ContentItem[]; title_updates?: ContentItem[] }
+ export type SaveProfile = { profile_id: string; profile_name: string; save_count?: number; last_modified?: string }
+ export type SaveEntry = { name: string; size: number }
 @@ -81,6 +81,19 @@ export async function getServerLogs(after = 0): Promise<ServerLog[]> {
  }
  export async function getArtworkSyncConfig(): Promise<ArtworkSyncConfig> { return (await request('/webui/artwork/config')).json() }
@@ -2799,7 +2807,7 @@ index 1e33419..60667e8 100644
    refreshLibrary: 'Carregar / atualizar biblioteca',
    syncLibraryArtwork: 'Sincronizar imagens da biblioteca',
 diff --git a/src/management.tsx b/src/management.tsx
-index 794d0c6..f947c93 100644
+index 794d0c6..3fc3e64 100644
 --- a/src/management.tsx
 +++ b/src/management.tsx
 @@ -1,17 +1,25 @@
@@ -2916,6 +2924,15 @@ index 794d0c6..f947c93 100644
        <section className="tool-panel library-list"><div className="library-list-head"><span>{t('game')}</span><span>{t('titleId')}</span><span>{t('drive')}</span><span>{t('move')}</span><span>{t('manage')}</span></div>
          {busy && games.length === 0 && <div className="empty-table">{t('loadingLibrary')}</div>}
          {!busy && !error && filtered.length === 0 && <div className="empty-table">{games.length ? t('noSearchMatches') : t('noAuroraGames')}</div>}
+@@ -222,7 +268,7 @@ function ContentRows({ items, title, drives, busy, onQueue, onToggle, onDelete,
+   return <section className="tool-panel content-panel"><div className="section-heading"><div><span className="eyebrow">CONTENT</span><h2>{title}</h2></div></div>{items.length === 0 ? <div className="empty-table">{t('noContent')}</div> : items.map(item => {
+     const key = `${item.content_type}-${item.file_name}-${item.source}`
+     const sourceDrive = item.drive?.replace(/:$/, '')
+-    return <div className="content-row" key={key}><div><strong>{item.display_name}</strong><small>{item.source}{item.version ? ` · v${item.version}` : ''}{item.size ? ` · ${bytes(item.size)}` : ''}{sourceDrive ? ` · ${sourceDrive}` : ''}</small></div><div className="content-actions">{item.installed && <span className="tag">{t('installed')}</span>}{item.active && <span className="tag ready-tag">{t('active')}</span>}{item.installed ? <>{onToggle && <button className="button secondary" disabled={busy} onClick={() => onToggle(item)}>{t(item.active ? 'deactivate' : 'activate')}</button>}<select aria-label={t('targetDriveFor', { name: item.display_name })} value={targetByItem[key] || ''} disabled={busy} onChange={event => setTargetByItem(current => ({ ...current, [key]: event.target.value }))}><option value="">{t('chooseDrive')}</option>{drives.filter(drive => drive.replace(/:$/, '').toLowerCase() !== sourceDrive?.toLowerCase()).map(drive => <option key={drive} value={drive}>{drive}</option>)}</select><button className="button secondary" disabled={busy || !targetByItem[key]} onClick={() => onMove(item, targetByItem[key])}>{t('move')}</button><button className="text-button destructive" disabled={busy} onClick={() => onDelete(item)}>{t('delete')}</button></> : <button className="button primary" disabled={busy} onClick={() => onQueue(item)}>{t('install')}</button>}</div></div>
++    return <div className="content-row" key={key}><div><strong title={item.file_name && item.file_name !== item.display_name ? item.file_name : undefined}>{item.display_name}</strong>{item.description && item.description !== item.display_name && <small>{item.description}</small>}<small>{item.source}{item.version ? ` · v${item.version}` : ''}{item.size ? ` · ${bytes(item.size)}` : ''}{sourceDrive ? ` · ${sourceDrive}` : ''}</small></div><div className="content-actions">{item.installed && <span className="tag">{t('installed')}</span>}{item.active && <span className="tag ready-tag">{t('active')}</span>}{item.installed ? <>{onToggle && <button className="button secondary" disabled={busy} onClick={() => onToggle(item)}>{t(item.active ? 'deactivate' : 'activate')}</button>}<select aria-label={t('targetDriveFor', { name: item.display_name })} value={targetByItem[key] || ''} disabled={busy} onChange={event => setTargetByItem(current => ({ ...current, [key]: event.target.value }))}><option value="">{t('chooseDrive')}</option>{drives.filter(drive => drive.replace(/:$/, '').toLowerCase() !== sourceDrive?.toLowerCase()).map(drive => <option key={drive} value={drive}>{drive}</option>)}</select><button className="button secondary" disabled={busy || !targetByItem[key]} onClick={() => onMove(item, targetByItem[key])}>{t('move')}</button><button className="text-button destructive" disabled={busy} onClick={() => onDelete(item)}>{t('delete')}</button></> : <button className="button primary" disabled={busy} onClick={() => onQueue(item)}>{t('install')}</button>}</div></div>
+   })}</section>
+ }
+ 
 @@ -230,19 +276,46 @@ export function ContentManager({ xboxIp, drive, initialTitleId = '', initialGame
    const { t } = useI18n(); const [titleId, setTitleId] = useState(initialTitleId); const [gameName, setGameName] = useState(initialGameName)
    const [manifest, setManifest] = useState<ContentManifest | null>(null); const [tus, setTus] = useState<ContentItem[]>([]); const [drives, setDrives] = useState<string[]>([]); const [error, setError] = useState(''); const [notice, setNotice] = useState(''); const [busy, setBusy] = useState(false)
