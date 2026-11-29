@@ -3142,10 +3142,10 @@ index 6a89686..b8f927f 100644
    return Array.isArray(data.title_updates) ? data.title_updates : []
 diff --git a/src/aurora-root.ts b/src/aurora-root.ts
 new file mode 100644
-index 0000000..6a30313
+index 0000000..b01f4ee
 --- /dev/null
 +++ b/src/aurora-root.ts
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,55 @@
 +// Single source of truth for the Aurora install root.
 +//
 +// The root appears in several places in the UI (library browsing, artwork
@@ -3185,21 +3185,24 @@ index 0000000..6a30313
 +}
 +
 +/**
-+ * Best known root: this browser first, then the server-side setting, then the
-+ * older artwork-sync config so an existing install is not demoted. Empty
++ * Best known root: the server-side setting made in Configuration, then the
++ * older artwork-sync config, then this browser's copy if the server is unreachable. Empty
 + * string when nothing anywhere knows it, so callers can still auto-discover.
 + */
 +export async function resolveAuroraRoot(): Promise<string> {
-+  const local = storedAuroraRoot()
-+  if (local) return local
 +  const [settings, artwork] = await Promise.all([
 +    getWebUISettings().catch(() => null),
 +    getArtworkSyncConfig().catch(() => null),
 +  ])
-+  return (settings && settings.aurora_root) || (artwork && artwork.aurora_root) || ''
++  const configured = (settings && settings.aurora_root) || (artwork && artwork.aurora_root) || ''
++  if (configured) {
++    try { localStorage.setItem(storageKey, configured) } catch { /* Storage may be disabled. */ }
++    return configured
++  }
++  return storedAuroraRoot()
 +}
 diff --git a/src/i18n.tsx b/src/i18n.tsx
-index 1e33419..c3b51bd 100644
+index 1e33419..aabd5b2 100644
 --- a/src/i18n.tsx
 +++ b/src/i18n.tsx
 @@ -10,7 +10,37 @@ const en = {
@@ -3276,9 +3279,11 @@ index 1e33419..c3b51bd 100644
    install: 'Install',
    activate: 'Activate',
    deactivate: 'Deactivate',
-@@ -199,6 +236,14 @@ const en = {
+@@ -198,7 +235,16 @@ const en = {
+   xboxLibraryTitle: 'Browse games installed on your Xbox.',
    xboxLibraryDescription: 'Read Aurora’s game database over FTP, inspect title metadata, and move a game to another drive.',
    auroraRoot: 'Aurora root path',
++  auroraRootFromSettings: 'Set in Configuration',
    loadingLibrary: 'Loading Aurora library…',
 +  libraryCached: 'Showing the server’s copy, read {age} ago.',
 +  libraryCachedBusy: 'Showing the server’s copy from {age} ago — the console is busy with a transfer.',
@@ -3291,7 +3296,7 @@ index 1e33419..c3b51bd 100644
    chooseLocalFolder: 'Choose local folder',
    refreshLibrary: 'Load / refresh library',
    syncLibraryArtwork: 'Sync artwork for library',
-@@ -346,7 +391,37 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -346,7 +392,37 @@ const ptBr: Record<keyof typeof en, string> = {
    brandDescriptor: 'CONSOLE WEB',
    catalog: 'Catálogo',
    queue: 'Fila',
@@ -3330,7 +3335,7 @@ index 1e33419..c3b51bd 100644
    server: 'SERVIDOR',
    serverConnected: 'GODsend conectado',
    noConnection: 'Sem conexão',
-@@ -419,7 +494,7 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -419,7 +495,7 @@ const ptBr: Record<keyof typeof en, string> = {
    destination: 'DESTINO',
    defaultDrive: 'Unidade padrão: {drive}',
    configureConsole: 'Configure o endereço do console para enviar jogos.',
@@ -3339,7 +3344,7 @@ index 1e33419..c3b51bd 100644
    processingFtp: 'PROCESSAMENTO / FTP',
    workInProgress: 'Trabalhos em andamento.',
    queueRefreshHint: 'A fila é atualizada a cada cinco segundos.',
-@@ -441,11 +516,15 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -441,11 +517,15 @@ const ptBr: Record<keyof typeof en, string> = {
    sourceMinerva: 'Minerva',
    sourceIa: 'Internet Archive',
    sourceRom: 'ROMs retrô',
@@ -3355,7 +3360,7 @@ index 1e33419..c3b51bd 100644
    platformXbox360: 'Xbox 360',
    platformXbox: 'Xbox original',
    platformXbla: 'XBLA',
-@@ -500,6 +579,9 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -500,6 +580,9 @@ const ptBr: Record<keyof typeof en, string> = {
    titleUpdates: 'Atualizações de título',
    installed: 'Instalado',
    active: 'Ativo',
@@ -3365,9 +3370,11 @@ index 1e33419..c3b51bd 100644
    install: 'Instalar',
    activate: 'Ativar',
    deactivate: 'Desativar',
-@@ -535,6 +617,14 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -534,7 +617,16 @@ const ptBr: Record<keyof typeof en, string> = {
+   xboxLibraryTitle: 'Navegue pelos jogos instalados no Xbox.',
    xboxLibraryDescription: 'Leia o banco de jogos do Aurora por FTP, consulte os dados e mova jogos para outra unidade.',
    auroraRoot: 'Caminho raiz do Aurora',
++  auroraRootFromSettings: 'Definido em Configuração',
    loadingLibrary: 'Carregando biblioteca Aurora…',
 +  libraryCached: 'Exibindo a cópia do servidor, lida há {age}.',
 +  libraryCachedBusy: 'Exibindo a cópia do servidor de há {age} — o console está ocupado com uma transferência.',
@@ -3381,7 +3388,7 @@ index 1e33419..c3b51bd 100644
    refreshLibrary: 'Carregar / atualizar biblioteca',
    syncLibraryArtwork: 'Sincronizar imagens da biblioteca',
 diff --git a/src/management.tsx b/src/management.tsx
-index 794d0c6..a4193b9 100644
+index 794d0c6..24c0892 100644
 --- a/src/management.tsx
 +++ b/src/management.tsx
 @@ -1,17 +1,25 @@
@@ -3401,7 +3408,7 @@ index 794d0c6..a4193b9 100644
  } from './api'
  import { ArtworkDialog } from './artwork'
  import { useI18n } from './i18n'
-+import { DEFAULT_AURORA_ROOT, rememberAuroraRoot, resolveAuroraRoot, storedAuroraRoot } from './aurora-root'
++import { rememberAuroraRoot, resolveAuroraRoot, storedAuroraRoot } from './aurora-root'
  
  function errorText(error: unknown): string { return error instanceof Error ? error.message : 'Unknown error' }
 +// Coarse on purpose: the point is "is this current", not an exact duration.
@@ -3420,27 +3427,31 @@ index 794d0c6..a4193b9 100644
    const { t } = useI18n()
 -  const [root, setRoot] = useState(() => { try { return localStorage.getItem('godsend.auroraRoot') || '' } catch { return '' } })
 -  const [rootInput, setRootInput] = useState(root || '/Hdd1/Aurora')
++  // The Aurora folder is set in one place, Configuration. This page only reads it.
 +  const [root, setRoot] = useState(storedAuroraRoot)
-+  const [rootInput, setRootInput] = useState(root || DEFAULT_AURORA_ROOT)
    const [games, setGames] = useState<AuroraGame[]>([])
    const [drives, setDrives] = useState<string[]>([])
    const [search, setSearch] = useState('')
-@@ -71,20 +79,57 @@ export function XboxLibrary({ xboxIp, onOpenContent, onOpenSaves }: { xboxIp: st
+@@ -71,20 +79,62 @@ export function XboxLibrary({ xboxIp, onOpenContent, onOpenSaves }: { xboxIp: st
    const [artworkGame, setArtworkGame] = useState<AuroraGame | null>(null)
    const [syncingArtwork, setSyncingArtwork] = useState(false)
    const [expandedContentId, setExpandedContentId] = useState<number | null>(null)
 +  const [libraryAge, setLibraryAge] = useState<AuroraLibrary | null>(null)
  
 -  const load = useCallback(async (requestedRoot = rootInput) => {
-+  const load = useCallback(async (requestedRoot = rootInput, opts: { force?: boolean } = {}) => {
++  const load = useCallback(async (requestedRoot = root, opts: { force?: boolean } = {}) => {
      if (!xboxIp) return
      setBusy(true); setError(''); setNotice('')
      try {
        let selectedRoot = requestedRoot.trim()
-       if (!selectedRoot) selectedRoot = await discoverAuroraRoot(xboxIp)
+-      if (!selectedRoot) selectedRoot = await discoverAuroraRoot(xboxIp)
 -      const [library, availableDrives] = await Promise.all([loadAuroraLibrary(xboxIp, selectedRoot), getDrives(xboxIp)])
 -      setRoot(selectedRoot); setRootInput(selectedRoot); setGames(library); setDrives(availableDrives)
 -      try { localStorage.setItem('godsend.auroraRoot', selectedRoot) } catch { /* Storage may be disabled. */ }
++      // Nothing configured yet: find it on the console once and save it as
++      // the configured folder, so Configuration shows what was found.
++      const discovered = !selectedRoot
++      if (discovered) selectedRoot = await discoverAuroraRoot(xboxIp)
 +      // The drive list is a separate FTP call and contends with any running
 +      // transfer. It is decoration next to the library itself, so let it fail
 +      // quietly and keep whatever list we already had.
@@ -3469,31 +3480,34 @@ index 794d0c6..a4193b9 100644
 +        }
 +        if (queuedTotal) setNotice(t('indexRefreshQueued', { count: queuedTotal }))
 +      }
-+      setRoot(selectedRoot); setRootInput(selectedRoot); setGames(library.games)
++      setRoot(selectedRoot); setGames(library.games)
 +      if (availableDrives) setDrives(availableDrives)
 +      setLibraryAge(library.stale || library.source === 'cache' ? library : null)
-+      rememberAuroraRoot(selectedRoot)
++      if (discovered) rememberAuroraRoot(selectedRoot)
      } catch (cause) { setError(errorText(cause)) }
      finally { setBusy(false) }
-   }, [rootInput, xboxIp])
+-  }, [rootInput, xboxIp])
 -  useEffect(() => { if (xboxIp) void load(root || '') }, [xboxIp]) // Load when this page first opens or when the console changes.
++  }, [root, xboxIp])
 +  useEffect(() => {
 +    if (!xboxIp) return
 +    void (async () => {
-+      const start = root || await resolveAuroraRoot()
-+      if (start) setRootInput(start)
++      // The configured folder wins over this browser's copy, so a change made
++      // in Configuration anywhere is picked up here.
++      const start = await resolveAuroraRoot().catch(() => '') || root
++      if (start) setRoot(start)
 +      await load(start || '')
 +    })()
 +  }, [xboxIp]) // Load when this page first opens or when the console changes.
  
    const filtered = games.filter(game => (!favoritesOnly || game.isFavorite) && `${game.name} ${game.titleId} ${game.publisher}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())).sort((a, b) => sortBy === 'recent' ? (b.lastPlayed || '').localeCompare(a.lastPlayed || '') || a.name.localeCompare(b.name) : sortBy === 'played' ? b.timesPlayed - a.timesPlayed || a.name.localeCompare(b.name) : a.name.localeCompare(b.name))
    async function move(game: AuroraGame) {
-@@ -110,14 +155,15 @@ export function XboxLibrary({ xboxIp, onOpenContent, onOpenSaves }: { xboxIp: st
+@@ -110,14 +160,15 @@ export function XboxLibrary({ xboxIp, onOpenContent, onOpenSaves }: { xboxIp: st
    return <div className="page-content tool-page">
      <div className="page-intro"><span className="eyebrow">XBOX / AURORA</span><h1>{t('xboxLibraryTitle')}</h1><p>{t('xboxLibraryDescription')}</p></div>
      {!xboxIp ? <div className="empty-state panel-message"><p>{t('xboxRequired')}</p></div> : <>
 -      <section className="tool-panel library-controls"><label className="compact-field grow"><span>{t('auroraRoot')}</span><input value={rootInput} onChange={event => setRootInput(event.target.value)} placeholder="/Hdd1/Aurora" /></label><button className="button primary" disabled={busy} onClick={() => void load()}>{busy ? t('loadingLibrary') : t('refreshLibrary')}</button><button className="button secondary" disabled={busy || syncingArtwork || !games.length || !root} onClick={() => void syncAllArtwork()}>{syncingArtwork ? t('syncingArtwork') : t('syncLibraryArtwork')}</button><label className="search-field library-search"><span aria-hidden="true">⌕</span><input value={search} onChange={event => setSearch(event.target.value)} placeholder={t('searchGames')} aria-label={t('searchGames')} /></label><label className="compact-field library-sort"><span>{t('sortBy')}</span><select value={sortBy} onChange={event => setSortBy(event.target.value as 'name' | 'recent' | 'played')}><option value="name">{t('sortName')}</option><option value="recent">{t('sortRecent')}</option><option value="played">{t('sortMostPlayed')}</option></select></label><label className="check-field library-favorites"><input type="checkbox" checked={favoritesOnly} onChange={event => setFavoritesOnly(event.target.checked)} />{t('favoritesOnly')}</label><span className="result-count">{t('manyTitles', { count: filtered.length })}</span></section>
-+      <section className="tool-panel library-controls"><label className="compact-field grow"><span>{t('auroraRoot')}</span><input value={rootInput} onChange={event => setRootInput(event.target.value)} placeholder="/Hdd1/Aurora" /></label><button className="button primary" disabled={busy} onClick={() => void load()}>{busy ? t('loadingLibrary') : t('refreshLibrary')}</button><button className="button secondary" disabled={busy} onClick={() => void load(rootInput, { force: true })}>{t('recheckConsole')}</button><button className="button secondary" disabled={busy || syncingArtwork || !games.length || !root} onClick={() => void syncAllArtwork()}>{syncingArtwork ? t('syncingArtwork') : t('syncLibraryArtwork')}</button><label className="search-field library-search"><span aria-hidden="true">⌕</span><input value={search} onChange={event => setSearch(event.target.value)} placeholder={t('searchGames')} aria-label={t('searchGames')} /></label><label className="compact-field library-sort"><span>{t('sortBy')}</span><select value={sortBy} onChange={event => setSortBy(event.target.value as 'name' | 'recent' | 'played')}><option value="name">{t('sortName')}</option><option value="recent">{t('sortRecent')}</option><option value="played">{t('sortMostPlayed')}</option></select></label><label className="check-field library-favorites"><input type="checkbox" checked={favoritesOnly} onChange={event => setFavoritesOnly(event.target.checked)} />{t('favoritesOnly')}</label><span className="result-count">{t('manyTitles', { count: filtered.length })}</span></section>
++      <section className="tool-panel library-controls"><span className="compact-field grow library-root" title={t('auroraRootFromSettings')}><span>{t('auroraRoot')}</span><strong>{root || '—'}</strong></span><button className="button primary" disabled={busy} onClick={() => void load()}>{busy ? t('loadingLibrary') : t('refreshLibrary')}</button><button className="button secondary" disabled={busy} onClick={() => void load(root, { force: true })}>{t('recheckConsole')}</button><button className="button secondary" disabled={busy || syncingArtwork || !games.length || !root} onClick={() => void syncAllArtwork()}>{syncingArtwork ? t('syncingArtwork') : t('syncLibraryArtwork')}</button><label className="search-field library-search"><span aria-hidden="true">⌕</span><input value={search} onChange={event => setSearch(event.target.value)} placeholder={t('searchGames')} aria-label={t('searchGames')} /></label><label className="compact-field library-sort"><span>{t('sortBy')}</span><select value={sortBy} onChange={event => setSortBy(event.target.value as 'name' | 'recent' | 'played')}><option value="name">{t('sortName')}</option><option value="recent">{t('sortRecent')}</option><option value="played">{t('sortMostPlayed')}</option></select></label><label className="check-field library-favorites"><input type="checkbox" checked={favoritesOnly} onChange={event => setFavoritesOnly(event.target.checked)} />{t('favoritesOnly')}</label><span className="result-count">{t('manyTitles', { count: filtered.length })}</span></section>
        {error && <p className="inline-error">{error}</p>}{notice && <p className="connection-message success">{notice}</p>}
 +      {libraryAge && <p className="connection-message">{libraryAge.busy ? t('libraryCachedBusy', { age: relativeAge(libraryAge.ageSeconds) }) : t('libraryCached', { age: relativeAge(libraryAge.ageSeconds) })}</p>}
        <section className="tool-panel library-list"><div className="library-list-head"><span>{t('game')}</span><span>{t('titleId')}</span><span>{t('drive')}</span><span>{t('move')}</span><span>{t('manage')}</span></div>
@@ -3506,7 +3520,7 @@ index 794d0c6..a4193b9 100644
          </Fragment>)}
        </section>
        {artworkGame && <ArtworkDialog xboxIp={xboxIp} root={root} game={artworkGame} onClose={() => setArtworkGame(null)} />}
-@@ -216,36 +262,108 @@ export function FtpManager({ xboxIp }: { xboxIp: string }) {
+@@ -216,36 +267,108 @@ export function FtpManager({ xboxIp }: { xboxIp: string }) {
    </div>
  }
  
@@ -3843,7 +3857,7 @@ index 31d9f15..383fce5 100644
        <div className="section-heading"><div><span className="eyebrow">XBOX FTP</span><h2>{t('ftpCredentialTest')}</h2></div></div>
        <p>{t('ftpCredentialTestHint')}</p>
 diff --git a/src/styles.css b/src/styles.css
-index f9c8041..f05da16 100644
+index f9c8041..b34f0d6 100644
 --- a/src/styles.css
 +++ b/src/styles.css
 @@ -28,7 +28,7 @@ button,input,select{color:inherit}
@@ -3855,3 +3869,8 @@ index f9c8041..f05da16 100644
  .save-copy-controls{display:grid;grid-template-columns:minmax(150px,1fr) auto auto;align-items:end;gap:12px;padding:14px 20px;border-top:1px solid #29393d}.check-field{display:flex;align-items:center;gap:7px;min-height:40px;color:var(--muted);font-size:10px;line-height:1.4}.check-field input{accent-color:var(--lime)}
  @media(max-width:1050px){.catalog-layout{grid-template-columns:minmax(0,1fr)}.activity-panel{display:grid;grid-template-columns:minmax(0,1fr) 220px}.activity-panel .info-block{border-top:0;border-left:1px solid var(--line)}.view-all{grid-column:1/-1}}
  @media(max-width:700px){.app-shell{display:block}.rail{position:sticky;inset:auto;top:0;width:auto;height:auto;z-index:5;min-height:0;padding:10px 15px;display:flex;flex-direction:row;align-items:center;justify-content:space-between;border-right:0;border-bottom:1px solid var(--line)}.main-content{min-height:0;margin-left:0}.brand-symbol{font-size:28px;width:28px}.brand-copy strong{font-size:17px}.brand-copy small{font-size:7px}.rail-rule,.rail-bottom{display:none}.rail nav{display:flex;gap:2px}.nav-item{font-size:0;gap:0;padding:10px}.nav-glyph{font-size:19px}.nav-count{font-size:9px;margin-left:3px}.topbar{height:44px;padding:0 20px}.language-control{margin-right:0}.language-control span,.server-label{display:none}.page-content{padding:31px 20px 40px}.page-intro{margin-bottom:27px}.page-intro h1{font-size:39px}.catalog-panel{min-height:490px}.section-heading{padding:19px 16px}.tab-row{padding:0 12px;gap:13px}.platform-row{padding:15px 16px 0}.search-row{padding:17px 16px 12px}.catalog-results{padding:0 16px 18px}.game-row{gap:8px}.game-index{width:23px}.game-action{font-size:0;opacity:1}.game-action span{font-size:17px}.activity-panel{display:block}.activity-panel .info-block{border-left:0;border-top:1px solid var(--line)}.settings-form{display:grid;padding:0 16px}.settings-panel>p{margin:18px 16px}.settings-note{margin:24px 16px 0}.server-alert{margin:15px 20px 0}}
+@@ -83,3 +83,4 @@ button,input,select{color:inherit}
+ .catalog-cover{display:grid;place-items:center;flex:none;width:32px;height:42px;border:1px solid #40524b;background:#15231f;color:var(--lime);font:15px Impact,sans-serif;overflow:hidden}.catalog-cover img{width:100%;height:100%;object-fit:cover;display:block}.game-row{min-height:67px}
+ .queue-disc-details{padding:12px;margin:12px 0;border:1px solid var(--line);background:#152321}.queue-disc-details>div{display:flex;flex-wrap:wrap;gap:8px 18px;margin-top:9px;color:var(--muted);font:11px Consolas,monospace}.queue-disc-details strong{color:var(--text)}
+ .inline-content{grid-column:1/-1;padding:10px 16px 16px;background:#111d1c;border-bottom:1px solid var(--line)}.inline-content-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 0 12px}.inline-content-head>div{display:grid;gap:4px}.inline-content-head strong{font-size:12px}.inline-content-panels{display:grid;gap:12px}.inline-content .content-row{padding:10px 12px}.inline-content .section-heading{padding:12px}
++.library-root strong{display:flex;align-items:center;min-height:38px;font-family:Consolas,monospace;font-size:12px;font-weight:400;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

@@ -352,6 +352,20 @@ It is read only. Switching updates is still done in Aurora.
 
 ---
 
+### 18. One place to set the Aurora folder
+
+The Aurora install folder could be typed on the Xbox Library page as well as
+in Configuration, and each browser kept its own copy, so the two could
+disagree. The library box is gone: the page shows the folder read only, and
+Configuration is the one place to change it. Every page now reads the
+server's saved value first, so a change made in one browser reaches the
+others. If nothing is saved yet, the library still finds the folder on the
+console once and saves it.
+
+→ `webui-console.patch`
+
+---
+
 ## Install
 
 ```sh
