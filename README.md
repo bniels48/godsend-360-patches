@@ -381,6 +381,43 @@ Also fixes the Catalog sources checkbox sitting flush against the panel edge.
 
 ---
 
+### 20. Renew the PIA VPN from the Configuration page
+
+When the container runs its downloads through a Private Internet Access
+WireGuard tunnel, the key PIA issued can quietly expire and every download
+then times out (the kill switch correctly blocks everything rather than leak).
+Fixing it used to mean logging in to PIA and rebuilding `pia.conf` by hand.
+
+`vpn/godsend-vpn` is a small helper for the container that does it for you:
+it logs in to PIA, registers a fresh key with the server you pick, writes a new
+`/etc/wireguard/pia.conf` (kill switch included, old one kept as a timestamped
+backup), checks it parses, restarts the tunnel, and puts the old config back if
+the new one will not connect. The Configuration page has a **VPN** panel with
+username, password and server location. The username and last server are
+remembered; the password never is.
+
+How it is kept safe:
+- The web server never touches WireGuard. It talks to the helper over a Unix
+  socket (`/run/godsend-vpn.sock`) that only root and the `godsend` group can
+  open; the helper runs as root through a socket-activated systemd unit.
+- The login is the only step that needs the internet while the tunnel is down.
+  It runs as a throwaway system user (`piagen`) that is let past the kill switch
+  for those few seconds only; the exception is removed afterwards, even on error.
+- The password goes to PIA over HTTPS on curl's stdin. It is not put on a command
+  line, in a log, in the saved state or in the browser.
+- It refuses to restart the tunnel while a download or upload is running (the
+  page offers "Renew anyway").
+- The page talks to the server over plain HTTP like the rest of the web UI, so
+  use it on a network you trust.
+
+Install on the container, as root, from the `vpn` folder: `sh install.sh`.
+The panel stays hidden until the helper is installed. CLI: `godsend-vpn status`,
+`godsend-vpn regions`. Tests: `python3 -m unittest vpn/test_godsend_vpn.py`.
+
+→ `webui-console.patch` and the `vpn/` folder
+
+---
+
 ## Install
 
 ```sh

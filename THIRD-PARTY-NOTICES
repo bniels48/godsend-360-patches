@@ -3387,3 +3387,12 @@ FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+================================================================================
+vpn/ca.rsa.4096.crt
+================================================================================
+The Private Internet Access root certificate, copied unmodified from
+https://github.com/pia-foss/manual-connections (MIT licence, Copyright (c)
+Private Internet Access, Inc.). It is used only to verify the TLS certificate
+of PIA's WireGuard key-registration endpoint.

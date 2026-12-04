@@ -1666,6 +1666,260 @@ index 0000000..4bb2c69
 +		t.Errorf("environment value was overridden: %q", d.App.IACookieHeader)
 +	}
 +}
+diff --git a/integration/webui_vpn.go b/integration/webui_vpn.go
+new file mode 100644
+index 0000000..f1420a0
+--- /dev/null
++++ b/integration/webui_vpn.go
+@@ -0,0 +1,132 @@
++package http
++
++import (
++	"bufio"
++	"encoding/json"
++	"errors"
++	"net"
++	stdhttp "net/http"
++	"os"
++	"time"
++)
++
++// VPN settings panel.
++//
++// The web UI never touches WireGuard itself. It talks to godsend-vpn, a small
++// root-owned helper installed on the container, over a Unix socket that only
++// the godsend group can open. The helper logs in to Private Internet Access,
++// writes a fresh /etc/wireguard/pia.conf and restarts the tunnel. This file is
++// only the bridge: it forwards one JSON request and relays the answer.
++//
++// The PIA password passes through here exactly once, in memory. It is never
++// logged, stored or returned to the browser.
++
++const (
++	defaultVPNSocket = "/run/godsend-vpn.sock"
++	vpnInfoTimeout   = 40 * time.Second
++	vpnApplyTimeout  = 4 * time.Minute
++	vpnMaxLogLines   = 40
++)
++
++func vpnSocketPath() string {
++	if p := os.Getenv("GODSEND_VPN_SOCKET"); p != "" {
++		return p
++	}
++	return defaultVPNSocket
++}
++
++type vpnApplyRequest struct {
++	Username string `json:"username"`
++	Password string `json:"password"`
++	Region   string `json:"region"`
++	Force    bool   `json:"force"`
++}
++
++// vpnExchange sends one request line and returns the final "result" object
++// plus any progress lines that came before it.
++func vpnExchange(socket string, request map[string]any, timeout time.Duration) (map[string]any, []string, error) {
++	conn, err := net.DialTimeout("unix", socket, 3*time.Second)
++	if err != nil {
++		return nil, nil, err
++	}
++	defer conn.Close()
++	conn.SetDeadline(time.Now().Add(timeout))
++	line, err := json.Marshal(request)
++	if err != nil {
++		return nil, nil, err
++	}
++	if _, err := conn.Write(append(line, '\n')); err != nil {
++		return nil, nil, err
++	}
++	var logs []string
++	reader := bufio.NewReaderSize(conn, 1<<20)
++	for {
++		raw, err := reader.ReadBytes('\n')
++		if len(raw) > 0 {
++			var msg map[string]any
++			if json.Unmarshal(raw, &msg) == nil {
++				switch msg["type"] {
++				case "log":
++					if text, ok := msg["message"].(string); ok && len(logs) < vpnMaxLogLines {
++						logs = append(logs, text)
++					}
++				case "result":
++					return msg, logs, nil
++				}
++			}
++		}
++		if err != nil {
++			return nil, logs, err
++		}
++	}
++}
++
++func (d *Deps) handleWebUIVPN(w stdhttp.ResponseWriter, r *stdhttp.Request) {
++	w.Header().Set("Content-Type", "application/json")
++	w.Header().Set("Cache-Control", "no-store")
++	if r.Method != stdhttp.MethodGet {
++		jsonError(w, stdhttp.StatusMethodNotAllowed, "GET required")
++		return
++	}
++	result, _, err := vpnExchange(vpnSocketPath(), map[string]any{"cmd": "info"}, vpnInfoTimeout)
++	if err != nil || result == nil {
++		// Helper not installed (or not running): the panel hides itself.
++		json.NewEncoder(w).Encode(map[string]any{"installed": false})
++		return
++	}
++	delete(result, "type")
++	json.NewEncoder(w).Encode(result)
++}
++
++func (d *Deps) handleWebUIVPNApply(w stdhttp.ResponseWriter, r *stdhttp.Request) {
++	w.Header().Set("Content-Type", "application/json")
++	w.Header().Set("Cache-Control", "no-store")
++	if r.Method != stdhttp.MethodPost {
++		jsonError(w, stdhttp.StatusMethodNotAllowed, "POST required")
++		return
++	}
++	var req vpnApplyRequest
++	if err := json.NewDecoder(stdhttp.MaxBytesReader(w, r.Body, 8<<10)).Decode(&req); err != nil {
++		jsonError(w, stdhttp.StatusBadRequest, "invalid JSON body")
++		return
++	}
++	result, logs, err := vpnExchange(vpnSocketPath(), map[string]any{
++		"cmd":      "apply",
++		"username": req.Username,
++		"password": req.Password,
++		"region":   req.Region,
++		"force":    req.Force,
++	}, vpnApplyTimeout)
++	req.Password = ""
++	if err != nil || result == nil {
++		if errors.Is(err, os.ErrNotExist) {
++			jsonError(w, stdhttp.StatusServiceUnavailable, "The VPN helper is not installed on this server.")
++			return
++		}
++		jsonError(w, stdhttp.StatusBadGateway, "The VPN helper did not answer. Check the tunnel with: systemctl status wg-quick@pia")
++		return
++	}
++	delete(result, "type")
++	result["log"] = logs
++	json.NewEncoder(w).Encode(result)
++}
+diff --git a/integration/webui_vpn_test.go b/integration/webui_vpn_test.go
+new file mode 100644
+index 0000000..40d51f7
+--- /dev/null
++++ b/integration/webui_vpn_test.go
+@@ -0,0 +1,110 @@
++package http
++
++import (
++	"bufio"
++	"encoding/json"
++	"net"
++	stdhttp "net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++// fakeVPNHelper answers one connection per call with the given lines and
++// reports the request it received.
++func fakeVPNHelper(t *testing.T, reply []string) (string, chan map[string]any) {
++	t.Helper()
++	socket := filepath.Join(t.TempDir(), "vpn.sock")
++	listener, err := net.Listen("unix", socket)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { listener.Close() })
++	seen := make(chan map[string]any, 4)
++	go func() {
++		for {
++			conn, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			go func(c net.Conn) {
++				defer c.Close()
++				line, _ := bufio.NewReader(c).ReadBytes('\n')
++				var got map[string]any
++				json.Unmarshal(line, &got)
++				seen <- got
++				for _, l := range reply {
++					c.Write([]byte(l + "\n"))
++				}
++			}(conn)
++		}
++	}()
++	return socket, seen
++}
++
++func TestVPNInfoReportsNotInstalledWhenSocketMissing(t *testing.T) {
++	t.Setenv("GODSEND_VPN_SOCKET", filepath.Join(t.TempDir(), "missing.sock"))
++	rec := httptest.NewRecorder()
++	(&Deps{}).handleWebUIVPN(rec, httptest.NewRequest("GET", "/webui/vpn", nil))
++	if !strings.Contains(rec.Body.String(), `"installed":false`) {
++		t.Fatalf("body = %s", rec.Body.String())
++	}
++}
++
++func TestVPNInfoRelaysHelperAnswer(t *testing.T) {
++	socket, seen := fakeVPNHelper(t, []string{`{"type":"result","installed":true,"username":"p1","region":"ca_toronto","regions":[]}`})
++	t.Setenv("GODSEND_VPN_SOCKET", socket)
++	rec := httptest.NewRecorder()
++	(&Deps{}).handleWebUIVPN(rec, httptest.NewRequest("GET", "/webui/vpn", nil))
++	var body map[string]any
++	json.Unmarshal(rec.Body.Bytes(), &body)
++	if body["username"] != "p1" || body["type"] != nil {
++		t.Fatalf("body = %v", body)
++	}
++	if got := <-seen; got["cmd"] != "info" {
++		t.Fatalf("helper got %v", got)
++	}
++}
++
++func TestVPNApplyForwardsCredentialsAndCollectsLog(t *testing.T) {
++	socket, seen := fakeVPNHelper(t, []string{
++		`{"type":"log","message":"Checking your PIA login"}`,
++		`{"type":"result","ok":true,"region_name":"CA Toronto"}`,
++	})
++	t.Setenv("GODSEND_VPN_SOCKET", socket)
++	rec := httptest.NewRecorder()
++	req := httptest.NewRequest("POST", "/webui/vpn/apply", strings.NewReader(`{"username":"p1","password":"s3cret","region":"ca_toronto"}`))
++	(&Deps{}).handleWebUIVPNApply(rec, req)
++	var body map[string]any
++	json.Unmarshal(rec.Body.Bytes(), &body)
++	if body["ok"] != true || len(body["log"].([]any)) != 1 {
++		t.Fatalf("body = %v", body)
++	}
++	if strings.Contains(rec.Body.String(), "s3cret") {
++		t.Fatal("password was echoed back to the browser")
++	}
++	got := <-seen
++	if got["cmd"] != "apply" || got["password"] != "s3cret" || got["region"] != "ca_toronto" {
++		t.Fatalf("helper got %v", got)
++	}
++}
++
++func TestVPNApplyRejectsBadInputAndMissingHelper(t *testing.T) {
++	t.Setenv("GODSEND_VPN_SOCKET", filepath.Join(t.TempDir(), "missing.sock"))
++	rec := httptest.NewRecorder()
++	(&Deps{}).handleWebUIVPNApply(rec, httptest.NewRequest("GET", "/webui/vpn/apply", nil))
++	if rec.Code != stdhttp.StatusMethodNotAllowed {
++		t.Fatalf("GET code = %d", rec.Code)
++	}
++	rec = httptest.NewRecorder()
++	(&Deps{}).handleWebUIVPNApply(rec, httptest.NewRequest("POST", "/webui/vpn/apply", strings.NewReader("nope")))
++	if rec.Code != stdhttp.StatusBadRequest {
++		t.Fatalf("bad JSON code = %d", rec.Code)
++	}
++	rec = httptest.NewRecorder()
++	(&Deps{}).handleWebUIVPNApply(rec, httptest.NewRequest("POST", "/webui/vpn/apply", strings.NewReader(`{"username":"p1"}`)))
++	if rec.Code != stdhttp.StatusServiceUnavailable {
++		t.Fatalf("missing helper code = %d", rec.Code)
++	}
++}
 diff --git a/integration/webui_xbox_index.go b/integration/webui_xbox_index.go
 new file mode 100644
 index 0000000..5b6c7cd
@@ -2555,10 +2809,10 @@ index 0000000..e0a18f8
 +	}
 +}
 diff --git a/scripts/integrate.mjs b/scripts/integrate.mjs
-index 47d60ee..1bb3d72 100644
+index 47d60ee..3ed0c0e 100644
 --- a/scripts/integrate.mjs
 +++ b/scripts/integrate.mjs
-@@ -45,6 +45,14 @@ try {
+@@ -45,6 +45,16 @@ try {
      '\tmux.HandleFunc("/webui/import-iso", d.wrap(d.handleWebUIImportISO))\n',
      '\tmux.HandleFunc("/webui/queue/state", d.wrap(d.handleWebUIQueueState))\n',
      '\tmux.HandleFunc("/webui/queue/action", d.wrap(d.handleWebUIQueueAction))\n',
@@ -2570,19 +2824,21 @@ index 47d60ee..1bb3d72 100644
 +    '\tmux.HandleFunc("/webui/xbox/discover", d.wrap(d.handleWebUIXboxDiscover))\n',
 +    '\tmux.HandleFunc("/webui/retained", d.wrap(d.handleWebUIRetained))\n',
 +    '\tmux.HandleFunc("/webui/retry-upload", d.wrap(d.handleWebUIRetryUpload))\n',
++    '\tmux.HandleFunc("/webui/vpn", d.wrap(d.handleWebUIVPN))\n',
++    '\tmux.HandleFunc("/webui/vpn/apply", d.wrap(d.handleWebUIVPNApply))\n',
    ]
    const anchor = '\treturn mux\n'
    const corsMarker = '\t\twebCORS(w, r)\n'
-@@ -62,7 +70,7 @@ try {
+@@ -62,7 +72,7 @@ try {
    await cp(path.join(project, 'integration/serve_webui.go'), path.join(handlers, 'serve_webui.go'))
    await cp(path.join(project, 'integration/serve_webui_test.go'), path.join(handlers, 'serve_webui_test.go'))
    await cp(path.join(project, 'integration/app_webui_events.go'), path.join(upstream, 'src/server/app/webui_events.go'))
 -  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go']) {
-+  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go', 'webui_settings.go', 'webui_aurora_cache.go', 'webui_aurora_cache_test.go', 'webui_xbox_index.go', 'webui_xbox_index_test.go', 'webui_settings_test.go', 'webui_retry.go', 'webui_retry_test.go', 'webui_cleanup.go', 'webui_cleanup_test.go']) {
++  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go', 'webui_settings.go', 'webui_aurora_cache.go', 'webui_aurora_cache_test.go', 'webui_xbox_index.go', 'webui_xbox_index_test.go', 'webui_settings_test.go', 'webui_retry.go', 'webui_retry_test.go', 'webui_cleanup.go', 'webui_cleanup_test.go', 'webui_vpn.go', 'webui_vpn_test.go']) {
      await cp(path.join(project, 'integration', file), path.join(handlers, file))
    }
    await cp(path.join(project, 'aurora-scripts/ArchiveFallback'), path.join(upstream, 'aurora-scripts-archive-fallback'), { recursive: true, force: true })
-@@ -94,6 +102,27 @@ try {
+@@ -94,6 +104,27 @@ try {
      const preflight = `${corsMarker}\t\tif r.Method == stdhttp.MethodOptions {\n\t\t\tw.WriteHeader(stdhttp.StatusNoContent)\n\t\t\treturn\n\t\t}\n`
      await writeFile(middleware, middlewareSource.replace(corsAnchor, `${corsAnchor}${preflight}`))
    }
@@ -2800,7 +3056,7 @@ index b489b1f..78b7a23 100644
        {page === 'wishlist' && <Wishlist scheduler={scheduler} xboxIp={xboxIp} />}
  
 diff --git a/src/api.ts b/src/api.ts
-index 6a89686..b8f927f 100644
+index 6a89686..224b6a3 100644
 --- a/src/api.ts
 +++ b/src/api.ts
 @@ -1,11 +1,17 @@
@@ -3140,6 +3396,29 @@ index 6a89686..b8f927f 100644
  export async function getTitleUpdates(titleId: string): Promise<ContentItem[]> {
    const data = await (await request(query('/content/tu', { title_id: titleId }))).json()
    return Array.isArray(data.title_updates) ? data.title_updates : []
+@@ -571,3 +794,22 @@ export async function copySave(ip: string, drive: string, titleId: string, srcPr
+ export type IsoInfo = { titleId: string; mediaId: string; discNumber: number; discCount: number; isOriginalXbox: boolean; displayName: string }
+ export async function probeIso(isoPath: string): Promise<IsoInfo> { return jsonRequest('/tools/probe-iso', { isoPath }, 'POST', 120000) }
+ export async function convertIso(format: 'god' | 'xex', isoPath: string, outDir: string): Promise<{ displayName: string; outputDir: string }> { return jsonRequest(`/tools/iso2${format}`, { isoPath, outDir }, 'POST', 60 * 60 * 1000) }
++
++export type VPNRegion = { id: string; name: string; country: string; geo?: boolean }
++export type VPNStatus = { interface_up: boolean; connected: boolean; handshake_age?: number | null; endpoint?: string }
++export type VPNInfo = {
++  installed: boolean
++  username?: string
++  region?: string
++  active_region?: string
++  active_region_name?: string
++  applied_at?: string
++  status?: VPNStatus
++  busy?: boolean
++  regions?: VPNRegion[]
++}
++export type VPNApplyResult = { ok: boolean; error?: string; code?: string; region_name?: string; server?: string; log?: string[] }
++export async function getVPN(): Promise<VPNInfo> { return (await request('/webui/vpn', undefined, apiBaseUrl, 45000)).json() }
++export async function applyVPN(body: { username: string; password: string; region: string; force?: boolean }): Promise<VPNApplyResult> {
++  return jsonRequest('/webui/vpn/apply', body, 'POST', 270000)
++}
 diff --git a/src/aurora-root.ts b/src/aurora-root.ts
 new file mode 100644
 index 0000000..b01f4ee
@@ -3202,10 +3481,10 @@ index 0000000..b01f4ee
 +  return storedAuroraRoot()
 +}
 diff --git a/src/i18n.tsx b/src/i18n.tsx
-index 1e33419..220f85b 100644
+index 1e33419..3892e71 100644
 --- a/src/i18n.tsx
 +++ b/src/i18n.tsx
-@@ -10,7 +10,37 @@ const en = {
+@@ -10,7 +10,52 @@ const en = {
    brandDescriptor: 'WEB CONSOLE',
    catalog: 'Catalog',
    queue: 'Queue',
@@ -3231,6 +3510,21 @@ index 1e33419..220f85b 100644
 +  iaCleared: 'Internet Archive credentials cleared.',
 +  iaNothingToSave: 'Type a value first. Fields left empty keep what is already stored.',
 +  retryUpload: 'Retry upload',
++  vpnTitle: 'VPN (Private Internet Access)',
++  vpnHint: 'Makes a fresh WireGuard config and restarts the tunnel. Do this when downloads stop working. Your password is sent once to the server, used to log in to PIA, and never saved.',
++  vpnStatusUp: 'Tunnel connected · {server}',
++  vpnStatusDown: 'Tunnel is not connected',
++  vpnLastApplied: 'Last renewed: {when} · {region}',
++  vpnUsername: 'PIA username',
++  vpnPassword: 'PIA password',
++  vpnRegion: 'Server location',
++  vpnApply: 'Renew and restart VPN',
++  vpnApplying: 'Renewing…',
++  vpnBusy: 'A download or upload is running. Renewing now would interrupt it.',
++  vpnForce: 'Renew anyway',
++  vpnNeedAll: 'Enter your username, password and a server location.',
++  vpnDone: 'Done. The VPN is connected through {region}.',
++  vpnRegionsFailed: 'Could not load the server list. Check the tunnel and reload.',
 +  cleanupTitle: 'Finished uploads',
 +  cleanupHint: 'How long a finished upload stays in the job queue before it is removed, along with the files kept for Retry upload. -1 keeps it until you remove it yourself (kept files are still capped at 100 GB). 0 removes it as soon as the upload finishes, so Retry upload will not be available.',
 +  cleanupMinutes: 'Remove after (minutes)',
@@ -3244,7 +3538,7 @@ index 1e33419..220f85b 100644
    server: 'SERVER',
    serverConnected: 'GODsend connected',
    noConnection: 'Disconnected',
-@@ -83,7 +113,7 @@ const en = {
+@@ -83,7 +128,7 @@ const en = {
    destination: 'DESTINATION',
    defaultDrive: 'Default drive: {drive}',
    configureConsole: 'Set your console address to send games.',
@@ -3253,7 +3547,7 @@ index 1e33419..220f85b 100644
    processingFtp: 'PROCESSING / FTP',
    workInProgress: 'Work in progress.',
    queueRefreshHint: 'The queue refreshes every five seconds.',
-@@ -105,11 +135,15 @@ const en = {
+@@ -105,11 +150,15 @@ const en = {
    sourceMinerva: 'Minerva',
    sourceIa: 'Internet Archive',
    sourceRom: 'Retro ROMs',
@@ -3269,7 +3563,7 @@ index 1e33419..220f85b 100644
    platformXbox360: 'Xbox 360',
    platformXbox: 'Original Xbox',
    platformXbla: 'XBLA',
-@@ -164,6 +198,9 @@ const en = {
+@@ -164,6 +213,9 @@ const en = {
    titleUpdates: 'Title updates',
    installed: 'Installed',
    active: 'Active',
@@ -3279,7 +3573,7 @@ index 1e33419..220f85b 100644
    install: 'Install',
    activate: 'Activate',
    deactivate: 'Deactivate',
-@@ -198,7 +235,17 @@ const en = {
+@@ -198,7 +250,17 @@ const en = {
    xboxLibraryTitle: 'Browse games installed on your Xbox.',
    xboxLibraryDescription: 'Read Aurora’s game database over FTP, inspect title metadata, and move a game to another drive.',
    auroraRoot: 'Aurora root path',
@@ -3297,7 +3591,7 @@ index 1e33419..220f85b 100644
    chooseLocalFolder: 'Choose local folder',
    refreshLibrary: 'Load / refresh library',
    syncLibraryArtwork: 'Sync artwork for library',
-@@ -346,7 +393,37 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -346,7 +408,52 @@ const ptBr: Record<keyof typeof en, string> = {
    brandDescriptor: 'CONSOLE WEB',
    catalog: 'Catálogo',
    queue: 'Fila',
@@ -3323,6 +3617,21 @@ index 1e33419..220f85b 100644
 +  iaCleared: 'Credenciais do Internet Archive removidas.',
 +  iaNothingToSave: 'Digite um valor primeiro. Campos vazios mantêm o que já está salvo.',
 +  retryUpload: 'Reenviar',
++  vpnTitle: 'VPN (Private Internet Access)',
++  vpnHint: 'Gera uma configuração WireGuard nova e reinicia o túnel. Use quando os downloads pararem de funcionar. A senha é enviada uma vez ao servidor, usada para entrar na PIA e nunca é salva.',
++  vpnStatusUp: 'Túnel conectado · {server}',
++  vpnStatusDown: 'Túnel não está conectado',
++  vpnLastApplied: 'Última renovação: {when} · {region}',
++  vpnUsername: 'Usuário da PIA',
++  vpnPassword: 'Senha da PIA',
++  vpnRegion: 'Localização do servidor',
++  vpnApply: 'Renovar e reiniciar a VPN',
++  vpnApplying: 'Renovando…',
++  vpnBusy: 'Há um download ou envio em andamento. Renovar agora iria interrompê-lo.',
++  vpnForce: 'Renovar mesmo assim',
++  vpnNeedAll: 'Informe usuário, senha e uma localização de servidor.',
++  vpnDone: 'Pronto. A VPN está conectada por {region}.',
++  vpnRegionsFailed: 'Não foi possível carregar a lista de servidores. Verifique o túnel e recarregue.',
 +  cleanupTitle: 'Envios concluídos',
 +  cleanupHint: 'Quanto tempo um envio concluído fica na fila antes de ser removido, junto com os arquivos guardados para Reenviar. -1 mantém até você remover (os arquivos guardados continuam limitados a 100 GB). 0 remove assim que o envio termina, então Reenviar não ficará disponível.',
 +  cleanupMinutes: 'Remover após (minutos)',
@@ -3336,7 +3645,7 @@ index 1e33419..220f85b 100644
    server: 'SERVIDOR',
    serverConnected: 'GODsend conectado',
    noConnection: 'Sem conexão',
-@@ -419,7 +496,7 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -419,7 +526,7 @@ const ptBr: Record<keyof typeof en, string> = {
    destination: 'DESTINO',
    defaultDrive: 'Unidade padrão: {drive}',
    configureConsole: 'Configure o endereço do console para enviar jogos.',
@@ -3345,7 +3654,7 @@ index 1e33419..220f85b 100644
    processingFtp: 'PROCESSAMENTO / FTP',
    workInProgress: 'Trabalhos em andamento.',
    queueRefreshHint: 'A fila é atualizada a cada cinco segundos.',
-@@ -441,11 +518,15 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -441,11 +548,15 @@ const ptBr: Record<keyof typeof en, string> = {
    sourceMinerva: 'Minerva',
    sourceIa: 'Internet Archive',
    sourceRom: 'ROMs retrô',
@@ -3361,7 +3670,7 @@ index 1e33419..220f85b 100644
    platformXbox360: 'Xbox 360',
    platformXbox: 'Xbox original',
    platformXbla: 'XBLA',
-@@ -500,6 +581,9 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -500,6 +611,9 @@ const ptBr: Record<keyof typeof en, string> = {
    titleUpdates: 'Atualizações de título',
    installed: 'Instalado',
    active: 'Ativo',
@@ -3371,7 +3680,7 @@ index 1e33419..220f85b 100644
    install: 'Instalar',
    activate: 'Ativar',
    deactivate: 'Desativar',
-@@ -534,7 +618,17 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -534,7 +648,17 @@ const ptBr: Record<keyof typeof en, string> = {
    xboxLibraryTitle: 'Navegue pelos jogos instalados no Xbox.',
    xboxLibraryDescription: 'Leia o banco de jogos do Aurora por FTP, consulte os dados e mova jogos para outra unidade.',
    auroraRoot: 'Caminho raiz do Aurora',
@@ -3704,20 +4013,21 @@ index 0313e66..69d1c5a 100644
  
  function errorText(error: unknown): string { return error instanceof Error ? error.message : 'Unknown error' }
 diff --git a/src/settings-tools.tsx b/src/settings-tools.tsx
-index 31d9f15..95e7a3e 100644
+index 31d9f15..6135c3b 100644
 --- a/src/settings-tools.tsx
 +++ b/src/settings-tools.tsx
-@@ -1,6 +1,7 @@
+@@ -1,6 +1,8 @@
 -import { useCallback, useEffect, useState } from 'react'
 -import { clearServerData, getArtworkSyncConfig, getCacheStatus, getDataStatus, refreshCaches, saveArtworkSyncConfig, testXboxCredentials, uploadAuroraScripts, type CacheStatus, type DataStatus } from './api'
 +import { useCallback, useEffect, useRef, useState } from 'react'
 +import { DLXB_SETTING_EVENT, clearServerData, getArtworkSyncConfig, getCacheStatus, getDataStatus, getWebUISettings, refreshCaches, saveArtworkSyncConfig, saveWebUISettings, testXboxCredentials, uploadAuroraScripts, type CacheStatus, type DataStatus } from './api'
  import { useI18n } from './i18n'
++import { VpnPanel } from './vpn-panel'
 +import { DEFAULT_AURORA_ROOT, auroraScriptsPath, rememberAuroraRoot, resolveAuroraRoot, storedAuroraRoot } from './aurora-root'
  
  function errorText(cause: unknown): string { return cause instanceof Error ? cause.message : String(cause) }
  
-@@ -12,17 +13,34 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+@@ -12,17 +14,34 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
    const [notice, setNotice] = useState('')
    const [busy, setBusy] = useState(false)
    const [scriptsDir, setScriptsDir] = useState('')
@@ -3754,7 +4064,7 @@ index 31d9f15..95e7a3e 100644
  
    const load = useCallback(async () => {
      try {
-@@ -35,7 +53,22 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+@@ -35,7 +54,22 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
      const url = new URL(serverUrl || window.location.origin)
      setServerIp(url.hostname); setServerPort(serverUrl ? url.port || '8080' : '8080')
    }, [serverUrl])
@@ -3778,7 +4088,7 @@ index 31d9f15..95e7a3e 100644
  
    async function perform(action: () => Promise<void>, success: string) {
      setBusy(true); setError(''); setNotice('')
-@@ -53,10 +86,82 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+@@ -53,10 +87,82 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
      finally { setTestingFtp(false) }
    }
  
@@ -3862,7 +4172,7 @@ index 31d9f15..95e7a3e 100644
        setArtworkMessage(t('artworkSyncSaved'))
      } catch (cause) { setArtworkMessage(errorText(cause)) }
      finally { setArtworkBusy(false) }
-@@ -74,16 +179,43 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+@@ -74,16 +180,44 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
      <section className="settings-panel scripts-panel">
        <div className="section-heading"><div><span className="eyebrow">AURORA</span><h2>{t('installAuroraScripts')}</h2></div></div>
        <p>{t('installAuroraScriptsHint')}</p>
@@ -3884,6 +4194,7 @@ index 31d9f15..95e7a3e 100644
 +      <div className="settings-form"><label className="field"><span>{t('cfSolverUrl')}</span><input type="url" inputMode="url" value={cfSolver} onChange={event => setCfSolver(event.target.value)} placeholder="http://127.0.0.1:8191/v1" /></label><button className="button primary" disabled={cfBusy} onClick={() => void saveSolver()}>{cfBusy ? t('connecting') : t('saveSolver')}</button></div>
 +      {cfMessage && <p className="connection-message">{cfMessage}</p>}
 +    </section>
++    <VpnPanel />
 +    <section className="settings-panel cleanup-panel">
 +      <div className="section-heading"><div><span className="eyebrow">QUEUE</span><h2>{t('cleanupTitle')}</h2></div></div>
 +      <p>{t('cleanupHint')}</p>
@@ -3909,7 +4220,7 @@ index 31d9f15..95e7a3e 100644
        <div className="section-heading"><div><span className="eyebrow">XBOX FTP</span><h2>{t('ftpCredentialTest')}</h2></div></div>
        <p>{t('ftpCredentialTestHint')}</p>
 diff --git a/src/styles.css b/src/styles.css
-index f9c8041..bf739ab 100644
+index f9c8041..059642f 100644
 --- a/src/styles.css
 +++ b/src/styles.css
 @@ -28,7 +28,7 @@ button,input,select{color:inherit}
@@ -3921,9 +4232,94 @@ index f9c8041..bf739ab 100644
  .save-copy-controls{display:grid;grid-template-columns:minmax(150px,1fr) auto auto;align-items:end;gap:12px;padding:14px 20px;border-top:1px solid #29393d}.check-field{display:flex;align-items:center;gap:7px;min-height:40px;color:var(--muted);font-size:10px;line-height:1.4}.check-field input{accent-color:var(--lime)}
  @media(max-width:1050px){.catalog-layout{grid-template-columns:minmax(0,1fr)}.activity-panel{display:grid;grid-template-columns:minmax(0,1fr) 220px}.activity-panel .info-block{border-top:0;border-left:1px solid var(--line)}.view-all{grid-column:1/-1}}
  @media(max-width:700px){.app-shell{display:block}.rail{position:sticky;inset:auto;top:0;width:auto;height:auto;z-index:5;min-height:0;padding:10px 15px;display:flex;flex-direction:row;align-items:center;justify-content:space-between;border-right:0;border-bottom:1px solid var(--line)}.main-content{min-height:0;margin-left:0}.brand-symbol{font-size:28px;width:28px}.brand-copy strong{font-size:17px}.brand-copy small{font-size:7px}.rail-rule,.rail-bottom{display:none}.rail nav{display:flex;gap:2px}.nav-item{font-size:0;gap:0;padding:10px}.nav-glyph{font-size:19px}.nav-count{font-size:9px;margin-left:3px}.topbar{height:44px;padding:0 20px}.language-control{margin-right:0}.language-control span,.server-label{display:none}.page-content{padding:31px 20px 40px}.page-intro{margin-bottom:27px}.page-intro h1{font-size:39px}.catalog-panel{min-height:490px}.section-heading{padding:19px 16px}.tab-row{padding:0 12px;gap:13px}.platform-row{padding:15px 16px 0}.search-row{padding:17px 16px 12px}.catalog-results{padding:0 16px 18px}.game-row{gap:8px}.game-index{width:23px}.game-action{font-size:0;opacity:1}.game-action span{font-size:17px}.activity-panel{display:block}.activity-panel .info-block{border-left:0;border-top:1px solid var(--line)}.settings-form{display:grid;padding:0 16px}.settings-panel>p{margin:18px 16px}.settings-note{margin:24px 16px 0}.server-alert{margin:15px 20px 0}}
-@@ -83,3 +83,5 @@ button,input,select{color:inherit}
+@@ -83,3 +83,8 @@ button,input,select{color:inherit}
  .catalog-cover{display:grid;place-items:center;flex:none;width:32px;height:42px;border:1px solid #40524b;background:#15231f;color:var(--lime);font:15px Impact,sans-serif;overflow:hidden}.catalog-cover img{width:100%;height:100%;object-fit:cover;display:block}.game-row{min-height:67px}
  .queue-disc-details{padding:12px;margin:12px 0;border:1px solid var(--line);background:#152321}.queue-disc-details>div{display:flex;flex-wrap:wrap;gap:8px 18px;margin-top:9px;color:var(--muted);font:11px Consolas,monospace}.queue-disc-details strong{color:var(--text)}
  .inline-content{grid-column:1/-1;padding:10px 16px 16px;background:#111d1c;border-bottom:1px solid var(--line)}.inline-content-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 0 12px}.inline-content-head>div{display:grid;gap:4px}.inline-content-head strong{font-size:12px}.inline-content-panels{display:grid;gap:12px}.inline-content .content-row{padding:10px 12px}.inline-content .section-heading{padding:12px}
 +.library-root strong{display:flex;align-items:center;min-height:38px;font-family:Consolas,monospace;font-size:12px;font-weight:400;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 +.game-name-field{position:relative}.game-suggestions{position:absolute;top:100%;left:0;min-width:max(100%,340px);z-index:20;margin:2px 0 0;padding:4px 0;list-style:none;background:#0f191c;border:1px solid #425254;border-radius:3px;box-shadow:0 8px 24px rgba(0,0,0,.45);max-height:320px;overflow:auto}.game-suggestions li{display:grid;gap:2px;padding:8px 10px;cursor:pointer}.game-suggestions li.active{background:#1e302a}.game-suggestions strong{font-size:12px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.game-suggestions small{font-family:Consolas,monospace;font-size:10px;color:var(--muted)}
++
++.vpn-panel>p:not(.connection-message){margin:0 24px 14px}.vpn-status{font:11px Consolas,monospace;color:var(--muted)}.vpn-status.up{color:var(--lime)}.vpn-status.down{color:var(--red)}.vpn-panel .settings-grid{align-items:end}.vpn-actions{padding:0}.vpn-panel select{width:100%}
++@media(max-width:700px){.vpn-panel>p:not(.connection-message){margin:0 16px 14px}}
+diff --git a/src/vpn-panel.tsx b/src/vpn-panel.tsx
+new file mode 100644
+index 0000000..329583e
+--- /dev/null
++++ b/src/vpn-panel.tsx
+@@ -0,0 +1,76 @@
++import { useCallback, useEffect, useState } from 'react'
++import { applyVPN, getVPN, type VPNInfo } from './api'
++import { useI18n } from './i18n'
++
++function errorText(cause: unknown): string { return cause instanceof Error ? cause.message : String(cause) }
++
++// Renews the PIA WireGuard config through the godsend-vpn helper on the server.
++// Hidden when the helper is not installed. The password lives only in this
++// component's state and is cleared after every attempt.
++export function VpnPanel() {
++  const { t } = useI18n()
++  const [info, setInfo] = useState<VPNInfo | null>(null)
++  const [loadError, setLoadError] = useState('')
++  const [username, setUsername] = useState('')
++  const [password, setPassword] = useState('')
++  const [region, setRegion] = useState('')
++  const [busy, setBusy] = useState(false)
++  const [message, setMessage] = useState('')
++  const [ok, setOk] = useState(false)
++  const [log, setLog] = useState<string[]>([])
++  const [canForce, setCanForce] = useState(false)
++
++  const load = useCallback(async (fillForm: boolean) => {
++    try {
++      const next = await getVPN()
++      setInfo(next)
++      setLoadError('')
++      if (fillForm) {
++        setUsername(next.username ?? '')
++        setRegion(next.region || next.active_region || next.regions?.find(r => r.id === 'ca_toronto')?.id || '')
++      }
++    } catch (cause) { setLoadError(errorText(cause)) }
++  }, [])
++
++  useEffect(() => { void load(true) }, [load])
++
++  async function submit(force = false) {
++    if (!username.trim() || !password || !region) { setOk(false); setMessage(t('vpnNeedAll')); return }
++    setBusy(true); setMessage(''); setLog([]); setCanForce(false)
++    try {
++      const result = await applyVPN({ username: username.trim(), password, region, force })
++      setLog(result.log ?? [])
++      if (result.ok) {
++        setOk(true)
++        setMessage(t('vpnDone', { region: result.region_name || region }))
++      } else {
++        setOk(false)
++        setMessage(result.error || t('vpnRegionsFailed'))
++        setCanForce(result.code === 'busy')
++      }
++    } catch (cause) { setOk(false); setMessage(errorText(cause)) }
++    finally {
++      setPassword('')
++      setBusy(false)
++      void load(false)
++    }
++  }
++
++  if (!info || !info.installed) return loadError ? <section className="settings-panel vpn-panel"><div className="section-heading"><div><span className="eyebrow">VPN</span><h2>{t('vpnTitle')}</h2></div></div><p className="connection-message">{loadError}</p></section> : null
++
++  const connected = Boolean(info.status?.connected)
++  const regions = info.regions ?? []
++  return <section className="settings-panel vpn-panel">
++    <div className="section-heading"><div><span className="eyebrow">VPN</span><h2>{t('vpnTitle')}</h2></div></div>
++    <p>{t('vpnHint')}</p>
++    <p className={connected ? 'vpn-status up' : 'vpn-status down'}>{connected ? t('vpnStatusUp', { server: info.status?.endpoint ?? '' }) : t('vpnStatusDown')}{info.applied_at ? ` · ${t('vpnLastApplied', { when: new Date(info.applied_at).toLocaleString(), region: info.active_region_name ?? '' })}` : ''}</p>
++    <form className="settings-grid" onSubmit={event => { event.preventDefault(); void submit() }}>
++      <label className="field"><span>{t('vpnUsername')}</span><input value={username} onChange={event => setUsername(event.target.value)} autoComplete="username" spellCheck={false} placeholder="p1234567" /></label>
++      <label className="field"><span>{t('vpnPassword')}</span><input type="password" value={password} onChange={event => setPassword(event.target.value)} autoComplete="current-password" /></label>
++      <label className="field"><span>{t('vpnRegion')}</span><select value={region} onChange={event => setRegion(event.target.value)}>{regions.length === 0 && <option value="">{t('vpnRegionsFailed')}</option>}{regions.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
++      <div className="maintenance-actions vpn-actions"><button className="button primary" type="submit" disabled={busy || regions.length === 0}>{busy ? t('vpnApplying') : t('vpnApply')}</button>{canForce && <button className="button secondary" type="button" disabled={busy} onClick={() => void submit(true)}>{t('vpnForce')}</button>}</div>
++    </form>
++    {message && <p className={ok ? 'connection-message success' : 'connection-message'}>{message}</p>}
++    {log.length > 0 && <pre className={ok ? 'ftp-test-result success' : 'ftp-test-result'}>{log.join('\n')}</pre>}
++  </section>
++}
