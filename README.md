@@ -432,6 +432,30 @@ signs out.
 
 ---
 
+### 22. Archive.org DLC packs as a DLC source
+
+The DLC and updates page now also searches the Archive.org item
+`msx360gcdlc` ("Microsoft Xbox 360 - Game Collection [DLC]"), about 870
+per-game DLC packs. The item is login-gated, so sign in on the Configuration
+page (Internet Archive panel) first; without a sign-in its downloads are
+refused.
+
+- Packs are listed by game name ("Alan Wake - DLC pack"), not by their dotted
+  release names, and a region tag is shown when it is not region free.
+- A pack is a RAR. It is downloaded with your Internet Archive sign-in,
+  unpacked (7-Zip is used when the built-in reader cannot open a RAR5 file),
+  and every package inside is uploaded to
+  `Content/0000000000000000/<TitleID>/<type>/` using the title ID in the
+  package's own header.
+- Packs can be large (some are several GB). Archives are not kept for
+  "Retry upload"; queue the pack again if an upload fails.
+- Existing cached catalogs are kept. After an update the server fetches only
+  the collections it is missing instead of rebuilding everything.
+
+→ `godsend-upstream.patch`
+
+---
+
 ## Install
 
 ```sh

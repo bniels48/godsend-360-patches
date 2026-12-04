@@ -1,3 +1,17 @@
+diff --git a/src/server/app/config.go b/src/server/app/config.go
+index 658fec4..592601f 100644
+--- a/src/server/app/config.go
++++ b/src/server/app/config.go
+@@ -123,6 +123,9 @@ var IACollections = map[string][]string{
+ 		"XBOX_360_DLC_1", "XBOX_360_DLC_2", "XBOX_360_DLC_3",
+ 		"XBOX_360_DLC_4", "XBOX_360_DLC_5", "XBOX_360_DLC_6",
+ 		"XBOX_360_XBLA_DLC",
++		// Login-gated: per-game DLC packs as RAR files (Microsoft Xbox 360 -
++		// Game Collection [DLC]). Needs an Internet Archive sign-in.
++		"msx360gcdlc",
+ 	},
+ 	"xblig": {
+ 		"XBOX_360_XBLIG_1", "XBOX_360_XBLIG_2",
 diff --git a/src/server/infrastructure/ftp/client.go b/src/server/infrastructure/ftp/client.go
 index 527eb38..c0a0b01 100644
 --- a/src/server/infrastructure/ftp/client.go
@@ -974,18 +988,152 @@ index 2d0d279..c2cc72d 100644
  	TitleUpdates []ContentItem `json:"title_updates"`
  }
  
+diff --git a/src/server/models/types.go b/src/server/models/types.go
+index f887314..45fdba5 100644
+--- a/src/server/models/types.go
++++ b/src/server/models/types.go
+@@ -23,6 +23,9 @@ type PlatformCache struct {
+ 	Games       []string               `json:"games"`
+ 	GameEntries map[string]IAGameEntry `json:"game_entries"` // lower(name) -> entry
+ 	BuildTime   time.Time              `json:"build_time"`
++	// Collections is the collection list this cache was built from, so a cache
++	// made before a collection was added is rebuilt instead of reused.
++	Collections []string `json:"collections,omitempty"`
+ }
+ 
+ // BuildState tracks live progress of a cache build.
+diff --git a/src/server/services/cache/ia.go b/src/server/services/cache/ia.go
+index 549a5eb..8752eac 100644
+--- a/src/server/services/cache/ia.go
++++ b/src/server/services/cache/ia.go
+@@ -35,6 +35,7 @@ func (s *IAService) SaveCacheToDisk(platform string, games []string, entries map
+ 		Games:       games,
+ 		GameEntries: entries,
+ 		BuildTime:   time.Now(),
++		Collections: append([]string(nil), app.IACollections[platform]...),
+ 	}
+ 	data, err := json.MarshalIndent(pc, "", "  ")
+ 	if err != nil {
+@@ -48,6 +49,67 @@ func (s *IAService) SaveCacheToDisk(platform string, games []string, entries map
+ 	s.App.Logf("CACHE: Saved %s (%d games) to disk", platform, len(games))
+ }
+ 
++// missingCollections lists the platform's collections that a loaded cache does
++// not cover: ones absent from the saved list, or, for a cache saved before the
++// list was recorded, ones with no cached entries at all.
++func missingCollections(pc models.PlatformCache, current []string) []string {
++	have := map[string]bool{}
++	for _, c := range pc.Collections {
++		have[c] = true
++	}
++	if len(pc.Collections) == 0 {
++		for _, e := range pc.GameEntries {
++			have[e.CollectionID] = true
++		}
++	}
++	var missing []string
++	for _, c := range current {
++		if !have[c] {
++			missing = append(missing, c)
++		}
++	}
++	return missing
++}
++
++// addMissingCollections fetches only the collections a cached platform lacks
++// (for example one added in an update) and merges them in, instead of
++// rebuilding every collection.
++func (s *IAService) addMissingCollections(platform string, missing []string) {
++	s.App.Logf("CACHE: %s is missing %d collection(s) (%s) - fetching them", platform, len(missing), strings.Join(missing, ", "))
++	newEntries := map[string]models.IAGameEntry{}
++	var names []string
++	for _, coll := range missing {
++		entries, err := s.FetchIACollectionEntries(coll)
++		if err != nil {
++			s.App.Logf("CACHE WARN [%s]: %v", platform, err)
++			return // keep the old cache file as it is; the next start tries again
++		}
++		for _, e := range entries {
++			name := strings.TrimSuffix(e.FileName, filepath.Ext(e.FileName))
++			newEntries[strings.ToLower(name)] = e
++			names = append(names, name)
++		}
++		s.App.Logf("CACHE [%s]: %s added (%d files)", platform, coll, len(entries))
++	}
++	s.App.IAGameCacheMu.Lock()
++	games := append(append([]string(nil), s.App.IAGameCache[platform]...), names...)
++	sort.Strings(games)
++	s.App.IAGameCache[platform] = games
++	s.App.IAGameCacheMu.Unlock()
++	s.App.GameEntryMapMu.Lock()
++	for k, v := range newEntries {
++		s.App.GameEntryMap[k] = v
++	}
++	merged := map[string]models.IAGameEntry{}
++	for _, g := range games {
++		if e, ok := s.App.GameEntryMap[strings.ToLower(g)]; ok {
++			merged[strings.ToLower(g)] = e
++		}
++	}
++	s.App.GameEntryMapMu.Unlock()
++	s.SaveCacheToDisk(platform, games, merged)
++}
++
+ // LoadCacheFromDisk returns true if a usable cache was loaded.
+ func (s *IAService) LoadCacheFromDisk(platform string) bool {
+ 	data, err := os.ReadFile(s.cacheFilePath(platform))
+@@ -73,6 +135,9 @@ func (s *IAService) LoadCacheFromDisk(platform string) bool {
+ 	s.App.GameEntryMapMu.Unlock()
+ 
+ 	s.SetBuildState(platform, "ready", int32(len(pc.Games)), int32(len(pc.Games)))
++	if missing := missingCollections(pc, app.IACollections[platform]); len(missing) > 0 {
++		go s.addMissingCollections(platform, missing)
++	}
+ 	return true
+ }
+ 
+diff --git a/src/server/services/cache/ia_missing_test.go b/src/server/services/cache/ia_missing_test.go
+new file mode 100644
+index 0000000..8ae2e6f
+--- /dev/null
++++ b/src/server/services/cache/ia_missing_test.go
+@@ -0,0 +1,22 @@
++package cache
++
++import (
++	"reflect"
++	"testing"
++
++	"godsend/models"
++)
++
++func TestMissingCollections(t *testing.T) {
++	legacy := models.PlatformCache{GameEntries: map[string]models.IAGameEntry{"a": {CollectionID: "one"}, "b": {CollectionID: "two"}}}
++	if got := missingCollections(legacy, []string{"one", "two", "three"}); !reflect.DeepEqual(got, []string{"three"}) {
++		t.Fatalf("legacy: %v", got)
++	}
++	saved := models.PlatformCache{Collections: []string{"one", "two"}, GameEntries: map[string]models.IAGameEntry{}}
++	if got := missingCollections(saved, []string{"one", "two", "three"}); !reflect.DeepEqual(got, []string{"three"}) {
++		t.Fatalf("saved: %v", got)
++	}
++	if got := missingCollections(saved, []string{"one", "two"}); len(got) != 0 {
++		t.Fatalf("complete: %v", got)
++	}
++}
 diff --git a/src/server/services/content/content.go b/src/server/services/content/content.go
-index d295cf1..4fc26a9 100644
+index d295cf1..000a2d7 100644
 --- a/src/server/services/content/content.go
 +++ b/src/server/services/content/content.go
-@@ -8,12 +8,15 @@ import (
+@@ -8,12 +8,17 @@ import (
  	"fmt"
  	"io"
  	"math"
 +	"mime"
  	"net/http"
  	"os"
++	"os/exec"
  	"path/filepath"
++	"regexp"
  	"strconv"
  	"strings"
 +	"sync"
@@ -994,7 +1142,7 @@ index d295cf1..4fc26a9 100644
  
  	"godsend/app"
  	"godsend/infrastructure/ftp"
-@@ -45,9 +48,14 @@ type contentMarker struct {
+@@ -45,9 +50,14 @@ type contentMarker struct {
  
  const godsendMarkerName = ".godsend.json"
  
@@ -1010,7 +1158,7 @@ index d295cf1..4fc26a9 100644
  	if err != nil {
  		return nil, err
  	}
-@@ -55,21 +63,92 @@ func (s *Service) ftpReadFile(conn *goftp.ServerConn, path string) ([]byte, erro
+@@ -55,21 +65,92 @@ func (s *Service) ftpReadFile(conn *goftp.ServerConn, path string) ([]byte, erro
  	return io.ReadAll(r)
  }
  
@@ -1107,7 +1255,7 @@ index d295cf1..4fc26a9 100644
  // writeContentMarker creates or updates the .godsend.json marker in the
  // Xbox content directory so ScanInstalledContent can recover rich metadata.
  func (s *Service) writeContentMarker(conn *goftp.ServerConn, basePath string, item models.ContentItem) error {
-@@ -107,7 +186,16 @@ func (s *Service) writeContentMarker(conn *goftp.ServerConn, basePath string, it
+@@ -107,7 +188,16 @@ func (s *Service) writeContentMarker(conn *goftp.ServerConn, basePath string, it
  	if err != nil {
  		return err
  	}
@@ -1125,7 +1273,7 @@ index d295cf1..4fc26a9 100644
  }
  
  // ContentTypeNames maps Xbox content type hex to human-readable names.
-@@ -121,7 +209,7 @@ var ContentTypeNames = map[string]string{
+@@ -121,7 +211,7 @@ var ContentTypeNames = map[string]string{
  	"00000010": "XNA Game",
  	"00001000": "XBLA Title",
  	"00002000": "XNA / XBLIG",
@@ -1134,7 +1282,7 @@ index d295cf1..4fc26a9 100644
  	"00009000": "DLC / Add-on",
  	"000B0000": "Title Update",
  	"00040000": "System Update",
-@@ -151,6 +239,22 @@ func parseXboxHeaderBytes(h []byte) (string, string) {
+@@ -151,6 +241,22 @@ func parseXboxHeaderBytes(h []byte) (string, string) {
  	return titleID, ct
  }
  
@@ -1157,7 +1305,7 @@ index d295cf1..4fc26a9 100644
  func joinFtpPath(parts ...string) string {
  	return strings.Join(parts, "/")
  }
-@@ -295,7 +399,7 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
+@@ -295,7 +401,7 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
  		// read file header when the folder name is an unknown / non-DLC/TU type.
  		s.App.Logf("CONTENT SCAN: determining true CT for folder %s (ct=%s)", e.Name, ct)
  		trueCT := ct
@@ -1166,7 +1314,7 @@ index d295cf1..4fc26a9 100644
  			headerPath := joinFtpPath(base, e.Name, item.FileName)
  			if h, err := s.ftpReadHeader(conn, headerPath); err == nil {
  				_, headerCT := parseXboxHeaderBytes(h)
-@@ -315,7 +419,7 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
+@@ -315,7 +421,7 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
  			s.App.Logf("CONTENT SCAN: using folder name as CT: %s", trueCT)
  		}
  
@@ -1175,7 +1323,7 @@ index d295cf1..4fc26a9 100644
  			// One row per TU file in the folder so the user can independently
  			// activate / deactivate each one. A file ending in `.disabled` is
  			// treated as installed-but-inactive - Aurora and the Xbox loader
-@@ -332,6 +436,14 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
+@@ -332,6 +438,14 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
  					strings.HasPrefix(strings.ToLower(sf.Name), ".godsend") {
  					continue
  				}
@@ -1190,7 +1338,7 @@ index d295cf1..4fc26a9 100644
  				bare := strings.TrimSuffix(sf.Name, ".disabled")
  				active := !strings.HasSuffix(strings.ToLower(sf.Name), ".disabled")
  				display, _ := tuMetaFromFiles([]*goftp.Entry{{Name: bare, Type: goftp.EntryTypeFile, Size: sf.Size}})
-@@ -376,6 +488,14 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
+@@ -376,6 +490,14 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
  					strings.HasPrefix(strings.ToLower(sf.Name), ".godsend") {
  					continue
  				}
@@ -1205,7 +1353,7 @@ index d295cf1..4fc26a9 100644
  				dlcItem := models.ContentItem{
  					TitleID:     strings.ToUpper(titleID),
  					ContentType: trueCT,
-@@ -386,6 +506,13 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
+@@ -386,6 +508,13 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
  					Drive:       driveClean,
  					DisplayName: sf.Name,
  				}
@@ -1219,7 +1367,7 @@ index d295cf1..4fc26a9 100644
  				// Per-file marker enrichment so each bundled DLC keeps its
  				// own display name / source / source-url. Without this, the
  				// previous code reused fileNames[0]'s marker data for every
-@@ -445,6 +572,41 @@ func (s *Service) SetTUActive(xboxIP, drive, titleID, contentType, fileName stri
+@@ -445,6 +574,41 @@ func (s *Service) SetTUActive(xboxIP, drive, titleID, contentType, fileName stri
  // setTUActiveWithConn is the core of SetTUActive on an already-held FTP
  // session. The upload paths use it directly: they already own the console's
  // per-IP connection slot, and ConnectWithRetry would deadlock on it.
@@ -1261,7 +1409,7 @@ index d295cf1..4fc26a9 100644
  func (s *Service) setTUActiveWithConn(conn *goftp.ServerConn, drive, titleID, contentType, fileName string, setActive bool) error {
  	driveClean := strings.TrimSuffix(drive, ":")
  	folder := fmt.Sprintf("/%s/Content/0000000000000000/%s/%s",
-@@ -563,16 +725,40 @@ func (s *Service) DiscoverDLC(titleID, gameName string, xboxIP, drive string) (*
+@@ -563,16 +727,40 @@ func (s *Service) DiscoverDLC(titleID, gameName string, xboxIP, drive string) (*
  		TitleUpdates: []models.ContentItem{},
  	}
  
@@ -1306,7 +1454,7 @@ index d295cf1..4fc26a9 100644
  
  	// Search IA + Minerva for DLC only (no XboxUnity).
  	s.App.Logf("CONTENT DISCOVER: starting Minerva scan for %s", gameName)
-@@ -636,10 +822,14 @@ func (s *Service) DiscoverTitleUpdates(titleID string) []models.ContentItem {
+@@ -636,10 +824,14 @@ func (s *Service) DiscoverTitleUpdates(titleID string) []models.ContentItem {
  // Source helpers
  // ============================================================
  
@@ -1324,7 +1472,39 @@ index d295cf1..4fc26a9 100644
  }
  
  func (s *Service) containsTU(list []models.ContentItem, candidate models.ContentItem) bool {
-@@ -953,7 +1143,7 @@ func (s *Service) discoverFromXboxUnity(titleID string) []models.ContentItem {
+@@ -828,17 +1020,27 @@ func (s *Service) discoverFromMinerva(gameName, titleID string) []models.Content
+ 		}
+ 		for _, g := range games {
+ 			lower := strings.ToLower(g)
+-			if !s.matchesGameName(lower, searchLower, titleID) {
+-				continue
+-			}
+ 			entry, ok := entryMap[lower]
+ 			if !ok {
+ 				continue
+ 			}
++			// Scene-style DLC packs ("Alan.Wake.DLC.RF.X360-ZTM") are matched and
++			// shown by their game name, not the dotted release name.
++			display, matchName := g, lower
++			if game, tag, isScene := sceneDLCName(g); isScene {
++				display = game + " - DLC pack"
++				if tag != "" {
++					display += " (" + tag + ")"
++				}
++				matchName = strings.ToLower(game)
++			}
++			if !s.matchesGameName(matchName, searchLower, titleID) {
++				continue
++			}
+ 			items = append(items, models.ContentItem{
+ 				TitleID:     strings.ToUpper(titleID),
+ 				ContentType: guessContentTypeFromName(g),
+-				DisplayName: g,
++				DisplayName: display,
+ 				FileName:    entry.FileName,
+ 				Source:      "minerva",
+ 				SourceURL:   entry.PathParam,
+@@ -953,7 +1155,7 @@ func (s *Service) discoverFromXboxUnity(titleID string) []models.ContentItem {
  			size *= 1024 // Size is in KB
  			items = append(items, models.ContentItem{
  				TitleID:     strings.ToUpper(titleID),
@@ -1333,7 +1513,35 @@ index d295cf1..4fc26a9 100644
  				DisplayName: fmt.Sprintf("Title Update v%s", u.Version),
  				FileName:    fmt.Sprintf("%s_TU%s_%s.bin", strings.ToUpper(titleID), u.Version, media.MediaID),
  				Source:      "xboxunity",
-@@ -995,7 +1185,7 @@ func (s *Service) matchesGameName(candidateNameLower, searchNameLower, titleID s
+@@ -992,10 +1194,35 @@ func (s *Service) matchesGameName(candidateNameLower, searchNameLower, titleID s
+ 	return false
+ }
+ 
++var sceneDLCRe = regexp.MustCompile(`^(.+)\.DLC\.([A-Za-z]{2,4})\.(?:X360|XBLA)-[A-Za-z0-9]+$`)
++
++// sceneDLCName turns a release name such as "Alan.Wake.DLC.RF.X360-ZTM" into
++// the game name ("Alan Wake") and a region tag worth showing ("" for RF,
++// region free). ok is false for names that do not follow the pattern.
++func sceneDLCName(name string) (game, tag string, ok bool) {
++	m := sceneDLCRe.FindStringSubmatch(name)
++	if m == nil {
++		return "", "", false
++	}
++	game = strings.TrimSpace(strings.ReplaceAll(m[1], ".", " "))
++	if !strings.EqualFold(m[2], "RF") {
++		tag = strings.ToUpper(m[2])
++	}
++	return game, tag, game != ""
++}
++
++func isArchiveFileName(name string) bool {
++	switch strings.ToLower(filepath.Ext(name)) {
++	case ".rar", ".zip", ".7z":
++		return true
++	}
++	return false
++}
++
  func guessContentTypeFromName(name string) string {
  	lower := strings.ToLower(name)
  	if isTitleUpdateEntry(name) {
@@ -1342,7 +1550,7 @@ index d295cf1..4fc26a9 100644
  	}
  	if strings.Contains(lower, "(xbla)") || strings.Contains(lower, "arcade") {
  		return "00001000"
-@@ -1011,6 +1201,11 @@ func guessContentTypeFromName(name string) string {
+@@ -1011,6 +1238,11 @@ func guessContentTypeFromName(name string) string {
  
  // QueueContentDownload prepares a content file for download & FTP.
  func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn *models.XboxConnection) error {
@@ -1354,7 +1562,7 @@ index d295cf1..4fc26a9 100644
  	queueKey := req.GameName + " - " + req.DisplayName
  	safeName := helpers.SanitizeFilename(req.GameName + "_" + req.DisplayName)
  	gameDir := filepath.Join(s.App.ToolsDir, "Ready", safeName)
-@@ -1043,19 +1238,36 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
+@@ -1043,19 +1275,41 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
  		}
  		localPath := filepath.Join(gameDir, fileName)
  		s.App.LogStatus(queueKey, "Processing", fmt.Sprintf("Downloading %s…", fileName))
@@ -1364,6 +1572,11 @@ index d295cf1..4fc26a9 100644
  			s.App.LogStatus(queueKey, "Error", fmt.Sprintf("Download failed: %v", err))
  			return err
  		}
++		// A RAR/ZIP/7z (the Archive.org DLC packs) holds the real packages:
++		// unpack it and install each one instead of uploading the archive.
++		if isArchiveFileName(fileName) {
++			return s.installFromArchive(req, xboxConn, queueKey, safeName, gameDir, localPath)
++		}
 +		// Keep the file under the name the source gave it. The local name is
 +		// also the remote name - here and in the persisted retry, which
 +		// uploads the folder as-is - so rename once, locally.
@@ -1395,7 +1608,7 @@ index d295cf1..4fc26a9 100644
  			}
  			defer s.FTP.QuitConn(fc)
  			ftp.MkdirAll(fc, base)
-@@ -1072,11 +1284,17 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
+@@ -1072,11 +1326,17 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
  				Size:        info.Size(),
  			})
  			var xfer int64
@@ -1417,7 +1630,7 @@ index d295cf1..4fc26a9 100644
  			// A fresh TU must leave exactly one active file: disable every
  			// existing bare TU sibling so the library page doesn't show two
  			// "Active" rows (the old scan truth: any bare file = active).
-@@ -1087,9 +1305,16 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
+@@ -1087,9 +1347,16 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn
  					s.App.Logf("CONTENT QUEUE: post-upload TU activation failed: %v", aerr)
  				}
  			}
@@ -1436,7 +1649,7 @@ index d295cf1..4fc26a9 100644
  			s.updateContentINI(gameDir, req.GameName, req.TitleID, fileName, relPath)
  			s.App.LogStatus(queueKey, "Ready", "Ready to Install")
  		}
-@@ -1212,7 +1437,6 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
+@@ -1212,7 +1479,6 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
  			SourceURL:   req.SourceURL,
  			Size:        info.Size(),
  		})
@@ -1444,7 +1657,7 @@ index d295cf1..4fc26a9 100644
  		// Same single-active guarantee for the torrent path (Minerva TUs),
  		// reusing the held connection (per-IP slot is already taken).
  		if isTUContentType(typeDir) {
-@@ -1220,7 +1444,24 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
+@@ -1220,7 +1486,24 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
  				s.App.Logf("CONTENT QUEUE: post-upload TU activation failed: %v", aerr)
  			}
  		}
@@ -1470,11 +1683,12 @@ index d295cf1..4fc26a9 100644
  	} else {
  		relPath := fmt.Sprintf("Content\\0000000000000000\\%s\\%s\\", destTitleID, typeDir)
  		if err := helpers.CopyFileBuffered(contentFile, filepath.Join(gameDir, finalName)); err != nil {
-@@ -1233,22 +1474,54 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
+@@ -1233,22 +1516,61 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
  	return nil
  }
  
 -func (s *Service) downloadURLToFile(url, dest string) error {
+-	resp, err := http.Get(url)
 +// downloadURLToFile saves url to dest and returns the filename the server
 +// asked for in Content-Disposition, if it gave a usable one.
 +//
@@ -1482,9 +1696,16 @@ index d295cf1..4fc26a9 100644
 +// Xbox Live uses (tu00000001_00000000 for every Minecraft update, for
 +// example), which is how the console and Aurora's own downloader store them.
 +func (s *Service) downloadURLToFile(url, dest string) (string, error) {
- 	resp, err := http.Get(url)
++	req, err := http.NewRequest("GET", url, nil)
  	if err != nil {
 -		return err
++		return "", err
++	}
++	// Adds the Internet Archive sign-in to archive.org requests only (login-gated
++	// items need it); other hosts get just the User-Agent.
++	s.App.ApplyArchiveOrgHeaders(req)
++	resp, err := http.DefaultClient.Do(req)
++	if err != nil {
 +		return "", err
  	}
  	defer resp.Body.Close()
@@ -1532,6 +1753,137 @@ index d295cf1..4fc26a9 100644
  }
  
  func (s *Service) updateContentINI(dir, gameName, titleID, fileName, relPath string) {
+@@ -1263,3 +1585,130 @@ func (s *Service) updateContentINI(dir, gameName, titleID, fileName, relPath str
+ 	}
+ 	os.WriteFile(iniPath, []byte(strings.Join(lines, "\n")+"\n"), 0644)
+ }
++
++// extractDLCArchive unpacks with the built-in readers first and falls back to
++// the 7-Zip binary (which also reads RAR5) when they cannot open the file.
++func extractDLCArchive(archivePath, destDir string) error {
++	err := utils.ExtractArchive(archivePath, destDir)
++	if err == nil {
++		return nil
++	}
++	for _, bin := range []string{"7zz", "7z", "7za"} {
++		path, lookErr := exec.LookPath(bin)
++		if lookErr != nil {
++			continue
++		}
++		os.RemoveAll(destDir)
++		os.MkdirAll(destDir, 0755)
++		if out, runErr := exec.Command(path, "x", "-y", "-bd", "-o"+destDir, archivePath).CombinedOutput(); runErr == nil {
++			return nil
++		} else {
++			err = fmt.Errorf("%v; 7-Zip: %v: %s", err, runErr, strings.TrimSpace(string(out)))
++		}
++	}
++	return err
++}
++
++type dlcPackage struct {
++	path, titleID, typeDir string
++}
++
++// findDLCPackages lists every Xbox content package (LIVE/PIRS/CON header) in a
++// folder, skipping notes and images.
++func findDLCPackages(dir string) []dlcPackage {
++	var found []dlcPackage
++	filepath.Walk(dir, func(p string, i os.FileInfo, e error) error {
++		if e != nil || i.IsDir() || i.Size() < 0x368 {
++			return nil
++		}
++		switch strings.ToLower(filepath.Ext(p)) {
++		case ".txt", ".nfo", ".jpg", ".jpeg", ".png", ".diz", ".sfv", ".xml":
++			return nil
++		}
++		if tid, ct := helpers.ParseXboxHeader(p); tid != "" {
++			found = append(found, dlcPackage{path: p, titleID: tid, typeDir: fmt.Sprintf("%08X", ct)})
++		}
++		return nil
++	})
++	return found
++}
++
++// installFromArchive unpacks a downloaded DLC archive and installs every
++// package inside it under Content/0000000000000000/<TitleID>/<type>/. A pack can
++// hold several packages, so each is uploaded and kept for "Retry upload" on its own.
++func (s *Service) installFromArchive(req models.ContentQueueRequest, xboxConn *models.XboxConnection, queueKey, safeName, gameDir, archivePath string) error {
++	s.App.LogStatus(queueKey, "Processing", "Extracting…")
++	extDir := filepath.Join(s.App.ToolsDir, "Temp", safeName+"_dlcext")
++	os.RemoveAll(extDir)
++	defer os.RemoveAll(extDir)
++	if err := extractDLCArchive(archivePath, extDir); err != nil {
++		s.App.LogStatus(queueKey, "Error", fmt.Sprintf("Extract: %v", err))
++		return err
++	}
++	os.Remove(archivePath) // the archive can be huge; the packages are what we keep
++	packages := findDLCPackages(extDir)
++	if len(packages) == 0 {
++		s.App.LogStatus(queueKey, "Error", "No valid Xbox content found in archive")
++		return fmt.Errorf("no content file in archive")
++	}
++	s.App.Logf("CONTENT QUEUE: %s holds %d package(s)", req.DisplayName, len(packages))
++
++	if xboxConn == nil || xboxConn.Mode != "ftp" {
++		for _, pkg := range packages {
++			name := filepath.Base(pkg.path)
++			if err := helpers.CopyFileBuffered(pkg.path, filepath.Join(gameDir, name)); err != nil {
++				s.App.LogStatus(queueKey, "Error", fmt.Sprintf("Copy: %v", err))
++				return err
++			}
++			relPath := fmt.Sprintf("Content\\0000000000000000\\%s\\%s\\", pkg.titleID, pkg.typeDir)
++			s.updateContentINI(gameDir, req.GameName, pkg.titleID, name, relPath)
++		}
++		s.App.LogStatus(queueKey, "Ready", "Ready to Install")
++		return nil
++	}
++
++	drive := strings.TrimSuffix(xboxConn.Drive, ":")
++	fc, err := s.FTP.ConnectWithRetry(xboxConn.IP)
++	if err != nil {
++		s.App.LogStatus(queueKey, "Error", fmt.Sprintf("FTP connect: %v", err))
++		return err
++	}
++	defer s.FTP.QuitConn(fc)
++	for n, pkg := range packages {
++		name := filepath.Base(pkg.path)
++		// The header says which game a package belongs to; that is where the
++		// console looks for it, even if the pack was picked under another name.
++		destTitleID := pkg.titleID
++		if destTitleID == "" || destTitleID == "00000000" {
++			destTitleID = strings.ToUpper(req.TitleID)
++		}
++		if !strings.EqualFold(destTitleID, req.TitleID) {
++			s.App.Logf("CONTENT QUEUE: %s belongs to title %s (requested under %s) - installing under %s", name, pkg.titleID, req.TitleID, destTitleID)
++		}
++		base := fmt.Sprintf("/%s/Content/0000000000000000/%s/%s", drive, destTitleID, pkg.typeDir)
++		s.App.LogStatus(queueKey, "Processing", fmt.Sprintf("FTP uploading %d/%d to %s…", n+1, len(packages), base))
++		ftp.MkdirAll(fc, base)
++		info, _ := os.Stat(pkg.path)
++		item := models.ContentItem{
++			TitleID: destTitleID, ContentType: pkg.typeDir, FileName: name,
++			DisplayName: req.DisplayName, Source: req.Source, SourceURL: req.SourceURL, Size: info.Size(),
++		}
++		_ = s.writeContentMarker(fc, base, item)
++		var xfer int64
++		if err := s.FTP.UploadFile(fc, pkg.path, base+"/"+name, queueKey, &xfer, info.Size(), n+1, len(packages), time.Now(), new(float64)); err != nil {
++			s.App.LogStatus(queueKey, "Error", fmt.Sprintf("FTP upload: %v", err))
++			return err
++		}
++		_ = s.writeContentMarker(fc, base, item)
++		if isTUContentType(pkg.typeDir) {
++			if aerr := s.setTUActiveWithConn(fc, drive, destTitleID, pkg.typeDir, name, true); aerr != nil {
++				s.App.Logf("CONTENT QUEUE: post-upload TU activation failed: %v", aerr)
++			}
++		}
++	}
++	// Finished: drop the extracted files and the working folder. (Packages from
++	// archives are not kept for Retry upload; re-queue the pack to repeat it.)
++	os.RemoveAll(gameDir)
++	s.App.LogFTPComplete(queueKey, strings.ToUpper(req.TitleID), xboxConn.IP)
++	return nil
++}
 diff --git a/src/server/services/content/content_scan_filter_test.go b/src/server/services/content/content_scan_filter_test.go
 new file mode 100644
 index 0000000..f58bbbe
@@ -1564,6 +1916,63 @@ index 0000000..f58bbbe
 +				t.Errorf("size %d accepted=%v, want %v", testCase.size, got, testCase.want)
 +			}
 +		})
++	}
++}
+diff --git a/src/server/services/content/content_scene_test.go b/src/server/services/content/content_scene_test.go
+new file mode 100644
+index 0000000..2b73b14
+--- /dev/null
++++ b/src/server/services/content/content_scene_test.go
+@@ -0,0 +1,51 @@
++package content
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestSceneDLCName(t *testing.T) {
++	cases := []struct {
++		in, game, tag string
++		ok            bool
++	}{
++		{"Alan.Wake.DLC.RF.X360-ZTM", "Alan Wake", "", true},
++		{"Absolute.Blazing.Infinity.DLC.JAP.X360-ZTM", "Absolute Blazing Infinity", "JAP", true},
++		{"Adventure.Time.Finn.&.Jake.Investigations.DLC.RF.X360-ZTM", "Adventure Time Finn & Jake Investigations", "", true},
++		{"3D.Ultra.Minigolf.Adventures.2.DLC.RF.XBLA-ZTM", "3D Ultra Minigolf Adventures 2", "", true},
++		{"Halo 3 (USA) (DLC)", "", "", false},
++		{"Plain.Name", "", "", false},
++	}
++	for _, c := range cases {
++		game, tag, ok := sceneDLCName(c.in)
++		if game != c.game || tag != c.tag || ok != c.ok {
++			t.Errorf("sceneDLCName(%q) = %q,%q,%v", c.in, game, tag, ok)
++		}
++	}
++}
++
++func TestIsArchiveFileName(t *testing.T) {
++	for name, want := range map[string]bool{"a.RAR": true, "a.zip": true, "a.7z": true, "a.bin": false, "tu00000001_00000000": false} {
++		if isArchiveFileName(name) != want {
++			t.Errorf("isArchiveFileName(%q) != %v", name, want)
++		}
++	}
++}
++
++func TestFindDLCPackagesReadsHeadersAndSkipsNotes(t *testing.T) {
++	dir := t.TempDir()
++	pkg := make([]byte, 0x400)
++	copy(pkg, "LIVE")
++	copy(pkg[0x360:], []byte{0x4D, 0x53, 0x08, 0x2D})
++	pkg[0x347] = 0x02
++	os.MkdirAll(filepath.Join(dir, "sub"), 0755)
++	os.WriteFile(filepath.Join(dir, "sub", "ABCDEF0123456789"), pkg, 0644)
++	os.WriteFile(filepath.Join(dir, "readme.nfo"), make([]byte, 0x400), 0644)
++	os.WriteFile(filepath.Join(dir, "junk"), make([]byte, 0x400), 0644)
++	got := findDLCPackages(dir)
++	if len(got) != 1 || got[0].titleID != "4D53082D" || got[0].typeDir != "00000002" {
++		t.Fatalf("got %+v", got)
 +	}
 +}
 diff --git a/src/server/services/content/content_tu_test.go b/src/server/services/content/content_tu_test.go
