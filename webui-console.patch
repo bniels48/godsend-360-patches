@@ -1268,10 +1268,56 @@ index c5deb8d..e6a4ca5 100644
  	})
  }
 diff --git a/integration/webui_queue.go b/integration/webui_queue.go
-index da5e0cb..31c2768 100644
+index da5e0cb..4eaafca 100644
 --- a/integration/webui_queue.go
 +++ b/integration/webui_queue.go
-@@ -192,7 +192,7 @@ func normalizeQueueItem(in *queueItem) (queueItem, error) {
+@@ -35,15 +35,16 @@ const (
+ )
+ 
+ type queueItem struct {
+-	ID          string `json:"id"`
+-	Game        string `json:"game"`
+-	Platform    string `json:"platform"`
+-	Source      string `json:"source"`
+-	IP          string `json:"ip"`
+-	Drive       string `json:"drive"`
+-	InstallType string `json:"installType"`
+-	Held        bool   `json:"held"`
+-	Error       string `json:"error,omitempty"`
++	ID           string `json:"id"`
++	Game         string `json:"game"`
++	Platform     string `json:"platform"`
++	Source       string `json:"source"`
++	IP           string `json:"ip"`
++	Drive        string `json:"drive"`
++	InstallType  string `json:"installType"`
++	KeepOriginal bool   `json:"keepOriginal,omitempty"`
++	Held         bool   `json:"held"`
++	Error        string `json:"error,omitempty"`
+ }
+ 
+ type queueState struct {
+@@ -172,12 +173,13 @@ func normalizeQueueItem(in *queueItem) (queueItem, error) {
+ 		return queueItem{}, badQueueRequest("item is required")
+ 	}
+ 	item := queueItem{
+-		Game:        strings.TrimSpace(in.Game),
+-		Platform:    strings.TrimSpace(in.Platform),
+-		Source:      strings.ToLower(strings.TrimSpace(in.Source)),
+-		IP:          strings.TrimSpace(in.IP),
+-		Drive:       strings.TrimSpace(in.Drive),
+-		InstallType: strings.ToLower(strings.TrimSpace(in.InstallType)),
++		Game:         strings.TrimSpace(in.Game),
++		Platform:     strings.TrimSpace(in.Platform),
++		Source:       strings.ToLower(strings.TrimSpace(in.Source)),
++		IP:           strings.TrimSpace(in.IP),
++		Drive:        strings.TrimSpace(in.Drive),
++		InstallType:  strings.ToLower(strings.TrimSpace(in.InstallType)),
++		KeepOriginal: in.KeepOriginal,
+ 	}
+ 	if item.Game == "" || len(item.Game) > 300 || strings.ContainsAny(item.Game, "\x00\r\n") {
+ 		return queueItem{}, badQueueRequest("game is required")
+@@ -192,7 +194,7 @@ func normalizeQueueItem(in *queueItem) (queueItem, error) {
  		item.Drive = "Hdd1:"
  	}
  	switch item.Source {
@@ -1280,6 +1326,29 @@ index da5e0cb..31c2768 100644
  	default:
  		return queueItem{}, badQueueRequest("unknown source %q", item.Source)
  	}
+@@ -545,6 +547,7 @@ func (d *Deps) releaseQueueItem(item queueItem) error {
+ 	}
+ 	result, err := call(d.handleTrigger, "/trigger", url.Values{
+ 		"game": {item.Game}, "platform": {item.Platform}, "source": {item.Source}, "install_type": {item.InstallType},
++		"keep_original": {map[bool]string{true: "1", false: ""}[item.KeepOriginal]},
+ 	})
+ 	if err != nil {
+ 		return err
+diff --git a/integration/webui_queue_test.go b/integration/webui_queue_test.go
+index 1eab20d..d4ed997 100644
+--- a/integration/webui_queue_test.go
++++ b/integration/webui_queue_test.go
+@@ -382,3 +382,10 @@ func TestISOUploadStoresCompleteFilesOnly(t *testing.T) {
+ 		t.Fatal("truncated upload left a .part file")
+ 	}
+ }
++
++func TestNormalizeQueueItemKeepsKeepOriginal(t *testing.T) {
++	item, err := normalizeQueueItem(&queueItem{Game: "Halo 3", IP: "10.0.0.20", Source: "minerva", KeepOriginal: true})
++	if err != nil || !item.KeepOriginal {
++		t.Fatalf("item=%+v err=%v", item, err)
++	}
++}
 diff --git a/integration/webui_retry.go b/integration/webui_retry.go
 new file mode 100644
 index 0000000..e20d195
@@ -3080,7 +3149,7 @@ index 47d60ee..951638b 100644
  } catch (error) {
    console.error(error.message)
 diff --git a/src/App.tsx b/src/App.tsx
-index b489b1f..78b7a23 100644
+index b489b1f..269c56b 100644
 --- a/src/App.tsx
 +++ b/src/App.tsx
 @@ -1,13 +1,14 @@
@@ -3165,7 +3234,13 @@ index b489b1f..78b7a23 100644
      </article>)}
    </div>
  }
-@@ -134,7 +151,9 @@ function QueueDialog({ game, platform, source, ip, defaultDrive, onClose, onQueu
+@@ -129,12 +146,15 @@ function QueueDialog({ game, platform, source, ip, defaultDrive, onClose, onQueu
+   const [drives, setDrives] = useState<string[]>([])
+   const [drive, setDrive] = useState(defaultDrive || 'Hdd1:')
+   const [installType, setInstallType] = useState<InstallType>('god')
++  const [keepOriginal, setKeepOriginal] = useState(false)
+   const [notes, setNotes] = useState('')
+   const [discInfo, setDiscInfo] = useState<DiscInfo | null>(null)
    const [cover, setCover] = useState<string | null>(null)
    const [busy, setBusy] = useState(false)
    const [error, setError] = useState<unknown>(null)
@@ -3176,16 +3251,16 @@ index b489b1f..78b7a23 100644
  
    useEffect(() => {
      let active = true
-@@ -158,7 +177,7 @@ function QueueDialog({ game, platform, source, ip, defaultDrive, onClose, onQueu
+@@ -158,7 +178,7 @@ function QueueDialog({ game, platform, source, ip, defaultDrive, onClose, onQueu
      if (!isIp(ip)) { setError(new LocalizedError('ipRequiredBeforeQueue')); return }
      setBusy(true); setError(null)
      try {
 -      const entry = { game, platform, source, ip: ip.trim(), drive, installType: hasMethods ? installType : 'god' as InstallType }
-+      const entry = { game, platform, source, ip: ip.trim(), drive, installType: hasMethods ? installType : fixedInstallType }
++      const entry = { game, platform, source, ip: ip.trim(), drive, installType: hasMethods ? installType : fixedInstallType, keepOriginal: source !== 'local' && keepOriginal }
        if (target === 'wishlist') { await addToWishlist(entry); onWishlisted() }
        else onQueued(await enqueueGame(entry))
      } catch (cause) { setError(cause) }
-@@ -169,9 +188,9 @@ function QueueDialog({ game, platform, source, ip, defaultDrive, onClose, onQueu
+@@ -169,9 +189,9 @@ function QueueDialog({ game, platform, source, ip, defaultDrive, onClose, onQueu
      <section className="modal" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
        <div className="modal-head"><span className="eyebrow">{t('sendToXbox')}</span><button className="icon-button" aria-label={t('close')} onClick={onClose}>×</button></div>
        <h2 id="dialog-title">{game}</h2>
@@ -3197,7 +3272,15 @@ index b489b1f..78b7a23 100644
        {discInfo && <div className="queue-disc-details"><span className="eyebrow">{t('discInfo')} · {t(discInfo.probed ? 'discInfoExact' : 'discInfoEstimated')}</span><div><span>{t('titleId')}: <strong>{discInfo.title_id || '—'}</strong></span><span>{t('disc', { number: discInfo.disc_number || '?', count: discInfo.disc_count || '?' })}</span><span>{t('recommendedFormat')}: <strong>{discInfo.recommendation?.toUpperCase() || '—'}</strong></span></div></div>}
        <label className="field"><span>{t('destinationDrive')}</span>
          <select value={drive} onChange={event => setDrive(event.target.value)}>
-@@ -199,6 +218,8 @@ export default function App() {
+@@ -183,6 +203,7 @@ function QueueDialog({ game, platform, source, ip, defaultDrive, onClose, onQueu
+           <input type="radio" name="installType" checked={installType === type} onChange={() => setInstallType(type)} />{type.toUpperCase()}
+         </label>)}
+       </fieldset>}
++      {source !== 'local' && <label className="check-field keep-original"><input type="checkbox" checked={keepOriginal} onChange={event => setKeepOriginal(event.target.checked)} />{t('keepOriginal')}</label>}
+       {notes && <p className="hint">{notes}</p>}
+       {Boolean(error) && <p className="inline-error">{message(error, t)}</p>}
+       <div className="modal-actions"><button className="button secondary" onClick={onClose}>{t('cancel')}</button><button className="button secondary" disabled={busy} onClick={() => void submit('wishlist')}>{t('addToWishlist')}</button><button className="button primary" disabled={busy} onClick={() => void submit('queue')}>{busy ? t('sending') : t('addToQueue')}</button></div>
+@@ -199,6 +220,8 @@ export default function App() {
    const [limit, setLimit] = useState(() => readRouteState().limit)
    const [catalog, setCatalog] = useState<BrowseResult>({ games: [] })
    const [romSystems, setRomSystems] = useState<Array<{ id: string; name: string }>>([])
@@ -3206,7 +3289,7 @@ index b489b1f..78b7a23 100644
    const [catalogState, setCatalogState] = useState<'loading' | 'ready' | 'error'>('loading')
    const [catalogError, setCatalogError] = useState<unknown>(null)
    const [config, setConfig] = useState<ServerConfig | null>(null)
-@@ -304,10 +325,37 @@ export default function App() {
+@@ -304,10 +327,37 @@ export default function App() {
      if (xboxIp) void checkXbox(xboxIp)
    }, [xboxIp, checkXbox])
  
@@ -3244,7 +3327,7 @@ index b489b1f..78b7a23 100644
      setXboxIp(next)
      setXboxState('idle'); setXboxError(null); setNotice('xboxIpSaved')
    }
-@@ -382,8 +430,8 @@ export default function App() {
+@@ -382,8 +432,8 @@ export default function App() {
          <div className="page-intro"><span className="eyebrow">{t('libraryEyebrow')}</span><h1>{t('chooseNextGame')}</h1><p>{t('exploreAvailable')}</p></div>
          <div className="catalog-layout"><section className="catalog-panel">
            <div className="section-heading"><div><span className="eyebrow">{t('source')}</span><h2>{t('exploreCatalog')}</h2></div><button className="icon-button" onClick={refreshCatalog} title={t('refreshCatalog')} aria-label={t('refreshCatalog')}>↻</button></div>
@@ -3255,7 +3338,7 @@ index b489b1f..78b7a23 100644
            {source === 'local' && <IsoUpload onUploaded={() => void refreshCatalog()} />}
            <div className="search-row"><label className="search-field"><span aria-hidden="true">⌕</span><input value={search} onChange={event => { setSearch(event.target.value); setLimit(80) }} placeholder={t('searchPlaceholder')} aria-label={t('searchGames')} /></label><span className="result-count">{t(filtered.length === 1 ? 'oneTitle' : 'manyTitles', { count: filtered.length })}</span></div>
            <div className="catalog-results">
-@@ -394,10 +442,10 @@ export default function App() {
+@@ -394,10 +444,10 @@ export default function App() {
              {catalogState === 'ready' && !catalog.loading && filtered.slice(0, limit).map((game, index) => <button className="game-row" key={`${serverUrl}-${source}-${game}-${index}`} onClick={() => setSelected(game)}><span className="game-index">{String(index + 1).padStart(3, '0')}</span><CatalogCover game={game} source={source} /><span className="game-title">{game}</span><span className="game-action">{t('add')} <span aria-hidden="true">↗</span></span></button>)}
              {filtered.length > limit && <button className="load-more" onClick={() => setLimit(value => value + 80)}>{t('showMoreTitles', { count: Math.min(80, filtered.length - limit) })}</button>}
            </div>
@@ -3269,7 +3352,7 @@ index b489b1f..78b7a23 100644
        {page === 'wishlist' && <Wishlist scheduler={scheduler} xboxIp={xboxIp} />}
  
 diff --git a/src/api.ts b/src/api.ts
-index 6a89686..9e8dd0d 100644
+index 6a89686..9f1488a 100644
 --- a/src/api.ts
 +++ b/src/api.ts
 @@ -1,11 +1,17 @@
@@ -3550,12 +3633,58 @@ index 6a89686..9e8dd0d 100644
  const artworkSlots: Record<string, { slot: number; prefix: string; group?: 'GL' | 'SS' }> = {
    icon: { slot: 0, prefix: 'GL', group: 'GL' },
    banner: { slot: 1, prefix: 'GL', group: 'GL' },
-@@ -426,6 +604,7 @@ export async function queueGame(args: {
+@@ -412,9 +590,9 @@ export async function getDiscInfo(game: string): Promise<DiscInfo | null> {
+ }
+ 
+ export async function queueGame(args: {
+-  game: string; platform: string; source: Source; ip: string; drive: string; installType: InstallType
++  game: string; platform: string; source: Source; ip: string; drive: string; installType: InstallType; keepOriginal?: boolean
+ }): Promise<string> {
+-  const { game, platform, source, ip, drive, installType } = args
++  const { game, platform, source, ip, drive, installType, keepOriginal } = args
+   const registration = await (await request(query('/register', {
+     game, ip, drive, platform: source === 'local' ? 'local' : platform,
+     mode: 'ftp', install_type: installType,
+@@ -422,18 +600,19 @@ export async function queueGame(args: {
+   if (registration.error) throw new Error(registration.error)
+   const result = await (await request(query('/trigger', {
+     game, platform: source === 'local' ? 'local' : platform,
+-    source, install_type: installType,
++    source, install_type: installType, ...(keepOriginal ? { keep_original: '1' } : {}),
    }))).json()
    if (result.error) throw new Error(result.error)
    if (result.status === 'local_unavailable') throw new ApiError('localUnavailable')
 +  if (result.status === 'dlxb_unavailable') throw new Error(result.message || 'Not found in the dlxbgame list')
    return result.status || 'triggered'
+ }
+ 
+-export type QueueItem = { id: string; game: string; platform: string; source: Source; ip: string; drive: string; installType: InstallType; held: boolean; error?: string }
++export type QueueItem = { id: string; game: string; platform: string; source: Source; ip: string; drive: string; installType: InstallType; keepOriginal?: boolean; held: boolean; error?: string }
+ export type SchedulerState = { paused: boolean; maxConcurrent: number; wishlist: QueueItem[]; pending: QueueItem[]; skipped?: string[] }
+-export type QueueEntry = { game: string; platform: string; source: Source; ip: string; drive: string; installType: InstallType }
++export type QueueEntry = { game: string; platform: string; source: Source; ip: string; drive: string; installType: InstallType; keepOriginal?: boolean }
+ export type SchedulerAction =
+-  | { action: 'enqueue' | 'wishlist_add'; item: { game: string; platform: string; source: string; ip: string; drive: string; installType: string } }
++  | { action: 'enqueue' | 'wishlist_add'; item: { game: string; platform: string; source: string; ip: string; drive: string; installType: string; keepOriginal?: boolean } }
+   | { action: 'wishlist_send'; ids?: string[] }
+   | { action: 'wishlist_update'; id: string; drive?: string; installType?: InstallType }
+   | { action: 'move'; id: string; direction: 'up' | 'down' | 'top' | 'bottom' }
+@@ -450,7 +629,7 @@ export async function schedulerAction(action: SchedulerAction): Promise<Schedule
+ }
+ 
+ function queueEntryBody(entry: QueueEntry) {
+-  return { game: entry.game, platform: entry.source === 'local' ? 'local' : entry.platform, source: entry.source, ip: entry.ip, drive: entry.drive, installType: entry.installType }
++  return { game: entry.game, platform: entry.source === 'local' ? 'local' : entry.platform, source: entry.source, ip: entry.ip, drive: entry.drive, installType: entry.installType, keepOriginal: Boolean(entry.keepOriginal) }
+ }
+ 
+ export async function addToWishlist(entry: QueueEntry): Promise<void> {
+@@ -465,7 +644,7 @@ export async function enqueueGame(entry: QueueEntry): Promise<string> {
+     return 'queued'
+   } catch (error) {
+     if (!(error instanceof HttpError) || (error.status !== 404 && error.status !== 405)) throw error
+-    return queueGame({ game: entry.game, platform: entry.platform, source: entry.source, ip: entry.ip, drive: entry.drive, installType: entry.installType })
++    return queueGame({ game: entry.game, platform: entry.platform, source: entry.source, ip: entry.ip, drive: entry.drive, installType: entry.installType, keepOriginal: entry.keepOriginal })
+   }
  }
  
 @@ -523,6 +702,50 @@ export async function removeFtpJob(id: number): Promise<void> { await request(qu
@@ -3695,10 +3824,10 @@ index 0000000..b01f4ee
 +  return storedAuroraRoot()
 +}
 diff --git a/src/i18n.tsx b/src/i18n.tsx
-index 1e33419..3f86a2c 100644
+index 1e33419..08d78ee 100644
 --- a/src/i18n.tsx
 +++ b/src/i18n.tsx
-@@ -10,7 +10,60 @@ const en = {
+@@ -10,7 +10,61 @@ const en = {
    brandDescriptor: 'WEB CONSOLE',
    catalog: 'Catalog',
    queue: 'Queue',
@@ -3747,6 +3876,7 @@ index 1e33419..3f86a2c 100644
 +  vpnNeedAll: 'Enter your username, password and a server location.',
 +  vpnDone: 'Done. The VPN is connected through {region}.',
 +  vpnRegionsFailed: 'Could not load the server list. Check the tunnel and reload.',
++  keepOriginal: 'Keep a copy of the original file in the Downloads folder',
 +  cleanupTitle: 'Finished uploads',
 +  cleanupHint: 'How long a finished upload stays in the job queue before it is removed, along with the files kept for Retry upload. -1 keeps it until you remove it yourself (kept files are still capped at 100 GB). 0 removes it as soon as the upload finishes, so Retry upload will not be available.',
 +  cleanupMinutes: 'Remove after (minutes)',
@@ -3760,7 +3890,7 @@ index 1e33419..3f86a2c 100644
    server: 'SERVER',
    serverConnected: 'GODsend connected',
    noConnection: 'Disconnected',
-@@ -83,7 +136,7 @@ const en = {
+@@ -83,7 +137,7 @@ const en = {
    destination: 'DESTINATION',
    defaultDrive: 'Default drive: {drive}',
    configureConsole: 'Set your console address to send games.',
@@ -3769,7 +3899,7 @@ index 1e33419..3f86a2c 100644
    processingFtp: 'PROCESSING / FTP',
    workInProgress: 'Work in progress.',
    queueRefreshHint: 'The queue refreshes every five seconds.',
-@@ -105,11 +158,15 @@ const en = {
+@@ -105,11 +159,15 @@ const en = {
    sourceMinerva: 'Minerva',
    sourceIa: 'Internet Archive',
    sourceRom: 'Retro ROMs',
@@ -3785,7 +3915,7 @@ index 1e33419..3f86a2c 100644
    platformXbox360: 'Xbox 360',
    platformXbox: 'Original Xbox',
    platformXbla: 'XBLA',
-@@ -164,6 +221,9 @@ const en = {
+@@ -164,6 +222,9 @@ const en = {
    titleUpdates: 'Title updates',
    installed: 'Installed',
    active: 'Active',
@@ -3795,7 +3925,7 @@ index 1e33419..3f86a2c 100644
    install: 'Install',
    activate: 'Activate',
    deactivate: 'Deactivate',
-@@ -198,7 +258,17 @@ const en = {
+@@ -198,7 +259,17 @@ const en = {
    xboxLibraryTitle: 'Browse games installed on your Xbox.',
    xboxLibraryDescription: 'Read Aurora’s game database over FTP, inspect title metadata, and move a game to another drive.',
    auroraRoot: 'Aurora root path',
@@ -3813,7 +3943,7 @@ index 1e33419..3f86a2c 100644
    chooseLocalFolder: 'Choose local folder',
    refreshLibrary: 'Load / refresh library',
    syncLibraryArtwork: 'Sync artwork for library',
-@@ -346,7 +416,60 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -346,7 +417,61 @@ const ptBr: Record<keyof typeof en, string> = {
    brandDescriptor: 'CONSOLE WEB',
    catalog: 'Catálogo',
    queue: 'Fila',
@@ -3862,6 +3992,7 @@ index 1e33419..3f86a2c 100644
 +  vpnNeedAll: 'Informe usuário, senha e uma localização de servidor.',
 +  vpnDone: 'Pronto. A VPN está conectada por {region}.',
 +  vpnRegionsFailed: 'Não foi possível carregar a lista de servidores. Verifique o túnel e recarregue.',
++  keepOriginal: 'Guardar uma cópia do arquivo original na pasta Downloads',
 +  cleanupTitle: 'Envios concluídos',
 +  cleanupHint: 'Quanto tempo um envio concluído fica na fila antes de ser removido, junto com os arquivos guardados para Reenviar. -1 mantém até você remover (os arquivos guardados continuam limitados a 100 GB). 0 remove assim que o envio termina, então Reenviar não ficará disponível.',
 +  cleanupMinutes: 'Remover após (minutos)',
@@ -3875,7 +4006,7 @@ index 1e33419..3f86a2c 100644
    server: 'SERVIDOR',
    serverConnected: 'GODsend conectado',
    noConnection: 'Sem conexão',
-@@ -419,7 +542,7 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -419,7 +544,7 @@ const ptBr: Record<keyof typeof en, string> = {
    destination: 'DESTINO',
    defaultDrive: 'Unidade padrão: {drive}',
    configureConsole: 'Configure o endereço do console para enviar jogos.',
@@ -3884,7 +4015,7 @@ index 1e33419..3f86a2c 100644
    processingFtp: 'PROCESSAMENTO / FTP',
    workInProgress: 'Trabalhos em andamento.',
    queueRefreshHint: 'A fila é atualizada a cada cinco segundos.',
-@@ -441,11 +564,15 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -441,11 +566,15 @@ const ptBr: Record<keyof typeof en, string> = {
    sourceMinerva: 'Minerva',
    sourceIa: 'Internet Archive',
    sourceRom: 'ROMs retrô',
@@ -3900,7 +4031,7 @@ index 1e33419..3f86a2c 100644
    platformXbox360: 'Xbox 360',
    platformXbox: 'Xbox original',
    platformXbla: 'XBLA',
-@@ -500,6 +627,9 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -500,6 +629,9 @@ const ptBr: Record<keyof typeof en, string> = {
    titleUpdates: 'Atualizações de título',
    installed: 'Instalado',
    active: 'Ativo',
@@ -3910,7 +4041,7 @@ index 1e33419..3f86a2c 100644
    install: 'Instalar',
    activate: 'Ativar',
    deactivate: 'Desativar',
-@@ -534,7 +664,17 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -534,7 +666,17 @@ const ptBr: Record<keyof typeof en, string> = {
    xboxLibraryTitle: 'Navegue pelos jogos instalados no Xbox.',
    xboxLibraryDescription: 'Leia o banco de jogos do Aurora por FTP, consulte os dados e mova jogos para outra unidade.',
    auroraRoot: 'Caminho raiz do Aurora',
@@ -4453,7 +4584,7 @@ index 31d9f15..68d9219 100644
        <div className="section-heading"><div><span className="eyebrow">XBOX FTP</span><h2>{t('ftpCredentialTest')}</h2></div></div>
        <p>{t('ftpCredentialTestHint')}</p>
 diff --git a/src/styles.css b/src/styles.css
-index f9c8041..059642f 100644
+index f9c8041..3d201aa 100644
 --- a/src/styles.css
 +++ b/src/styles.css
 @@ -28,7 +28,7 @@ button,input,select{color:inherit}
@@ -4465,7 +4596,7 @@ index f9c8041..059642f 100644
  .save-copy-controls{display:grid;grid-template-columns:minmax(150px,1fr) auto auto;align-items:end;gap:12px;padding:14px 20px;border-top:1px solid #29393d}.check-field{display:flex;align-items:center;gap:7px;min-height:40px;color:var(--muted);font-size:10px;line-height:1.4}.check-field input{accent-color:var(--lime)}
  @media(max-width:1050px){.catalog-layout{grid-template-columns:minmax(0,1fr)}.activity-panel{display:grid;grid-template-columns:minmax(0,1fr) 220px}.activity-panel .info-block{border-top:0;border-left:1px solid var(--line)}.view-all{grid-column:1/-1}}
  @media(max-width:700px){.app-shell{display:block}.rail{position:sticky;inset:auto;top:0;width:auto;height:auto;z-index:5;min-height:0;padding:10px 15px;display:flex;flex-direction:row;align-items:center;justify-content:space-between;border-right:0;border-bottom:1px solid var(--line)}.main-content{min-height:0;margin-left:0}.brand-symbol{font-size:28px;width:28px}.brand-copy strong{font-size:17px}.brand-copy small{font-size:7px}.rail-rule,.rail-bottom{display:none}.rail nav{display:flex;gap:2px}.nav-item{font-size:0;gap:0;padding:10px}.nav-glyph{font-size:19px}.nav-count{font-size:9px;margin-left:3px}.topbar{height:44px;padding:0 20px}.language-control{margin-right:0}.language-control span,.server-label{display:none}.page-content{padding:31px 20px 40px}.page-intro{margin-bottom:27px}.page-intro h1{font-size:39px}.catalog-panel{min-height:490px}.section-heading{padding:19px 16px}.tab-row{padding:0 12px;gap:13px}.platform-row{padding:15px 16px 0}.search-row{padding:17px 16px 12px}.catalog-results{padding:0 16px 18px}.game-row{gap:8px}.game-index{width:23px}.game-action{font-size:0;opacity:1}.game-action span{font-size:17px}.activity-panel{display:block}.activity-panel .info-block{border-left:0;border-top:1px solid var(--line)}.settings-form{display:grid;padding:0 16px}.settings-panel>p{margin:18px 16px}.settings-note{margin:24px 16px 0}.server-alert{margin:15px 20px 0}}
-@@ -83,3 +83,8 @@ button,input,select{color:inherit}
+@@ -83,3 +83,9 @@ button,input,select{color:inherit}
  .catalog-cover{display:grid;place-items:center;flex:none;width:32px;height:42px;border:1px solid #40524b;background:#15231f;color:var(--lime);font:15px Impact,sans-serif;overflow:hidden}.catalog-cover img{width:100%;height:100%;object-fit:cover;display:block}.game-row{min-height:67px}
  .queue-disc-details{padding:12px;margin:12px 0;border:1px solid var(--line);background:#152321}.queue-disc-details>div{display:flex;flex-wrap:wrap;gap:8px 18px;margin-top:9px;color:var(--muted);font:11px Consolas,monospace}.queue-disc-details strong{color:var(--text)}
  .inline-content{grid-column:1/-1;padding:10px 16px 16px;background:#111d1c;border-bottom:1px solid var(--line)}.inline-content-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:4px 0 12px}.inline-content-head>div{display:grid;gap:4px}.inline-content-head strong{font-size:12px}.inline-content-panels{display:grid;gap:12px}.inline-content .content-row{padding:10px 12px}.inline-content .section-heading{padding:12px}
@@ -4474,6 +4605,7 @@ index f9c8041..059642f 100644
 +
 +.vpn-panel>p:not(.connection-message){margin:0 24px 14px}.vpn-status{font:11px Consolas,monospace;color:var(--muted)}.vpn-status.up{color:var(--lime)}.vpn-status.down{color:var(--red)}.vpn-panel .settings-grid{align-items:end}.vpn-actions{padding:0}.vpn-panel select{width:100%}
 +@media(max-width:700px){.vpn-panel>p:not(.connection-message){margin:0 16px 14px}}
++.keep-original{margin:6px 0 0;font-size:12px}
 diff --git a/src/vpn-panel.tsx b/src/vpn-panel.tsx
 new file mode 100644
 index 0000000..329583e

@@ -1,5 +1,5 @@
 diff --git a/src/server/app/config.go b/src/server/app/config.go
-index 658fec4..592601f 100644
+index 658fec4..7e0e380 100644
 --- a/src/server/app/config.go
 +++ b/src/server/app/config.go
 @@ -123,6 +123,9 @@ var IACollections = map[string][]string{
@@ -12,6 +12,23 @@ index 658fec4..592601f 100644
  	},
  	"xblig": {
  		"XBOX_360_XBLIG_1", "XBOX_360_XBLIG_2",
+@@ -328,6 +331,16 @@ func (a *App) SetupPaths() error {
+ 		return err
+ 	}
+ 
++	a.DownloadsDir = filepath.Join(filepath.Dir(a.TransferDir), "Downloads")
++	if v := strings.TrimSpace(os.Getenv("GODSEND_DOWNLOADS")); v != "" {
++		abs, err := filepath.Abs(v)
++		if err != nil {
++			return fmt.Errorf("GODSEND_DOWNLOADS: %w", err)
++		}
++		a.DownloadsDir = abs
++		a.Logf("[INFO] Downloads folder (GODSEND_DOWNLOADS): %s", a.DownloadsDir)
++	}
++
+ 	a.SaveBackupDir = a.TransferDir // default: same as transfer folder
+ 	if v := strings.TrimSpace(os.Getenv("GODSEND_SAVE_BACKUP")); v != "" {
+ 		abs, err := filepath.Abs(v)
 diff --git a/src/server/infrastructure/ftp/client.go b/src/server/infrastructure/ftp/client.go
 index 527eb38..c0a0b01 100644
 --- a/src/server/infrastructure/ftp/client.go
@@ -916,6 +933,22 @@ index 8d6eed0..eea2f29 100644
  	if err != nil {
  		return fmt.Errorf("RETR %s: %v", remotePath, err)
  	}
+diff --git a/src/server/interfaces/http/handlers.go b/src/server/interfaces/http/handlers.go
+index 58d9e7d..721f617 100644
+--- a/src/server/interfaces/http/handlers.go
++++ b/src/server/interfaces/http/handlers.go
+@@ -362,6 +362,11 @@ func (d *Deps) handleTrigger(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+ 		installType = "god"
+ 	}
+ 	d.App.InstallTypeMap.Store(gameName, installType)
++	if v := strings.TrimSpace(r.URL.Query().Get("keep_original")); v == "1" || strings.EqualFold(v, "true") {
++		d.App.KeepOriginalMap.Store(gameName, true)
++	} else {
++		d.App.KeepOriginalMap.Delete(gameName)
++	}
+ 	d.App.SuppressedJobs.Delete(gameName)
+ 
+ 	if status, exists := d.App.JobQueue.Load(gameName); exists {
 diff --git a/src/server/main.go b/src/server/main.go
 index 9144575..c5a65e1 100644
 --- a/src/server/main.go
@@ -2155,7 +2188,7 @@ index 0000000..47781d9
 +	})
 +}
 diff --git a/src/server/services/pipeline/digital.go b/src/server/services/pipeline/digital.go
-index 2f2e20c..c16814e 100644
+index 2f2e20c..1deaf5e 100644
 --- a/src/server/services/pipeline/digital.go
 +++ b/src/server/services/pipeline/digital.go
 @@ -76,7 +76,7 @@ func (s *Service) processContentInstallFromISO(gameName, safeName, isoPath strin
@@ -2177,7 +2210,15 @@ index 2f2e20c..c16814e 100644
  	} else {
  		gameDir := filepath.Join(s.App.ToolsDir, "Ready", safeName)
  		os.MkdirAll(gameDir, 0755)
-@@ -191,8 +190,7 @@ func (s *Service) ProcessGenericGame(gameName string) {
+@@ -152,6 +151,7 @@ func (s *Service) ProcessGenericGame(gameName string) {
+ 		s.App.LogStatus(gameName, "Error", fmt.Sprintf("Download: %v", err))
+ 		return
+ 	}
++	s.keepOriginal(gameName, archivePath, entry.FileName)
+ 	defer os.Remove(archivePath)
+ 
+ 	s.App.LogStatus(gameName, "Processing", "Extracting archive...")
+@@ -191,8 +191,7 @@ func (s *Service) ProcessGenericGame(gameName string) {
  				}
  				s.FTP.SchedulePendingFTP(job)
  			} else {
@@ -2187,11 +2228,27 @@ index 2f2e20c..c16814e 100644
  			}
  		} else {
  			partName := fmt.Sprintf("%s_Part1.7z", safeName)
+@@ -389,6 +388,7 @@ func (s *Service) ProcessDigital(gameName, platform string) {
+ 		s.App.LogStatus(gameName, "Error", fmt.Sprintf("Download: %v", err))
+ 		return
+ 	}
++	s.keepOriginal(gameName, archivePath, entry.FileName)
+ 	defer os.Remove(archivePath)
+ 
+ 	s.App.LogStatus(gameName, "Processing", "Extracting...")
 diff --git a/src/server/services/pipeline/dlxb.go b/src/server/services/pipeline/dlxb.go
-index 3a66869..286afe8 100644
+index 3a66869..da5e836 100644
 --- a/src/server/services/pipeline/dlxb.go
 +++ b/src/server/services/pipeline/dlxb.go
-@@ -687,8 +687,7 @@ func (s *Service) transferXEXFolderNamed(gameName, safeName, gameDir, xexFolder,
+@@ -107,6 +107,7 @@ func (s *Service) ProcessDlxbGame(gameName string, entry models.DlxbEntry, platf
+ 				s.App.LogStatus(gameName, "Error", fmt.Sprintf("Disc %d download failed: %v", d.number, err))
+ 				return
+ 			}
++			s.keepOriginal(gameName, path, filepath.Base(path))
+ 			paths = append(paths, path)
+ 		}
+ 		if len(paths) == 0 {
+@@ -687,8 +688,7 @@ func (s *Service) transferXEXFolderNamed(gameName, safeName, gameDir, xexFolder,
  			s.FTP.SchedulePendingFTP(job)
  			return true
  		}
@@ -2231,11 +2288,161 @@ index 4b91048..a8fff5f 100644
 -	}
 -	return "Title - " + titleID
 -}
+diff --git a/src/server/services/pipeline/keep_original.go b/src/server/services/pipeline/keep_original.go
+new file mode 100644
+index 0000000..682f034
+--- /dev/null
++++ b/src/server/services/pipeline/keep_original.go
+@@ -0,0 +1,77 @@
++package pipeline
++
++import (
++	"fmt"
++	"io"
++	"os"
++	"path/filepath"
++
++	"godsend/infrastructure/helpers"
++)
++
++// keepOriginal saves a copy of a game's downloaded archive in the Downloads
++// folder when the request asked for it. It hard-links where it can (the copy
++// then costs no space or time) and copies otherwise. A failure is logged and
++// never stops the install. name is the file name to keep it under.
++func (s *Service) keepOriginal(gameName, archivePath, name string) {
++	if _, ok := s.App.KeepOriginalMap.Load(gameName); !ok {
++		return
++	}
++	if err := s.copyToDownloads(archivePath, name); err != nil {
++		s.App.Logf("DOWNLOADS [%s]: could not keep a copy: %v", gameName, err)
++		return
++	}
++	s.App.Logf("DOWNLOADS [%s]: kept original %s in %s", gameName, name, s.App.DownloadsDir)
++}
++
++func (s *Service) copyToDownloads(src, name string) error {
++	if s.App.DownloadsDir == "" {
++		return fmt.Errorf("no Downloads folder is configured")
++	}
++	name = helpers.SanitizeFilename(filepath.Base(name))
++	if name == "" {
++		name = helpers.SanitizeFilename(filepath.Base(src))
++	}
++	if err := os.MkdirAll(s.App.DownloadsDir, 0755); err != nil {
++		return err
++	}
++	dest := filepath.Join(s.App.DownloadsDir, name)
++	if same, _ := sameFile(src, dest); same {
++		return nil
++	}
++	tmp := dest + ".part"
++	os.Remove(tmp)
++	if err := os.Link(src, tmp); err != nil {
++		in, openErr := os.Open(src)
++		if openErr != nil {
++			return openErr
++		}
++		defer in.Close()
++		out, createErr := os.Create(tmp)
++		if createErr != nil {
++			return createErr
++		}
++		_, copyErr := io.Copy(out, in)
++		if closeErr := out.Close(); copyErr == nil {
++			copyErr = closeErr
++		}
++		if copyErr != nil {
++			os.Remove(tmp)
++			return copyErr
++		}
++	}
++	os.Remove(dest)
++	return os.Rename(tmp, dest)
++}
++
++func sameFile(a, b string) (bool, error) {
++	ai, err := os.Stat(a)
++	if err != nil {
++		return false, err
++	}
++	bi, err := os.Stat(b)
++	if err != nil {
++		return false, err
++	}
++	return os.SameFile(ai, bi), nil
++}
+diff --git a/src/server/services/pipeline/keep_original_test.go b/src/server/services/pipeline/keep_original_test.go
+new file mode 100644
+index 0000000..d15e468
+--- /dev/null
++++ b/src/server/services/pipeline/keep_original_test.go
+@@ -0,0 +1,45 @@
++package pipeline
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"godsend/app"
++)
++
++func TestKeepOriginalOnlyWhenRequested(t *testing.T) {
++	root := t.TempDir()
++	a := &app.App{DownloadsDir: filepath.Join(root, "Downloads")}
++	s := &Service{App: a}
++	src := filepath.Join(root, "Temp", "game_digi.zip")
++	os.MkdirAll(filepath.Dir(src), 0755)
++	os.WriteFile(src, []byte("archive"), 0644)
++
++	s.keepOriginal("Game", src, "Game (USA).zip")
++	if _, err := os.Stat(filepath.Join(a.DownloadsDir, "Game (USA).zip")); err == nil {
++		t.Fatal("copy made without being asked")
++	}
++
++	a.KeepOriginalMap.Store("Game", true)
++	s.keepOriginal("Game", src, "Game (USA).zip")
++	kept := filepath.Join(a.DownloadsDir, "Game (USA).zip")
++	if data, err := os.ReadFile(kept); err != nil || string(data) != "archive" {
++		t.Fatalf("kept copy: %v %q", err, data)
++	}
++	os.Remove(src) // the pipeline deletes its working copy; the kept one must survive
++	if _, err := os.Stat(kept); err != nil {
++		t.Fatal("kept copy vanished with the working file")
++	}
++
++	// A second run replaces the earlier copy and leaves no .part file behind.
++	os.WriteFile(src, []byte("new"), 0644)
++	s.keepOriginal("Game", src, "Game (USA).zip")
++	if data, _ := os.ReadFile(kept); string(data) != "new" {
++		t.Fatalf("not replaced: %q", data)
++	}
++	entries, _ := os.ReadDir(a.DownloadsDir)
++	if len(entries) != 1 {
++		t.Fatalf("leftovers: %v", entries)
++	}
++}
 diff --git a/src/server/services/pipeline/minerva.go b/src/server/services/pipeline/minerva.go
-index 2d9511e..c52f2aa 100644
+index 2d9511e..7a27844 100644
 --- a/src/server/services/pipeline/minerva.go
 +++ b/src/server/services/pipeline/minerva.go
-@@ -128,8 +128,7 @@ func (s *Service) ProcessMinervaGenericGame(gameName string, entry models.Minerv
+@@ -42,6 +42,7 @@ func (s *Service) ProcessMinervaGame(gameName string, entry models.MinervaEntry,
+ 		s.App.LogStatus(gameName, "Error", fmt.Sprintf("Minerva torrent: %v", err))
+ 		return
+ 	}
++	s.keepOriginal(gameName, archivePath, filepath.Base(archivePath))
+ 
+ 	installType := s.App.LookupInstallType(gameName)
+ 	s.processDownloadedArchive(gameName, safeName, archivePath, installType, xboxConn, nil)
+@@ -73,6 +74,7 @@ func (s *Service) ProcessMinervaGenericGame(gameName string, entry models.Minerv
+ 		s.App.LogStatus(gameName, "Error", fmt.Sprintf("Minerva torrent: %v", err))
+ 		return
+ 	}
++	s.keepOriginal(gameName, archivePath, filepath.Base(archivePath))
+ 
+ 	s.App.LogStatus(gameName, "Processing", "Extracting archive...")
+ 	extDir := filepath.Join(s.App.ToolsDir, "Temp", safeName+"_mgext")
+@@ -128,8 +130,7 @@ func (s *Service) ProcessMinervaGenericGame(gameName string, entry models.Minerv
  			}
  			s.FTP.SchedulePendingFTP(job)
  		} else {
@@ -2245,8 +2452,16 @@ index 2d9511e..c52f2aa 100644
  		}
  	} else {
  		partName := fmt.Sprintf("%s_Part1.7z", safeName)
+@@ -169,6 +170,7 @@ func (s *Service) ProcessMinervaDigital(gameName string, entry models.MinervaEnt
+ 		s.App.LogStatus(gameName, "Error", fmt.Sprintf("Minerva torrent: %v", err))
+ 		return
+ 	}
++	s.keepOriginal(gameName, archivePath, filepath.Base(archivePath))
+ 
+ 	s.App.LogStatus(gameName, "Processing", "Extracting...")
+ 	extDir := filepath.Join(s.App.ToolsDir, "Temp", safeName+"_mdext")
 diff --git a/src/server/services/pipeline/pipeline.go b/src/server/services/pipeline/pipeline.go
-index 64ab340..38037ba 100644
+index 64ab340..259cf6c 100644
 --- a/src/server/services/pipeline/pipeline.go
 +++ b/src/server/services/pipeline/pipeline.go
 @@ -79,8 +79,7 @@ func (s *Service) ProcessLocalISO(gameName, isoPath string) {
@@ -2259,7 +2474,15 @@ index 64ab340..38037ba 100644
  		} else {
  			partName := fmt.Sprintf("%s_Part1.7z", safeName)
  			if err := utils.CreateZipFromDir(xexDir, filepath.Join(gameDir, partName)); err != nil {
-@@ -213,8 +212,7 @@ func (s *Service) ProcessGame(gameName, platform string) {
+@@ -174,6 +173,7 @@ func (s *Service) ProcessGame(gameName, platform string) {
+ 		s.App.LogStatus(gameName, "Error", fmt.Sprintf("Download: %v", err))
+ 		return
+ 	}
++	s.keepOriginal(gameName, archivePath, entry.FileName)
+ 
+ 	installType := s.App.LookupInstallType(gameName)
+ 
+@@ -213,8 +213,7 @@ func (s *Service) ProcessGame(gameName, platform string) {
  				}
  				s.FTP.SchedulePendingFTP(job)
  			} else {
@@ -2269,7 +2492,7 @@ index 64ab340..38037ba 100644
  			}
  		} else {
  			partName := fmt.Sprintf("%s_Part1.7z", safeName)
-@@ -298,9 +296,7 @@ func (s *Service) finalizeGODNamed(gameName, safeName, gameDir, godDir, titleID,
+@@ -298,9 +297,7 @@ func (s *Service) finalizeGODNamed(gameName, safeName, gameDir, godDir, titleID,
  			s.FTP.SchedulePendingFTP(job)
  			return
  		}
@@ -2280,3 +2503,25 @@ index 64ab340..38037ba 100644
  	} else {
  		s.App.LogStatus(gameName, "Processing", "Archiving for HTTP transfer...")
  		titleID, mediaID, err := helpers.BucketAndZip(s.App, godDir, gameDir, gameName, safeName)
+diff --git a/src/server/app/app.go b/src/server/app/app.go
+index 5096dd7..7b57bb4 100644
+--- a/src/server/app/app.go
++++ b/src/server/app/app.go
+@@ -20,6 +20,7 @@ type App struct {
+ 	GodsendExeDir    string // directory containing the godsend binary
+ 	TorrentTempDir   string // aria2c Minerva download staging (default ToolsDir/Temp/torrent-dl)
+ 	TransferDir      string // local ISO folder
++	DownloadsDir     string // copies of original downloads, next to TransferDir (GODSEND_DOWNLOADS)
+ 	SaveBackupDir    string // save-game backup folder
+ 	PendingFTPDir    string
+ 	ServerIP         string
+@@ -98,6 +99,9 @@ type App struct {
+ 	GamePartsMap    sync.Map
+ 	XboxConnections sync.Map
+ 	InstallTypeMap  sync.Map
++	// KeepOriginalMap holds the games whose downloaded archive is also kept
++	// in DownloadsDir (set per request by /trigger?keep_original=1).
++	KeepOriginalMap sync.Map
+ }
+ 
+ // NewApp creates an App with initialised maps.

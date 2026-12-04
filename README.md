@@ -456,6 +456,25 @@ refused.
 
 ---
 
+### 23. Keep a copy of the original download
+
+The dialog that sends a catalog game to the Xbox has a new checkbox, **Keep a
+copy of the original file in the Downloads folder**. When it is ticked, the
+archive that was downloaded (zip, 7z or rar, as the source gave it) is also saved
+in a `Downloads` folder next to the `Transfer` folder, before GODsend unpacks
+and converts it. It works for Minerva, Internet Archive, dlxbgame and ROM
+downloads and is off by default. It is also remembered when a game goes through
+the waiting queue or the wish list.
+
+The copy is a hard link where the disk allows it, so it costs no extra space or
+time. Set `GODSEND_DOWNLOADS` to put the folder somewhere else. Local-library
+games are already files you have, so the option is not shown for them. Nothing
+in the Downloads folder is ever cleaned up automatically.
+
+→ `godsend-upstream.patch` and `webui-console.patch`
+
+---
+
 ## Install
 
 ```sh
