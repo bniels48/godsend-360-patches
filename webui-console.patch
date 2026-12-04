@@ -1043,6 +1043,218 @@ index 0000000..38cae5c
 +		t.Error("kept files should be deleted with the row")
 +	}
 +}
+diff --git a/integration/webui_ia_login.go b/integration/webui_ia_login.go
+new file mode 100644
+index 0000000..d3179c7
+--- /dev/null
++++ b/integration/webui_ia_login.go
+@@ -0,0 +1,131 @@
++package http
++
++import (
++	"encoding/json"
++	"fmt"
++	"io"
++	stdhttp "net/http"
++	"net/url"
++	"sort"
++	"strings"
++	"time"
++)
++
++// Sign in to the Internet Archive with an email and password.
++//
++// Downloads need the account's cookie and S3-style keys. Instead of asking for
++// those by hand, the server exchanges the email and password for them at
++// archive.org's own login endpoint (the one the official `ia configure` tool
++// uses), saves the result like the manual fields did, and forgets the
++// password. The password is never stored, logged or sent back to the browser.
++
++var iaLoginURL = "https://archive.org/services/xauthn/?op=login"
++
++type iaLoginRequest struct {
++	Email    string `json:"email"`
++	Password string `json:"password"`
++}
++
++type iaLoginResponse struct {
++	Success bool `json:"success"`
++	Values  struct {
++		Reason  string            `json:"reason"`
++		Cookies map[string]string `json:"cookies"`
++		S3      struct {
++			Access string `json:"access"`
++			Secret string `json:"secret"`
++		} `json:"s3"`
++	} `json:"values"`
++}
++
++func iaLoginReason(reason string) string {
++	switch reason {
++	case "account_not_found":
++		return "The Internet Archive has no account with that email."
++	case "account_bad_password":
++		return "The Internet Archive rejected that password."
++	case "account_locked":
++		return "That Internet Archive account is locked."
++	case "":
++		return "The Internet Archive refused the sign-in."
++	}
++	return "The Internet Archive refused the sign-in (" + reason + ")."
++}
++
++// iaFetchCredentials returns the cookie header and authorization header value.
++func iaFetchCredentials(email, password string) (cookie, authorization string, err error) {
++	form := url.Values{"email": {email}, "password": {password}}
++	client := &stdhttp.Client{Timeout: 25 * time.Second}
++	resp, err := client.PostForm(iaLoginURL, form)
++	if err != nil {
++		return "", "", fmt.Errorf("could not reach the Internet Archive: check the VPN and try again")
++	}
++	defer resp.Body.Close()
++	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
++	var parsed iaLoginResponse
++	if json.Unmarshal(body, &parsed) != nil {
++		return "", "", fmt.Errorf("the Internet Archive sent an unexpected reply (HTTP %d)", resp.StatusCode)
++	}
++	if !parsed.Success {
++		return "", "", fmt.Errorf("%s", iaLoginReason(parsed.Values.Reason))
++	}
++	names := make([]string, 0, len(parsed.Values.Cookies))
++	for name := range parsed.Values.Cookies {
++		names = append(names, name)
++	}
++	sort.Strings(names)
++	var parts []string
++	for _, name := range names {
++		if value := parsed.Values.Cookies[name]; validIAHeaderValue(name+value, 4096) && !strings.ContainsAny(name+value, ";\r\n") {
++			parts = append(parts, name+"="+value)
++		}
++	}
++	cookie = strings.Join(parts, "; ")
++	if access, secret := parsed.Values.S3.Access, parsed.Values.S3.Secret; access != "" && secret != "" {
++		authorization = "LOW " + access + ":" + secret
++		if !validIAHeaderValue(authorization, 1024) {
++			authorization = ""
++		}
++	}
++	if cookie == "" && authorization == "" {
++		return "", "", fmt.Errorf("signed in, but the Internet Archive returned no credentials")
++	}
++	return cookie, authorization, nil
++}
++
++func (d *Deps) handleWebUIIALogin(w stdhttp.ResponseWriter, r *stdhttp.Request) {
++	w.Header().Set("Content-Type", "application/json")
++	w.Header().Set("Cache-Control", "no-store")
++	if r.Method != stdhttp.MethodPost {
++		jsonError(w, stdhttp.StatusMethodNotAllowed, "POST required")
++		return
++	}
++	var req iaLoginRequest
++	if err := json.NewDecoder(stdhttp.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
++		jsonError(w, stdhttp.StatusBadRequest, "invalid JSON body")
++		return
++	}
++	req.Email = strings.TrimSpace(req.Email)
++	if req.Email == "" || req.Password == "" || len(req.Email) > 254 || len(req.Password) > 256 {
++		jsonError(w, stdhttp.StatusBadRequest, "Enter your Internet Archive email and password.")
++		return
++	}
++	cookie, authorization, err := iaFetchCredentials(req.Email, req.Password)
++	req.Password = ""
++	if err != nil {
++		jsonError(w, stdhttp.StatusUnauthorized, err.Error())
++		return
++	}
++	settings := d.readWebUISettings()
++	settings.IACookie = cookie
++	settings.IAAuthorization = authorization
++	if err := d.writeWebUISettings(settings); err != nil {
++		jsonError(w, 500, err.Error())
++		return
++	}
++	d.applyIAAuth(cookie, authorization)
++	if d.App != nil {
++		d.App.Logf("WEBUI: signed in to the Internet Archive (credentials saved)")
++	}
++	json.NewEncoder(w).Encode(settings.view())
++}
+diff --git a/integration/webui_ia_login_test.go b/integration/webui_ia_login_test.go
+new file mode 100644
+index 0000000..116544b
+--- /dev/null
++++ b/integration/webui_ia_login_test.go
+@@ -0,0 +1,69 @@
++package http
++
++import (
++	"encoding/json"
++	stdhttp "net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++)
++
++func fakeIA(t *testing.T, reply string) {
++	t.Helper()
++	var gotEmail, gotPassword string
++	server := httptest.NewServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
++		r.ParseForm()
++		gotEmail, gotPassword = r.PostForm.Get("email"), r.PostForm.Get("password")
++		w.Write([]byte(reply))
++	}))
++	old := iaLoginURL
++	iaLoginURL = server.URL
++	t.Cleanup(func() { iaLoginURL = old; server.Close() })
++	_ = gotEmail
++	_ = gotPassword
++}
++
++func TestIAFetchCredentialsBuildsCookieAndAuthorization(t *testing.T) {
++	fakeIA(t, `{"success":true,"values":{"cookies":{"logged-in-user":"me%40x.com","logged-in-sig":"abc123"},"s3":{"access":"AK","secret":"SK"}}}`)
++	cookie, auth, err := iaFetchCredentials("me@x.com", "pw")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if cookie != "logged-in-sig=abc123; logged-in-user=me%40x.com" || auth != "LOW AK:SK" {
++		t.Fatalf("cookie=%q auth=%q", cookie, auth)
++	}
++}
++
++func TestIAFetchCredentialsFailures(t *testing.T) {
++	fakeIA(t, `{"success":false,"values":{"reason":"account_bad_password"}}`)
++	if _, _, err := iaFetchCredentials("me@x.com", "bad"); err == nil || !strings.Contains(err.Error(), "rejected that password") {
++		t.Fatalf("err = %v", err)
++	}
++	fakeIA(t, `{"success":true,"values":{}}`)
++	if _, _, err := iaFetchCredentials("me@x.com", "pw"); err == nil {
++		t.Fatal("empty credentials should be an error")
++	}
++	fakeIA(t, `<html>`)
++	if _, _, err := iaFetchCredentials("me@x.com", "pw"); err == nil {
++		t.Fatal("garbage reply should be an error")
++	}
++}
++
++func TestIALoginHandlerValidatesAndNeverEchoesPassword(t *testing.T) {
++	rec := httptest.NewRecorder()
++	(&Deps{}).handleWebUIIALogin(rec, httptest.NewRequest("POST", "/webui/ia/login", strings.NewReader(`{"email":"","password":""}`)))
++	if rec.Code != stdhttp.StatusBadRequest {
++		t.Fatalf("code = %d", rec.Code)
++	}
++	fakeIA(t, `{"success":false,"values":{"reason":"account_not_found"}}`)
++	rec = httptest.NewRecorder()
++	(&Deps{}).handleWebUIIALogin(rec, httptest.NewRequest("POST", "/webui/ia/login", strings.NewReader(`{"email":"a@b.c","password":"hunter2"}`)))
++	if rec.Code != stdhttp.StatusUnauthorized || strings.Contains(rec.Body.String(), "hunter2") {
++		t.Fatalf("code=%d body=%s", rec.Code, rec.Body.String())
++	}
++	var body map[string]any
++	json.Unmarshal(rec.Body.Bytes(), &body)
++	if !strings.Contains(rec.Body.String(), "no account") {
++		t.Fatalf("body = %s", rec.Body.String())
++	}
++}
 diff --git a/integration/webui_paths.go b/integration/webui_paths.go
 index c5deb8d..e6a4ca5 100644
 --- a/integration/webui_paths.go
@@ -2809,10 +3021,10 @@ index 0000000..e0a18f8
 +	}
 +}
 diff --git a/scripts/integrate.mjs b/scripts/integrate.mjs
-index 47d60ee..3ed0c0e 100644
+index 47d60ee..951638b 100644
 --- a/scripts/integrate.mjs
 +++ b/scripts/integrate.mjs
-@@ -45,6 +45,16 @@ try {
+@@ -45,6 +45,17 @@ try {
      '\tmux.HandleFunc("/webui/import-iso", d.wrap(d.handleWebUIImportISO))\n',
      '\tmux.HandleFunc("/webui/queue/state", d.wrap(d.handleWebUIQueueState))\n',
      '\tmux.HandleFunc("/webui/queue/action", d.wrap(d.handleWebUIQueueAction))\n',
@@ -2824,21 +3036,22 @@ index 47d60ee..3ed0c0e 100644
 +    '\tmux.HandleFunc("/webui/xbox/discover", d.wrap(d.handleWebUIXboxDiscover))\n',
 +    '\tmux.HandleFunc("/webui/retained", d.wrap(d.handleWebUIRetained))\n',
 +    '\tmux.HandleFunc("/webui/retry-upload", d.wrap(d.handleWebUIRetryUpload))\n',
++    '\tmux.HandleFunc("/webui/ia/login", d.wrap(d.handleWebUIIALogin))\n',
 +    '\tmux.HandleFunc("/webui/vpn", d.wrap(d.handleWebUIVPN))\n',
 +    '\tmux.HandleFunc("/webui/vpn/apply", d.wrap(d.handleWebUIVPNApply))\n',
    ]
    const anchor = '\treturn mux\n'
    const corsMarker = '\t\twebCORS(w, r)\n'
-@@ -62,7 +72,7 @@ try {
+@@ -62,7 +73,7 @@ try {
    await cp(path.join(project, 'integration/serve_webui.go'), path.join(handlers, 'serve_webui.go'))
    await cp(path.join(project, 'integration/serve_webui_test.go'), path.join(handlers, 'serve_webui_test.go'))
    await cp(path.join(project, 'integration/app_webui_events.go'), path.join(upstream, 'src/server/app/webui_events.go'))
 -  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go']) {
-+  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go', 'webui_settings.go', 'webui_aurora_cache.go', 'webui_aurora_cache_test.go', 'webui_xbox_index.go', 'webui_xbox_index_test.go', 'webui_settings_test.go', 'webui_retry.go', 'webui_retry_test.go', 'webui_cleanup.go', 'webui_cleanup_test.go', 'webui_vpn.go', 'webui_vpn_test.go']) {
++  for (const file of ['webui_upload.go', 'webui_download.go', 'webui_archive.go', 'webui_archive_test.go', 'webui_roms.go', 'webui_paths.go', 'webui_logs.go', 'webui_artwork.go', 'webui_artwork_sync.go', 'webui_thumbnail.go', 'webui_artwork_test.go', 'webui_unity_archive.go', 'webui_unity_archive_test.go', 'webui_iso_upload.go', 'webui_remote_import.go', 'webui_queue.go', 'webui_queue_test.go', 'webui_settings.go', 'webui_aurora_cache.go', 'webui_aurora_cache_test.go', 'webui_xbox_index.go', 'webui_xbox_index_test.go', 'webui_settings_test.go', 'webui_retry.go', 'webui_retry_test.go', 'webui_cleanup.go', 'webui_cleanup_test.go', 'webui_vpn.go', 'webui_vpn_test.go', 'webui_ia_login.go', 'webui_ia_login_test.go']) {
      await cp(path.join(project, 'integration', file), path.join(handlers, file))
    }
    await cp(path.join(project, 'aurora-scripts/ArchiveFallback'), path.join(upstream, 'aurora-scripts-archive-fallback'), { recursive: true, force: true })
-@@ -94,6 +104,27 @@ try {
+@@ -94,6 +105,27 @@ try {
      const preflight = `${corsMarker}\t\tif r.Method == stdhttp.MethodOptions {\n\t\t\tw.WriteHeader(stdhttp.StatusNoContent)\n\t\t\treturn\n\t\t}\n`
      await writeFile(middleware, middlewareSource.replace(corsAnchor, `${corsAnchor}${preflight}`))
    }
@@ -3056,7 +3269,7 @@ index b489b1f..78b7a23 100644
        {page === 'wishlist' && <Wishlist scheduler={scheduler} xboxIp={xboxIp} />}
  
 diff --git a/src/api.ts b/src/api.ts
-index 6a89686..224b6a3 100644
+index 6a89686..9e8dd0d 100644
 --- a/src/api.ts
 +++ b/src/api.ts
 @@ -1,11 +1,17 @@
@@ -3396,7 +3609,7 @@ index 6a89686..224b6a3 100644
  export async function getTitleUpdates(titleId: string): Promise<ContentItem[]> {
    const data = await (await request(query('/content/tu', { title_id: titleId }))).json()
    return Array.isArray(data.title_updates) ? data.title_updates : []
-@@ -571,3 +794,22 @@ export async function copySave(ip: string, drive: string, titleId: string, srcPr
+@@ -571,3 +794,23 @@ export async function copySave(ip: string, drive: string, titleId: string, srcPr
  export type IsoInfo = { titleId: string; mediaId: string; discNumber: number; discCount: number; isOriginalXbox: boolean; displayName: string }
  export async function probeIso(isoPath: string): Promise<IsoInfo> { return jsonRequest('/tools/probe-iso', { isoPath }, 'POST', 120000) }
  export async function convertIso(format: 'god' | 'xex', isoPath: string, outDir: string): Promise<{ displayName: string; outputDir: string }> { return jsonRequest(`/tools/iso2${format}`, { isoPath, outDir }, 'POST', 60 * 60 * 1000) }
@@ -3419,6 +3632,7 @@ index 6a89686..224b6a3 100644
 +export async function applyVPN(body: { username: string; password: string; region: string; force?: boolean }): Promise<VPNApplyResult> {
 +  return jsonRequest('/webui/vpn/apply', body, 'POST', 270000)
 +}
++export async function signInInternetArchive(email: string, password: string): Promise<WebUISettings> { return jsonRequest('/webui/ia/login', { email, password }, 'POST', 40000) }
 diff --git a/src/aurora-root.ts b/src/aurora-root.ts
 new file mode 100644
 index 0000000..b01f4ee
@@ -3481,10 +3695,10 @@ index 0000000..b01f4ee
 +  return storedAuroraRoot()
 +}
 diff --git a/src/i18n.tsx b/src/i18n.tsx
-index 1e33419..3892e71 100644
+index 1e33419..3f86a2c 100644
 --- a/src/i18n.tsx
 +++ b/src/i18n.tsx
-@@ -10,7 +10,52 @@ const en = {
+@@ -10,7 +10,60 @@ const en = {
    brandDescriptor: 'WEB CONSOLE',
    catalog: 'Catalog',
    queue: 'Queue',
@@ -3499,7 +3713,15 @@ index 1e33419..3892e71 100644
 +  dlxbToggle: 'Show dlxbgame.com in the catalog',
 +  dlxbHint: 'Adds disc ISOs (installed as GOD) and Jtag/RGH builds (installed as XEX) from dlxbgame.com. Its download pages sit behind Cloudflare, so set a solver above if downloads stall.',
 +  iaTitle: 'Internet Archive account',
-+  iaHint: 'Optional. Some archive.org items only download for a signed-in account. Values are stored on the GODsend server and are never shown again after saving.',
++  iaHint: 'Optional. Some archive.org items only download for a signed-in account. Sign in with your archive.org email and password. The password is used once and never saved; only the keys archive.org returns are stored on the GODsend server.',
++  iaEmail: 'archive.org email',
++  iaPassword: 'archive.org password',
++  iaSignIn: 'Sign in',
++  iaSigningIn: 'Signing in…',
++  iaSignedIn: 'Signed in. The credentials apply to the next download.',
++  iaStatusIn: 'Signed in',
++  iaStatusOut: 'Not signed in',
++  iaNeedBoth: 'Enter your archive.org email and password.',
 +  iaCookie: 'Cookie header',
 +  iaAuthorization: 'S3 authorization',
 +  credentialSet: 'set',
@@ -3538,7 +3760,7 @@ index 1e33419..3892e71 100644
    server: 'SERVER',
    serverConnected: 'GODsend connected',
    noConnection: 'Disconnected',
-@@ -83,7 +128,7 @@ const en = {
+@@ -83,7 +136,7 @@ const en = {
    destination: 'DESTINATION',
    defaultDrive: 'Default drive: {drive}',
    configureConsole: 'Set your console address to send games.',
@@ -3547,7 +3769,7 @@ index 1e33419..3892e71 100644
    processingFtp: 'PROCESSING / FTP',
    workInProgress: 'Work in progress.',
    queueRefreshHint: 'The queue refreshes every five seconds.',
-@@ -105,11 +150,15 @@ const en = {
+@@ -105,11 +158,15 @@ const en = {
    sourceMinerva: 'Minerva',
    sourceIa: 'Internet Archive',
    sourceRom: 'Retro ROMs',
@@ -3563,7 +3785,7 @@ index 1e33419..3892e71 100644
    platformXbox360: 'Xbox 360',
    platformXbox: 'Original Xbox',
    platformXbla: 'XBLA',
-@@ -164,6 +213,9 @@ const en = {
+@@ -164,6 +221,9 @@ const en = {
    titleUpdates: 'Title updates',
    installed: 'Installed',
    active: 'Active',
@@ -3573,7 +3795,7 @@ index 1e33419..3892e71 100644
    install: 'Install',
    activate: 'Activate',
    deactivate: 'Deactivate',
-@@ -198,7 +250,17 @@ const en = {
+@@ -198,7 +258,17 @@ const en = {
    xboxLibraryTitle: 'Browse games installed on your Xbox.',
    xboxLibraryDescription: 'Read Aurora’s game database over FTP, inspect title metadata, and move a game to another drive.',
    auroraRoot: 'Aurora root path',
@@ -3591,7 +3813,7 @@ index 1e33419..3892e71 100644
    chooseLocalFolder: 'Choose local folder',
    refreshLibrary: 'Load / refresh library',
    syncLibraryArtwork: 'Sync artwork for library',
-@@ -346,7 +408,52 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -346,7 +416,60 @@ const ptBr: Record<keyof typeof en, string> = {
    brandDescriptor: 'CONSOLE WEB',
    catalog: 'Catálogo',
    queue: 'Fila',
@@ -3606,7 +3828,15 @@ index 1e33419..3892e71 100644
 +  dlxbToggle: 'Mostrar dlxbgame.com no catálogo',
 +  dlxbHint: 'Adiciona ISOs de disco (instalados como GOD) e versões Jtag/RGH (instaladas como XEX) do dlxbgame.com. As páginas de download ficam atrás do Cloudflare, então configure um solucionador acima se os downloads travarem.',
 +  iaTitle: 'Conta do Internet Archive',
-+  iaHint: 'Opcional. Alguns itens do archive.org só baixam com uma conta conectada. Os valores ficam no servidor GODsend e nunca são exibidos novamente depois de salvos.',
++  iaHint: 'Opcional. Alguns itens do archive.org só baixam com uma conta conectada. Entre com o e-mail e a senha do archive.org. A senha é usada uma vez e nunca é salva; só as chaves devolvidas pelo archive.org ficam no servidor GODsend.',
++  iaEmail: 'E-mail do archive.org',
++  iaPassword: 'Senha do archive.org',
++  iaSignIn: 'Entrar',
++  iaSigningIn: 'Entrando…',
++  iaSignedIn: 'Conectado. As credenciais valem a partir do próximo download.',
++  iaStatusIn: 'Conectado',
++  iaStatusOut: 'Não conectado',
++  iaNeedBoth: 'Informe o e-mail e a senha do archive.org.',
 +  iaCookie: 'Cabeçalho Cookie',
 +  iaAuthorization: 'Autorização S3',
 +  credentialSet: 'definido',
@@ -3645,7 +3875,7 @@ index 1e33419..3892e71 100644
    server: 'SERVIDOR',
    serverConnected: 'GODsend conectado',
    noConnection: 'Sem conexão',
-@@ -419,7 +526,7 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -419,7 +542,7 @@ const ptBr: Record<keyof typeof en, string> = {
    destination: 'DESTINO',
    defaultDrive: 'Unidade padrão: {drive}',
    configureConsole: 'Configure o endereço do console para enviar jogos.',
@@ -3654,7 +3884,7 @@ index 1e33419..3892e71 100644
    processingFtp: 'PROCESSAMENTO / FTP',
    workInProgress: 'Trabalhos em andamento.',
    queueRefreshHint: 'A fila é atualizada a cada cinco segundos.',
-@@ -441,11 +548,15 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -441,11 +564,15 @@ const ptBr: Record<keyof typeof en, string> = {
    sourceMinerva: 'Minerva',
    sourceIa: 'Internet Archive',
    sourceRom: 'ROMs retrô',
@@ -3670,7 +3900,7 @@ index 1e33419..3892e71 100644
    platformXbox360: 'Xbox 360',
    platformXbox: 'Xbox original',
    platformXbla: 'XBLA',
-@@ -500,6 +611,9 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -500,6 +627,9 @@ const ptBr: Record<keyof typeof en, string> = {
    titleUpdates: 'Atualizações de título',
    installed: 'Instalado',
    active: 'Ativo',
@@ -3680,7 +3910,7 @@ index 1e33419..3892e71 100644
    install: 'Instalar',
    activate: 'Ativar',
    deactivate: 'Desativar',
-@@ -534,7 +648,17 @@ const ptBr: Record<keyof typeof en, string> = {
+@@ -534,7 +664,17 @@ const ptBr: Record<keyof typeof en, string> = {
    xboxLibraryTitle: 'Navegue pelos jogos instalados no Xbox.',
    xboxLibraryDescription: 'Leia o banco de jogos do Aurora por FTP, consulte os dados e mova jogos para outra unidade.',
    auroraRoot: 'Caminho raiz do Aurora',
@@ -4013,14 +4243,14 @@ index 0313e66..69d1c5a 100644
  
  function errorText(error: unknown): string { return error instanceof Error ? error.message : 'Unknown error' }
 diff --git a/src/settings-tools.tsx b/src/settings-tools.tsx
-index 31d9f15..6135c3b 100644
+index 31d9f15..68d9219 100644
 --- a/src/settings-tools.tsx
 +++ b/src/settings-tools.tsx
 @@ -1,6 +1,8 @@
 -import { useCallback, useEffect, useState } from 'react'
 -import { clearServerData, getArtworkSyncConfig, getCacheStatus, getDataStatus, refreshCaches, saveArtworkSyncConfig, testXboxCredentials, uploadAuroraScripts, type CacheStatus, type DataStatus } from './api'
 +import { useCallback, useEffect, useRef, useState } from 'react'
-+import { DLXB_SETTING_EVENT, clearServerData, getArtworkSyncConfig, getCacheStatus, getDataStatus, getWebUISettings, refreshCaches, saveArtworkSyncConfig, saveWebUISettings, testXboxCredentials, uploadAuroraScripts, type CacheStatus, type DataStatus } from './api'
++import { DLXB_SETTING_EVENT, clearServerData, getArtworkSyncConfig, getCacheStatus, getDataStatus, getWebUISettings, refreshCaches, saveArtworkSyncConfig, saveWebUISettings, signInInternetArchive, testXboxCredentials, uploadAuroraScripts, type CacheStatus, type DataStatus } from './api'
  import { useI18n } from './i18n'
 +import { VpnPanel } from './vpn-panel'
 +import { DEFAULT_AURORA_ROOT, auroraScriptsPath, rememberAuroraRoot, resolveAuroraRoot, storedAuroraRoot } from './aurora-root'
@@ -4055,8 +4285,8 @@ index 31d9f15..6135c3b 100644
 +  const [dlxbBusy, setDlxbBusy] = useState(false)
 +  // Credential inputs start empty every time: the server never sends stored
 +  // values back, only whether each one is set.
-+  const [iaCookie, setIaCookie] = useState('')
-+  const [iaAuth, setIaAuth] = useState('')
++  const [iaEmail, setIaEmail] = useState('')
++  const [iaPassword, setIaPassword] = useState('')
 +  const [iaCookieSet, setIaCookieSet] = useState(false)
 +  const [iaAuthSet, setIaAuthSet] = useState(false)
 +  const [iaBusy, setIaBusy] = useState(false)
@@ -4088,7 +4318,7 @@ index 31d9f15..6135c3b 100644
  
    async function perform(action: () => Promise<void>, success: string) {
      setBusy(true); setError(''); setNotice('')
-@@ -53,10 +87,82 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+@@ -53,10 +87,84 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
      finally { setTestingFtp(false) }
    }
  
@@ -4142,21 +4372,23 @@ index 31d9f15..6135c3b 100644
 +    finally { setDlxbBusy(false) }
 +  }
 +
-+  async function saveIaCredentials(clear = false) {
++  async function signInIa() {
++    if (!iaEmail.trim() || !iaPassword) { setIaMessage(t('iaNeedBoth')); return }
 +    setIaBusy(true); setIaMessage('')
 +    try {
-+      // Only send what was typed, so saving one field never wipes the other.
-+      const patch: { ia_cookie?: string; ia_authorization?: string } = {}
-+      if (clear) { patch.ia_cookie = ''; patch.ia_authorization = '' }
-+      else {
-+        if (iaCookie.trim()) patch.ia_cookie = iaCookie.trim()
-+        if (iaAuth.trim()) patch.ia_authorization = iaAuth.trim()
-+      }
-+      if (!clear && !patch.ia_cookie && !patch.ia_authorization) { setIaMessage(t('iaNothingToSave')); return }
-+      const saved = await saveWebUISettings(patch)
++      const saved = await signInInternetArchive(iaEmail.trim(), iaPassword)
 +      setIaCookieSet(Boolean(saved.ia_cookie_set)); setIaAuthSet(Boolean(saved.ia_authorization_set))
-+      setIaCookie(''); setIaAuth('')
-+      setIaMessage(t(clear ? 'iaCleared' : 'iaSaved'))
++      setIaMessage(t('iaSignedIn'))
++    } catch (cause) { setIaMessage(errorText(cause)) }
++    finally { setIaPassword(''); setIaBusy(false) }
++  }
++
++  async function signOutIa() {
++    setIaBusy(true); setIaMessage('')
++    try {
++      const saved = await saveWebUISettings({ ia_cookie: '', ia_authorization: '' })
++      setIaCookieSet(Boolean(saved.ia_cookie_set)); setIaAuthSet(Boolean(saved.ia_authorization_set))
++      setIaMessage(t('iaCleared'))
 +    } catch (cause) { setIaMessage(errorText(cause)) }
 +    finally { setIaBusy(false) }
 +  }
@@ -4172,7 +4404,7 @@ index 31d9f15..6135c3b 100644
        setArtworkMessage(t('artworkSyncSaved'))
      } catch (cause) { setArtworkMessage(errorText(cause)) }
      finally { setArtworkBusy(false) }
-@@ -74,16 +180,44 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
+@@ -74,16 +182,45 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl:
      <section className="settings-panel scripts-panel">
        <div className="section-heading"><div><span className="eyebrow">AURORA</span><h2>{t('installAuroraScripts')}</h2></div></div>
        <p>{t('installAuroraScriptsHint')}</p>
@@ -4209,11 +4441,12 @@ index 31d9f15..6135c3b 100644
 +    <section className="settings-panel ia-credentials-panel">
 +      <div className="section-heading"><div><span className="eyebrow">SOURCES</span><h2>{t('iaTitle')}</h2></div></div>
 +      <p>{t('iaHint')}</p>
-+      <div className="settings-grid">
-+        <label className="field"><span>{t('iaCookie')} · {t(iaCookieSet ? 'credentialSet' : 'credentialNotSet')}</span><input type="password" autoComplete="off" spellCheck={false} value={iaCookie} onChange={event => setIaCookie(event.target.value)} placeholder="logged-in-user=…; logged-in-sig=…" /></label>
-+        <label className="field"><span>{t('iaAuthorization')} · {t(iaAuthSet ? 'credentialSet' : 'credentialNotSet')}</span><input type="password" autoComplete="off" spellCheck={false} value={iaAuth} onChange={event => setIaAuth(event.target.value)} placeholder="LOW accesskey:secret" /></label>
-+      </div>
-+      <div className="maintenance-actions"><button className="button primary" disabled={iaBusy} onClick={() => void saveIaCredentials()}>{t('iaSave')}</button><button className="button secondary" disabled={iaBusy || (!iaCookieSet && !iaAuthSet)} onClick={() => void saveIaCredentials(true)}>{t('iaClear')}</button></div>
++      <p className={iaCookieSet || iaAuthSet ? 'vpn-status up' : 'vpn-status down'}>{t(iaCookieSet || iaAuthSet ? 'iaStatusIn' : 'iaStatusOut')}</p>
++      <form className="settings-grid" onSubmit={event => { event.preventDefault(); void signInIa() }}>
++        <label className="field"><span>{t('iaEmail')}</span><input type="email" value={iaEmail} onChange={event => setIaEmail(event.target.value)} autoComplete="username" spellCheck={false} /></label>
++        <label className="field"><span>{t('iaPassword')}</span><input type="password" value={iaPassword} onChange={event => setIaPassword(event.target.value)} autoComplete="current-password" /></label>
++        <div className="maintenance-actions vpn-actions"><button className="button primary" type="submit" disabled={iaBusy}>{iaBusy ? t('iaSigningIn') : t('iaSignIn')}</button><button className="button secondary" type="button" disabled={iaBusy || (!iaCookieSet && !iaAuthSet)} onClick={() => void signOutIa()}>{t('iaClear')}</button></div>
++      </form>
 +      {iaMessage && <p className="connection-message">{iaMessage}</p>}
 +    </section>
      <section className="settings-panel ftp-test-panel">

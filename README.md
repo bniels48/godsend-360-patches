@@ -418,6 +418,20 @@ The panel stays hidden until the helper is installed. CLI: `godsend-vpn status`,
 
 ---
 
+### 21. Sign in to the Internet Archive with email and password
+
+The Internet Archive panel asked for a raw Cookie header and an S3
+authorization string, which are easy to get wrong. It now takes your
+archive.org email and password. The server exchanges them at archive.org's own
+login endpoint (the one the official `ia` tool uses) for the cookie and keys
+downloads need, saves those exactly where the manual fields saved them, and
+forgets the password. The panel shows whether you are signed in, and Clear
+signs out.
+
+→ `webui-console.patch`
+
+---
+
 ## Install
 
 ```sh
