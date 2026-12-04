@@ -475,6 +475,19 @@ in the Downloads folder is ever cleaned up automatically.
 
 ---
 
+### 24. Source dropdown on the DLC and updates page
+
+When a game's DLC and title updates come from more than one source (Minerva,
+Internet Archive, Xbox Unity), a **Source** dropdown appears above the lists.
+Pick one to show only the downloads from that source, or leave it on "All
+sources". It lists only the sources that actually returned something for the
+game, and never hides what is already installed. Source names are now shown as
+Minerva, Internet Archive and Xbox Unity instead of their short codes.
+
+→ `webui-console.patch`
+
+---
+
 ## Install
 
 ```sh
