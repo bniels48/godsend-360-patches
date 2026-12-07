@@ -394,7 +394,7 @@ export function ContentManager({ xboxIp, drive, initialTitleId = '', initialGame
     try {
       const [discovered, updates, known] = await Promise.all([
         discoverXboxContent(xboxIp, targetDrive, id, name, { refresh: opts.refresh }),
-        getTitleUpdates(id).catch(() => [] as ContentItem[]),
+        getTitleUpdates(id, name).catch(() => [] as ContentItem[]),
         // Every update Aurora has a copy of, from the server's shared copy of
         // its database. Re-checking the console re-reads that too.
         (async () => {

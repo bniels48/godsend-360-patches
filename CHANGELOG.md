@@ -7,6 +7,15 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [2.16.1] - 2026-12-07
+
+### Fixed
+- Internet Archive title updates were never matched: the title ID lookup
+  returns XboxUnity's short names ("Modern Warfare 2", no "Call of Duty").
+  Names now match when one ends with the other on whole words, and the DLC
+  and title updates page sends the game's Aurora name (`/content/tu` takes an
+  optional `game_name`).
+
 ## [2.16.0] - 2026-12-07
 
 ### Added

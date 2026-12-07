@@ -19,7 +19,7 @@ The backend listens on port `8080` by default (configurable via Electron `Backen
 | GET | `/config` | Returns server-side config readable by Lua (currently `default_drive`) |
 | GET | `/debug` | HTML snapshot of cache, transfer folder, ready games, and active jobs for browser-side diagnostics |
 | GET | `/content/discover?titleId=<id>` | Combined DLC discovery: scans installed DLC on the Xbox plus Minerva / Internet Archive candidates for the title |
-| GET | `/content/tu?titleId=<id>` | List Title Updates from XboxUnity for the title; merges with installed TUs |
+| GET | `/content/tu?title_id=<id>[&game_name=<name>]` | List Title Updates for the title from XboxUnity, Minerva and the Internet Archive No-Intro TU set (matched by name; `game_name` helps) |
 | GET | `/content/installed?titleId=<id>` | List only the DLC / TU already installed on the Xbox for the title |
 | GET | `/content/sources?titleId=<id>` | Available download sources (Minerva, Internet Archive, XboxUnity) for a content item |
 | POST | `/content/queue` | Queue a DLC / TU download + FTP install; supports Minerva torrent and direct-URL paths |

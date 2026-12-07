@@ -91,7 +91,7 @@ func (s *Service) discoverDLCWithInstalled(manifest *models.ContentManifest, gam
 
 // DiscoverTitleUpdates fetches available Title Updates for a TitleID from XboxUnity.
 // Returns only TUs, not DLC.
-func (s *Service) DiscoverTitleUpdates(titleID string) []models.ContentItem {
+func (s *Service) DiscoverTitleUpdates(titleID string, gameNames ...string) []models.ContentItem {
 	titleID = strings.ToUpper(titleID)
 	var tus []models.ContentItem
 
@@ -102,7 +102,7 @@ func (s *Service) DiscoverTitleUpdates(titleID string) []models.ContentItem {
 	// (some games have TUs in the dlc/digital collections)
 	tus = append(tus, s.discoverFromMinerva("", titleID)...)
 	tus = append(tus, s.discoverFromIA("", titleID)...)
-	tus = append(tus, s.discoverTUsFromIA(titleID, services.LookupTitleName(titleID))...)
+	tus = append(tus, s.discoverTUsFromIA(titleID, append(gameNames, services.LookupTitleName(titleID))...)...)
 
 	// Deduplicate
 	deduped := make([]models.ContentItem, 0)
@@ -402,14 +402,30 @@ func tuNameKey(name string) string {
 	return strings.TrimSpace(tuNameNonWord.ReplaceAllString(base, " "))
 }
 
+// tuNameMatches compares normalised names on whole words: equal, or one
+// ending with the other ("call of duty modern warfare 2" and XboxUnity's
+// "modern warfare 2"). Halo 3 does not match Halo 3: ODST, which ends in
+// "odst".
+func tuNameMatches(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return a == b || strings.HasSuffix(a, " "+b) || strings.HasSuffix(b, " "+a)
+}
+
 // discoverTUsFromIA lists title updates from the Internet Archive No-Intro
-// set (IA platform "tu"). Its file names carry no title ID, so it matches the
-// game's name, exactly after normalising, so Halo 3 does not pick up Halo 3:
-// ODST's updates. The archive install path reads each package's header, so
-// the folder it lands in comes from the file, not from this match.
-func (s *Service) discoverTUsFromIA(titleID, gameName string) []models.ContentItem {
-	want := tuNameKey(gameName)
-	if want == "" {
+// set (IA platform "tu"). Its file names carry no title ID, so it matches on
+// the game's names (the caller's, such as Aurora's, plus the title ID
+// lookup). The archive install path reads each package's header, so the
+// folder it lands in comes from the file, not from this match.
+func (s *Service) discoverTUsFromIA(titleID string, gameNames ...string) []models.ContentItem {
+	var wants []string
+	for _, n := range gameNames {
+		if k := tuNameKey(n); k != "" {
+			wants = append(wants, k)
+		}
+	}
+	if len(wants) == 0 {
 		return nil
 	}
 	s.App.IAGameCacheMu.RLock()
@@ -418,7 +434,15 @@ func (s *Service) discoverTUsFromIA(titleID, gameName string) []models.ContentIt
 
 	var items []models.ContentItem
 	for _, name := range names {
-		if tuNameKey(name) != want {
+		key := tuNameKey(name)
+		matched := false
+		for _, w := range wants {
+			if tuNameMatches(key, w) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
 			continue
 		}
 		s.App.GameEntryMapMu.RLock()

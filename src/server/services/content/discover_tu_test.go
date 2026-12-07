@@ -30,6 +30,10 @@ func TestDiscoverTUsFromIAMatchesNamesExactly(t *testing.T) {
 	if len(halo) != 1 || halo[0].DisplayName != "Halo 3 (World) (v1).zip" {
 		t.Fatalf("Halo 3 picked up %+v", halo)
 	}
+	// XboxUnity's short name still finds the full No-Intro name.
+	if mw2 := s.discoverTUsFromIA("41560817", "", "Modern Warfare 3"); len(mw2) != 2 {
+		t.Fatalf("short name matched %d", len(mw2))
+	}
 	if got := s.discoverTUsFromIA("00000000", ""); got != nil {
 		t.Fatalf("unknown name matched %+v", got)
 	}

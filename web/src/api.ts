@@ -752,8 +752,8 @@ export async function refreshInstalledContent(ip: string, drive: string, titleId
   return jsonRequest<{ queued: number }>('/webui/xbox/content/refresh', { ip, drive, title_ids: titleIds.map(id => id.toUpperCase()) })
 }
 
-export async function getTitleUpdates(titleId: string): Promise<ContentItem[]> {
-  const data = await (await request(query('/content/tu', { title_id: titleId }))).json()
+export async function getTitleUpdates(titleId: string, gameName = ''): Promise<ContentItem[]> {
+  const data = await (await request(query('/content/tu', gameName ? { title_id: titleId, game_name: gameName } : { title_id: titleId }))).json()
   return Array.isArray(data.title_updates) ? data.title_updates : []
 }
 export async function queueContent(item: ContentItem, gameName: string, xboxIp: string, drive: string): Promise<void> {

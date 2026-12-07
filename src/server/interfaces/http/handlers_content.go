@@ -54,7 +54,7 @@ func (d *Deps) handleContentTitleUpdates(w stdhttp.ResponseWriter, r *stdhttp.Re
 	}
 
 	contentSvc := d.content()
-	tus := contentSvc.DiscoverTitleUpdates(titleID)
+	tus := contentSvc.DiscoverTitleUpdates(titleID, strings.TrimSpace(r.URL.Query().Get("game_name")))
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{

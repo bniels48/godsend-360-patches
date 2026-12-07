@@ -76,7 +76,7 @@ var mcpTools = []mcpTool{
 	// DLC and Title Updates
 	{"content_discover", "Installed DLC on the Xbox plus downloadable DLC candidates for a title.", "GET", "/content/discover", true, []mcpParam{
 		pTitleID, p("game_name", "string", "game name"), p("xbox_ip", "string", "Xbox IP address"), pDrive}},
-	{"content_title_updates", "Title Updates available from XboxUnity for a title.", "GET", "/content/tu", true, []mcpParam{pTitleID}},
+	{"content_title_updates", "Title Updates available from XboxUnity for a title.", "GET", "/content/tu", true, []mcpParam{pTitleID, {Name: "game_name", Type: "string", Desc: "Game name, helps match Internet Archive title updates"}}},
 	{"content_installed", "DLC and Title Updates already installed on the Xbox for a title.", "GET", "/content/installed", true, []mcpParam{
 		pTitleID, p("xbox_ip", "string", "Xbox IP address"), pDrive}},
 	{"content_sources", "Download sources for a title's content.", "GET", "/content/sources", true, []mcpParam{
