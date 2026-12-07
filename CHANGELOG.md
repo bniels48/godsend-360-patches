@@ -12,7 +12,8 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 - New `README.md` written for this project. It replaces the copied readme, so
   the original's donation badges, Discord invite, download table and links are
-  gone. Credit and license notices stay in a Credits section.
+  gone. A Credits section names and links the original GODsend 360 and web
+  console projects and their authors.
 - `scripts/refresh-release-links.sh` no longer patches the readme.
 
 ---

@@ -72,10 +72,19 @@ is in [FORK.md](FORK.md).
 
 ## Credits and license
 
-This project began as a fork of GODsend 360 by ghostyshell and the GODsend web
-console by Alan Matias, and has been developed independently since. Both are
-MIT licensed. Their license notices are kept in [LICENSE](LICENSE) and
-[THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
+This project would not exist without two others:
+
+- **[GODsend 360](https://github.com/ghostyshell/GODSend-360)** by ghostyshell.
+  The Go backend, the Aurora script, the ISO to GOD conversion, the Internet
+  Archive, Minerva and dlxbgame.com sources and the desktop app all come from
+  this project.
+- **[GODsend web console](https://github.com/alanmatiasdev/godsend-web-console)**
+  by Alan Matias. The React web console is built on this project.
+
+Thank you to both authors. This repository started as a fork of their work and
+has been developed independently since; [FORK.md](FORK.md) describes what has
+changed. Both projects are MIT licensed, and their license notices are kept in
+[LICENSE](LICENSE) and [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
 
 This project is not affiliated with dlxbgame.com, Minerva Archive or Internet
 Archive. Only download content you have the right to use.
