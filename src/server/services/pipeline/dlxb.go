@@ -236,7 +236,7 @@ func (s *Service) installExtraDiscs(gameName, safeName string, discs []discDownl
 		s.App.Logf("DLXB [%s]: Disc %d packaged as content (TitleID %s)", gameName, d.number, tid)
 	}
 
-	if len(dlcList) > 0 && ftpMode == false {
+	if len(dlcList) > 0 && !ftpMode {
 		s.updateGameINI_Parts(gameDir, gameName, titleID, mediaID, resolvedName, dlcList)
 		s.App.LogStatus(gameName, "Ready", "Ready to Install")
 		s.App.Logf("DLXB [%s]: GOD parts + %d content disc(s) ready", gameName, len(dlcList))

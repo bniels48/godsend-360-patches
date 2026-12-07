@@ -64,6 +64,7 @@ func (d *Deps) handleWebUIArchive(w stdhttp.ResponseWriter, r *stdhttp.Request) 
 	}
 	archive := zip.NewWriter(archiveFile)
 	count := 0
+	//lint:ignore S1021 the closure calls itself, so it must be declared first
 	var addFile func(remotePath, archivePath string) error
 	addFile = func(remotePath, archivePath string) error {
 		if count >= webUIArchiveMaxEntries {

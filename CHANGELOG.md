@@ -7,6 +7,16 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [2.16.3] - 2026-12-07
+
+### Fixed
+- **Push-mode installs crashed the server** (2.15.2 to 2.16.2):
+  `XboxConnection.Pushes()` called itself, a stack overflow on the first
+  install queued in Aurora's FTP mode. It now checks the mode; a test covers
+  it.
+- Static analysis clean-up: an unused texture header builder and dead
+  assignments in the RXEA codec removed.
+
 ## [2.16.2] - 2026-12-07
 
 ### Changed

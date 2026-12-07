@@ -9,19 +9,21 @@
 // but the on-disk layout is linear, not Xenos-swizzled).
 //
 // Naming convention used by Aurora:
-//   BK{TitleId}.asset - background  (slot 4)
-//   GC{TitleId}.asset - game cover  (slot 2)
-//   GL{TitleId}.asset - icon+banner (slots 0+1)
-//   SS{TitleId}.asset - screenshots (slots 5-24)
+//
+//	BK{TitleId}.asset - background  (slot 4)
+//	GC{TitleId}.asset - game cover  (slot 2)
+//	GL{TitleId}.asset - icon+banner (slots 0+1)
+//	SS{TitleId}.asset - screenshots (slots 5-24)
 //
 // This codec implements both directions:
-//   Decode: RXEA bytes  →  []image.NRGBA  (to be cached as PNG)
-//   Encode: image.Image →  RXEA bytes     (to FTP-upload directly to the console)
+//
+//	Decode: RXEA bytes  →  []image.NRGBA  (to be cached as PNG)
+//	Encode: image.Image →  RXEA bytes     (to FTP-upload directly to the console)
 //
 // References:
-//   • 010-Editor binary template by MaesterRowen & Swizzy (AuroraAssetEditor repo)
-//   • Xenia GPU emulator  - TextureFormat enum & texture_address.h tiling description
-//   • BC/DXT specification (Microsoft D3D10 compressed texture spec)
+//   - 010-Editor binary template by MaesterRowen & Swizzy (AuroraAssetEditor repo)
+//   - Xenia GPU emulator  - TextureFormat enum & texture_address.h tiling description
+//   - BC/DXT specification (Microsoft D3D10 compressed texture spec)
 package utils
 
 import (
@@ -95,15 +97,15 @@ const (
 
 // RXEADiag holds per-slot decode diagnostics (non-fatal errors and raw header fields).
 type RXEADiag struct {
-	Slot      int    `json:"slot"`
-	Offset    uint32 `json:"offset"`
-	Size      uint32 `json:"size"`
-	GpuFmt    int    `json:"gpu_fmt"`
-	Width     int    `json:"width"`
-	Height    int    `json:"height"`
-	Tiled     bool   `json:"tiled"`
-	Endian    int    `json:"endian"`
-	Error     string `json:"error,omitempty"`
+	Slot   int    `json:"slot"`
+	Offset uint32 `json:"offset"`
+	Size   uint32 `json:"size"`
+	GpuFmt int    `json:"gpu_fmt"`
+	Width  int    `json:"width"`
+	Height int    `json:"height"`
+	Tiled  bool   `json:"tiled"`
+	Endian int    `json:"endian"`
+	Error  string `json:"error,omitempty"`
 }
 
 // DecodeRXEA parses an RXEA blob and returns a decoded image for every
@@ -122,7 +124,7 @@ func DecodeRXEA(data []byte) ([]*RXEAEntry, []RXEADiag, error) {
 
 	slotMask := binary.BigEndian.Uint32(data[12:])
 
-	var out   []*RXEAEntry
+	var out []*RXEAEntry
 	var diags []RXEADiag
 	dataCursor := uint32(rxeaDataOff)
 	for i := 0; i < rxeaNumSlots; i++ {
@@ -216,8 +218,8 @@ func EncodeRXEA(slot AssetSlot, img image.Image) ([]byte, error) {
 	if slot < 0 || slot >= slotMax {
 		return nil, fmt.Errorf("rxea: invalid slot %d", slot)
 	}
-	bounds  := img.Bounds()
-	widthPx  := bounds.Dx()
+	bounds := img.Bounds()
+	widthPx := bounds.Dx()
 	heightPx := bounds.Dy()
 	if widthPx <= 0 || heightPx <= 0 {
 		return nil, fmt.Errorf("rxea: empty image")
@@ -257,22 +259,22 @@ func EncodeRXEA(slot AssetSlot, img image.Image) ([]byte, error) {
 	// Header (28 bytes)
 	binary.BigEndian.PutUint32(buf[0x00:], rxeaMagic)
 	binary.BigEndian.PutUint32(buf[0x04:], rxeaVersion)
-	binary.BigEndian.PutUint32(buf[0x08:], tiledSize)       // our own bookkeeping
+	binary.BigEndian.PutUint32(buf[0x08:], tiledSize)             // our own bookkeeping
 	binary.BigEndian.PutUint32(buf[0x0C:], uint32(1)<<uint(slot)) // populated-slot bitmask
 	// [0x10..0x1B] zero padding (screenshot count only set for SS files).
 
 	// Entry at slot index - matches Aurora's native per-entry layout.
 	eBase := rxeaTableOff + int(slot)*rxeaEntryLen
 	// [0..3]   zero marker/hash
-	binary.BigEndian.PutUint32(buf[eBase+4:],  0x00000003)
-	binary.BigEndian.PutUint32(buf[eBase+8:],  0x00000001)
+	binary.BigEndian.PutUint32(buf[eBase+4:], 0x00000003)
+	binary.BigEndian.PutUint32(buf[eBase+8:], 0x00000001)
 	// [12..23] zero
 	binary.BigEndian.PutUint32(buf[eBase+24:], 0xFFFF0000)
 	binary.BigEndian.PutUint32(buf[eBase+28:], 0xFFFF0000)
 
 	// GPU fetch constants (dw7/dw8/dw9) at entry offsets 32/36/40.
 	pitchField := uint32(alignedBW * blockSz / 128)
-	dw7 := uint32(2) | (pitchField << 22) // bit1=tiled, pitch at bits 22-30
+	dw7 := uint32(2) | (pitchField << 22)        // bit1=tiled, pitch at bits 22-30
 	dw8 := uint32(gpuFmtDXT5) | (uint32(1) << 6) // fmt + endian=8-in-16
 	dw9 := uint32(widthPx-1) | (uint32(heightPx-1) << 13)
 	binary.BigEndian.PutUint32(buf[eBase+32:], dw7)
@@ -316,12 +318,12 @@ func EncodeRXEAMulti(slots []SlotImage) ([]byte, error) {
 
 	// Validate slots and convert images up-front.
 	entries := make([]struct {
-		slot     AssetSlot
-		nrgba    *image.NRGBA
-		widthPx  int
-		heightPx int
-		bw       int
-		bh       int
+		slot      AssetSlot
+		nrgba     *image.NRGBA
+		widthPx   int
+		heightPx  int
+		bw        int
+		bh        int
 		linearDXT []byte
 	}, 0, len(slots))
 
@@ -458,12 +460,12 @@ func tiledSizeFromFetch(dw7, dw8, dw9 uint32) (uint32, error) {
 // decodeSlotFetch decodes one RXEA slot given its GPU fetch constants and raw
 // tiled DXT data.
 func decodeSlotFetch(dw7, dw8, dw9 uint32, raw []byte) (*image.NRGBA, error) {
-	tiled      := (dw7>>1)&1 == 1
+	tiled := (dw7>>1)&1 == 1
 	pitchField := int((dw7 >> 22) & 0x1FF) // row_pitch_bytes / 128
-	dataFmt    := int(dw8 & 0x3F)
-	endian     := int((dw8 >> 6) & 0x3)    // 0=none, 1=8in16, 2=8in32, 3=16in32
-	widthPx    := int(dw9&0x1FFF) + 1
-	heightPx   := int((dw9>>13)&0x1FFF) + 1
+	dataFmt := int(dw8 & 0x3F)
+	endian := int((dw8 >> 6) & 0x3) // 0=none, 1=8in16, 2=8in32, 3=16in32
+	widthPx := int(dw9&0x1FFF) + 1
+	heightPx := int((dw9>>13)&0x1FFF) + 1
 
 	blockSz, err := dxtBlockSize(dataFmt)
 	if err != nil {
@@ -478,7 +480,7 @@ func decodeSlotFetch(dw7, dw8, dw9 uint32, raw []byte) (*image.NRGBA, error) {
 	var alignedBW int
 	if pitchField > 0 {
 		pitchBytes := pitchField * 128
-		alignedBW  = pitchBytes / blockSz
+		alignedBW = pitchBytes / blockSz
 	}
 	if alignedBW < bw || alignedBW > 8192 {
 		alignedBW = alignUp(bw, 32)
@@ -547,34 +549,6 @@ func dxtBlockSize(gpuFmt int) (int, error) {
 // Texture header builder
 // ──────────────────────────────────────────────────────────────────────────────
 
-// buildTextureHeader constructs the 52-byte ASSET_PACK_TEXTURE_HEADER for a
-// tiled DXT5 texture.  The D3DResource base fields (DWORDs 0-6) are left zero;
-// Aurora's asset loader only requires the GPU_FETCH_CONSTANT fields.
-func buildTextureHeader(widthPx, heightPx, fmtCode, blockSz, alignedBW int) [52]byte {
-	var h [52]byte
-
-	// GPUTEXTURE_FETCH_CONSTANT_0 (DWORD 7, offset 28):
-	//   bit  1     : Tiled = 1
-	//   bits 22-30 : Pitch = alignedBW * blockSz / 128
-	pitchField := uint32(alignedBW * blockSz / 128)
-	dw7 := uint32(2) | (pitchField << 22) // bit1=tiled, pitch at bits 22-30
-	binary.BigEndian.PutUint32(h[28:], dw7)
-
-	// GPUTEXTURE_FETCH_CONSTANT_1 (DWORD 8, offset 32):
-	//   bits  0-5 : DataFormat
-	//   bits  6-7 : Endian = 1 (8-in-16, matches real Aurora .asset files)
-	dw8 := uint32(fmtCode) | (uint32(1) << 6)
-	binary.BigEndian.PutUint32(h[32:], dw8)
-
-	// GPUTEXTURE_FETCH_CONSTANT_2 (DWORD 9, offset 36):
-	//   bits  0-12 : Width  - 1
-	//   bits 13-25 : Height - 1
-	dw9 := uint32(widthPx-1) | (uint32(heightPx-1) << 13)
-	binary.BigEndian.PutUint32(h[36:], dw9)
-
-	return h
-}
-
 // ──────────────────────────────────────────────────────────────────────────────
 // Endian swap helpers
 // ──────────────────────────────────────────────────────────────────────────────
@@ -619,24 +593,10 @@ func decodeDXT1(linear []byte, widthPx, heightPx, bw, bh int) *image.NRGBA {
 }
 
 func decodeDXT1Block(block []byte, dst *image.NRGBA, x0, y0, imgW, imgH int, forceOpaque bool) {
-	c0 := uint16(block[0])<<8 | uint16(block[1]) // big-endian uint16 after swap → LE
-	c1 := uint16(block[2])<<8 | uint16(block[3])
-
-	// After the 8-in-32 endian swap the 8-byte block bytes are:
-	//   [3][2][1][0] [7][6][5][4]  (original PC: [0][1][2][3][4][5][6][7])
-	// So color0 is block[1]|block[0]<<8 in the swapped layout...
-	// Actually after swapEndian32 the block has been byte-reversed per 4 bytes:
-	//   swapped[0] = orig[3], swapped[1] = orig[2], swapped[2] = orig[1], swapped[3] = orig[0]
-	// For DXT1, PC format: orig[0..1]=color0 LE, orig[2..3]=color1 LE, orig[4..7]=indices LE
-	// After swap: swapped[0]=orig[3]=color1_hi, swapped[1]=orig[2]=color1_lo,
-	//             swapped[2]=orig[1]=color0_hi, swapped[3]=orig[0]=color0_lo
-	// So reading swapped[0..1] as LE uint16 gives (swapped[0]|swapped[1]<<8) = color1_hi|color1_lo<<8 = color1 BE?
-	// That doesn't match what I expect.
-	//
-	// Let me reread: after applyEndianSwap(linear, 2) the data is in PC-native LE DXT format.
-	// For DXT1, the correct read after swap is:
-	c0 = uint16(block[0]) | uint16(block[1])<<8 // LE uint16
-	c1 = uint16(block[2]) | uint16(block[3])<<8 // LE uint16
+	// The caller has already applied the Xbox endian swap, so the block is in
+	// PC-native DXT1 layout: two little-endian RGB565 colours, then indices.
+	c0 := uint16(block[0]) | uint16(block[1])<<8
+	c1 := uint16(block[2]) | uint16(block[3])<<8
 
 	var palette [4]color.NRGBA
 	palette[0] = rgb565(c0)
@@ -710,7 +670,7 @@ func decodeDXT5(linear []byte, widthPx, heightPx, bw, bh int) *image.NRGBA {
 	out := image.NewNRGBA(image.Rect(0, 0, widthPx, heightPx))
 	for by := 0; by < bh; by++ {
 		for bx := 0; bx < bw; bx++ {
-			off   := (by*bw + bx) * 16
+			off := (by*bw + bx) * 16
 			block := linear[off : off+16]
 
 			// Alpha block (bytes 0-7)
@@ -793,8 +753,8 @@ func decode8888(raw []byte, w, h int) *image.NRGBA {
 func encodeDXT5(img *image.NRGBA, bw, bh int) []byte {
 	out := make([]byte, bw*bh*16)
 	bounds := img.Bounds()
-	imgW   := bounds.Dx()
-	imgH   := bounds.Dy()
+	imgW := bounds.Dx()
+	imgH := bounds.Dy()
 
 	for by := 0; by < bh; by++ {
 		for bx := 0; bx < bw; bx++ {
