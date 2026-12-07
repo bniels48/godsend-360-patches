@@ -92,6 +92,12 @@ export async function saveArtworkSyncConfig(config: ArtworkSyncConfig): Promise<
 export type WebUISettings = {
   xbox_ip?: string; aurora_root?: string; language?: string; cf_solver_url?: string
   dlxb_enabled?: boolean
+  /** Accent colour scheme (see theme.ts). */
+  accent?: string
+  /** How the server reaches the console: auto, ftp or xbdm. */
+  xbox_transport?: string
+  /** True when GODSEND_XBOX_TRANSPORT pins the transport on the server. */
+  xbox_transport_locked?: boolean
   /** Minutes before a finished upload leaves the queue with its kept files. -1 never, 0 immediately. */
   completed_cleanup_minutes?: number
   ia_cookie?: string; ia_authorization?: string

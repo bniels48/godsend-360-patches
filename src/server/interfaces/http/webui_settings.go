@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"godsend/infrastructure/xboxfs"
 )
 
 // webUISettings is the persisted shape of the browser-independent console
@@ -22,6 +24,12 @@ type webUISettings struct {
 	// DlxbEnabled shows dlxbgame.com as a catalog source. Off by default:
 	// it is a third-party site, and the desktop app also keeps it opt-in.
 	DlxbEnabled bool `json:"dlxb_enabled"`
+	// Accent is the web UI colour scheme (web/src/theme.ts). Empty means the
+	// default.
+	Accent string `json:"accent,omitempty"`
+	// XboxTransport is how the backend reaches consoles: auto, ftp or xbdm
+	// (infrastructure/xboxfs). Empty means auto. GODSEND_XBOX_TRANSPORT wins.
+	XboxTransport string `json:"xbox_transport,omitempty"`
 	// CompletedCleanupMinutes is how long a finished upload stays in the job
 	// queue, with its kept files, before both are removed. A pointer because
 	// an unset value must mean "never" (-1), not "instantly" (0).
@@ -41,6 +49,9 @@ type webUISettingsView struct {
 	Language           string `json:"language"`
 	CFSolverURL        string `json:"cf_solver_url"`
 	DlxbEnabled        bool   `json:"dlxb_enabled"`
+	Accent             string `json:"accent"`
+	XboxTransport      string `json:"xbox_transport"`
+	XboxTransportLock  bool   `json:"xbox_transport_locked"`
 	CompletedCleanup   int    `json:"completed_cleanup_minutes"`
 	IACookieSet        bool   `json:"ia_cookie_set"`
 	IAAuthorizationSet bool   `json:"ia_authorization_set"`
@@ -61,6 +72,8 @@ func (s webUISettings) view() webUISettingsView {
 	return webUISettingsView{
 		XboxIP: s.XboxIP, AuroraRoot: s.AuroraRoot, Language: s.Language,
 		CFSolverURL: s.CFSolverURL, DlxbEnabled: s.DlxbEnabled,
+		Accent:             s.Accent,
+		XboxTransport:      xboxfs.NormalizeTransport(s.XboxTransport),
 		CompletedCleanup:   s.cleanupMinutes(),
 		IACookieSet:        strings.TrimSpace(s.IACookie) != "",
 		IAAuthorizationSet: strings.TrimSpace(s.IAAuthorization) != "",
@@ -76,6 +89,8 @@ type webUISettingsPatch struct {
 	Language         *string `json:"language"`
 	CFSolverURL      *string `json:"cf_solver_url"`
 	DlxbEnabled      *bool   `json:"dlxb_enabled"`
+	Accent           *string `json:"accent"`
+	XboxTransport    *string `json:"xbox_transport"`
 	CompletedCleanup *int    `json:"completed_cleanup_minutes"`
 	IACookie         *string `json:"ia_cookie"`
 	IAAuthorization  *string `json:"ia_authorization"`
@@ -141,6 +156,24 @@ func (d *Deps) readWebUISettings() webUISettings {
 		return webUISettings{}
 	}
 	return settings
+}
+
+// webUIAccents mirrors ACCENTS in web/src/theme.ts.
+var webUIAccents = map[string]bool{"xbox": true, "cyan": true, "magenta": true, "yellow": true, "red": true, "blue": true, "violet": true, "orange": true}
+
+func validXboxTransport(v string) bool {
+	return v == "" || v == xboxfs.TransportAuto || v == xboxfs.TransportFTP || v == xboxfs.TransportXbdm
+}
+
+// applyStoredXboxTransport restores the saved console transport at startup.
+func (d *Deps) applyStoredXboxTransport() {
+	if d.App == nil || d.App.XboxTransportFromEnv() {
+		return
+	}
+	if v := d.readWebUISettings().XboxTransport; v != "" {
+		d.App.SetXboxTransport(v)
+		d.App.Logf("WEBUI: console transport %s from saved settings", v)
+	}
 }
 
 func validWebUILanguage(language string) bool {
@@ -211,7 +244,7 @@ func (d *Deps) writeWebUISettings(settings webUISettings) error {
 func (d *Deps) handleWebUISettings(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 	if r.Method == stdhttp.MethodGet {
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(d.readWebUISettings().view())
+		json.NewEncoder(w).Encode(d.settingsView(d.readWebUISettings()))
 		return
 	}
 	if r.Method != stdhttp.MethodPost {
@@ -238,6 +271,18 @@ func (d *Deps) handleWebUISettings(w stdhttp.ResponseWriter, r *stdhttp.Request)
 	}
 	if patch.CFSolverURL != nil && !validCFSolverURL(*patch.CFSolverURL) {
 		jsonError(w, stdhttp.StatusBadRequest, "cf_solver_url must be an http(s) URL or empty")
+		return
+	}
+	if patch.Accent != nil && *patch.Accent != "" && !webUIAccents[*patch.Accent] {
+		jsonError(w, stdhttp.StatusBadRequest, "accent must be one of xbox, cyan, magenta, yellow, red, blue, violet, orange, or empty")
+		return
+	}
+	if patch.XboxTransport != nil && !validXboxTransport(*patch.XboxTransport) {
+		jsonError(w, stdhttp.StatusBadRequest, "xbox_transport must be auto, ftp, xbdm, or empty")
+		return
+	}
+	if patch.XboxTransport != nil && d.App != nil && d.App.XboxTransportFromEnv() {
+		jsonError(w, stdhttp.StatusConflict, "the console transport is pinned by GODSEND_XBOX_TRANSPORT on the server")
 		return
 	}
 	if patch.CompletedCleanup != nil && (*patch.CompletedCleanup < -1 || *patch.CompletedCleanup > maxCleanupMinutes) {
@@ -269,6 +314,12 @@ func (d *Deps) handleWebUISettings(w stdhttp.ResponseWriter, r *stdhttp.Request)
 	if patch.DlxbEnabled != nil {
 		settings.DlxbEnabled = *patch.DlxbEnabled
 	}
+	if patch.Accent != nil {
+		settings.Accent = *patch.Accent
+	}
+	if patch.XboxTransport != nil {
+		settings.XboxTransport = *patch.XboxTransport
+	}
 	if patch.CompletedCleanup != nil {
 		minutes := *patch.CompletedCleanup
 		settings.CompletedCleanupMinutes = &minutes
@@ -286,9 +337,23 @@ func (d *Deps) handleWebUISettings(w stdhttp.ResponseWriter, r *stdhttp.Request)
 	if patch.CFSolverURL != nil {
 		applyCFSolver(settings.CFSolverURL)
 	}
+	if patch.XboxTransport != nil {
+		d.App.SetXboxTransport(settings.XboxTransport)
+		d.App.Logf("WEBUI: console transport set to %s", xboxfs.NormalizeTransport(settings.XboxTransport))
+	}
 	if patch.IACookie != nil || patch.IAAuthorization != nil {
 		d.applyIAAuth(settings.IACookie, settings.IAAuthorization)
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(settings.view())
+	json.NewEncoder(w).Encode(d.settingsView(settings))
+}
+
+// settingsView adds server-side state the stored file does not hold.
+func (d *Deps) settingsView(s webUISettings) webUISettingsView {
+	v := s.view()
+	if d.App != nil {
+		v.XboxTransport = xboxfs.NormalizeTransport(d.App.XboxTransport())
+		v.XboxTransportLock = d.App.XboxTransportFromEnv()
+	}
+	return v
 }

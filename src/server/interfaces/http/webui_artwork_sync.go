@@ -98,6 +98,7 @@ func (d *Deps) handleWebUIArtworkConfig(w stdhttp.ResponseWriter, r *stdhttp.Req
 
 func (d *Deps) installWebUIHooks() {
 	d.applyStoredCFSolver()
+	d.applyStoredXboxTransport()
 	d.applyStoredIAAuth()
 	d.InstallXboxIndexHooks()
 	d.installCompletedCleanup()

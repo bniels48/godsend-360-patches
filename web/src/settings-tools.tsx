@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { ACCENTS, applyAccent, storedAccent, type Accent } from './theme'
 import { DLXB_SETTING_EVENT, clearServerData, getArtworkSyncConfig, getCacheStatus, getDataStatus, getWebUISettings, refreshCaches, saveArtworkSyncConfig, saveWebUISettings, signInInternetArchive, testXboxCredentials, uploadAuroraScripts, type CacheStatus, type DataStatus } from './api'
-import { useI18n } from './i18n'
+import { useI18n, type TranslationKey } from './i18n'
 import { VpnPanel } from './vpn-panel'
 import { DEFAULT_AURORA_ROOT, auroraScriptsPath, rememberAuroraRoot, resolveAuroraRoot, storedAuroraRoot } from './aurora-root'
 
@@ -87,6 +88,25 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl: 
     finally { setTestingFtp(false) }
   }
 
+  const [accent, setAccent] = useState<Accent>(storedAccent)
+  const [transport, setTransport] = useState('auto')
+  const [transportLocked, setTransportLocked] = useState(false)
+  const [transportMessage, setTransportMessage] = useState('')
+
+  async function chooseAccent(next: Accent) {
+    setAccent(applyAccent(next))
+    try { await saveWebUISettings({ accent: next }) } catch { /* Kept locally; the server may be older. */ }
+  }
+
+  async function chooseTransport(next: string) {
+    setTransportMessage('')
+    try {
+      const saved = await saveWebUISettings({ xbox_transport: next })
+      setTransport(saved.xbox_transport || next)
+      setTransportMessage(t('transportSaved'))
+    } catch (cause) { setTransportMessage(errorText(cause)) }
+  }
+
   useEffect(() => {
     let active = true
     void getWebUISettings()
@@ -97,6 +117,9 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl: 
         setCleanupMinutes(String(stored.completed_cleanup_minutes ?? -1))
         setIaCookieSet(Boolean(stored.ia_cookie_set))
         setIaAuthSet(Boolean(stored.ia_authorization_set))
+        if (stored.accent) setAccent(applyAccent(stored.accent))
+        setTransport(stored.xbox_transport || 'auto')
+        setTransportLocked(Boolean(stored.xbox_transport_locked))
       })
       .catch(() => { /* Older servers have no settings endpoint. */ })
     return () => { active = false }
@@ -171,6 +194,18 @@ export function ServerTools({ xboxIp, serverUrl }: { xboxIp: string; serverUrl: 
   }
 
   return <div className="settings-tools">
+    <section className="settings-panel appearance-panel">
+      <div className="section-heading"><div><span className="eyebrow">GODSEND</span><h2>{t('appearanceTitle')}</h2></div><span className="accent-swatch" aria-hidden="true" /></div>
+      <p>{t('appearanceHint')}</p>
+      <div className="settings-grid"><label className="field"><span>{t('accentColor')}</span><select value={accent} onChange={event => void chooseAccent(event.target.value as Accent)}>{ACCENTS.map(id => <option key={id} value={id}>{t(`accent_${id}` as TranslationKey)}</option>)}</select></label></div>
+    </section>
+    <section className="settings-panel transport-panel">
+      <div className="section-heading"><div><span className="eyebrow">XBOX 360</span><h2>{t('transportTitle')}</h2></div></div>
+      <p>{t('transportHint')}</p>
+      <div className="settings-grid"><label className="field"><span>{t('transportMode')}</span><select value={transport} disabled={transportLocked} onChange={event => void chooseTransport(event.target.value)}>{['auto', 'ftp', 'xbdm'].map(id => <option key={id} value={id}>{t(`transport_${id}` as TranslationKey)}</option>)}</select></label></div>
+      {transportLocked && <p className="connection-message">{t('transportLocked')}</p>}
+      {transportMessage && <p className="connection-message">{transportMessage}</p>}
+    </section>
     <section className="settings-panel maintenance-panel">
       <div className="section-heading"><div><span className="eyebrow">GODSEND</span><h2>{t('serverMaintenance')}</h2></div><button className="button secondary" disabled={busy} onClick={() => void load()}>{t('refresh')}</button></div>
       <p>{t('serverMaintenanceHint')}</p>

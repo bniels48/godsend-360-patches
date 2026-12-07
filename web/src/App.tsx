@@ -4,6 +4,7 @@ import {
   ApiError, getUnifiedQueue, removeFtpJob, removeGameJob, retryUpload, setApiBaseUrl, type AuroraGame, type BrowseResult, type DiscInfo, type InstallType, type Job, type ServerConfig, type Source,
 } from './api'
 import { useI18n, type Translate, type TranslationKey } from './i18n'
+import { applyAccent } from './theme'
 import { ContentManager, FtpManager, IsoTools, SaveManager, XboxLibrary } from './management'
 import { IsoUpload, WaitingQueue, Wishlist, useScheduler } from './queue'
 import { ServerTools } from './settings-tools'
@@ -334,6 +335,7 @@ export default function App() {
     void (async () => {
       const stored = await getWebUISettings().catch(() => null)
       if (active && stored) setDlxbEnabled(Boolean(stored.dlxb_enabled))
+      if (active && stored?.accent) applyAccent(stored.accent)
       if (!active || !stored || !stored.xbox_ip) return
       try { localStorage.setItem('godsend.xboxIp', stored.xbox_ip) } catch { /* Storage may be disabled. */ }
       setXboxIp(previous => previous === stored.xbox_ip ? previous : stored.xbox_ip as string)

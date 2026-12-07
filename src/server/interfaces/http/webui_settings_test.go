@@ -147,3 +147,32 @@ func TestApplyStoredIAAuthRespectsEnvironment(t *testing.T) {
 		t.Errorf("environment value was overridden: %q", d.App.IACookieHeader)
 	}
 }
+
+func TestWebUISettingsAccentAndTransport(t *testing.T) {
+	t.Setenv("GODSEND_XBOX_TRANSPORT", "")
+	d := newSettingsDeps(t)
+	if rec := postSettings(t, d, `{"accent":"cyan","xbox_transport":"ftp"}`); rec.Code != stdhttp.StatusOK {
+		t.Fatalf("POST status %d: %s", rec.Code, rec.Body.String())
+	}
+	var view webUISettingsView
+	get := httptest.NewRecorder()
+	d.handleWebUISettings(get, httptest.NewRequest(stdhttp.MethodGet, "/webui/settings", nil))
+	if err := json.Unmarshal(get.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.Accent != "cyan" || view.XboxTransport != "ftp" || view.XboxTransportLock {
+		t.Fatalf("view = %+v", view)
+	}
+	if d.App.XboxTransport() != "ftp" {
+		t.Fatalf("transport not applied live: %s", d.App.XboxTransport())
+	}
+	for _, bad := range []string{`{"accent":"pink"}`, `{"xbox_transport":"smb"}`} {
+		if rec := postSettings(t, d, bad); rec.Code != stdhttp.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", bad, rec.Code)
+		}
+	}
+	t.Setenv("GODSEND_XBOX_TRANSPORT", "xbdm")
+	if rec := postSettings(t, d, `{"xbox_transport":"auto"}`); rec.Code != stdhttp.StatusConflict {
+		t.Errorf("pinned transport accepted a change: %d", rec.Code)
+	}
+}
