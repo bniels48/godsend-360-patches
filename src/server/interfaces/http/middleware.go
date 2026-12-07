@@ -12,6 +12,7 @@ import (
 	"godsend/services/content"
 	"godsend/services/local"
 	"godsend/services/pipeline"
+	"godsend/services/saves"
 )
 
 // Deps holds all dependencies needed by HTTP handlers.
@@ -26,6 +27,15 @@ type Deps struct {
 	FTP      *transfer.Service
 	FTPMgr   *transfer.Manager
 	Content  *content.Service
+	Saves    *saves.Service
+}
+
+// saves returns the shared saves service (assembled for partial test Deps).
+func (d *Deps) saves() *saves.Service {
+	if d.Saves != nil {
+		return d.Saves
+	}
+	return &saves.Service{App: d.App, FTPMgr: d.FTPMgr}
 }
 
 // content returns the shared content service. Tests that build a partial

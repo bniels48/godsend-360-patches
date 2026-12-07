@@ -962,3 +962,19 @@ func formatSpeed(bytesPerSec float64) string {
 		return fmt.Sprintf("%.0f B/s", bytesPerSec)
 	}
 }
+
+// ── Helpers for services that hold their own session ──────────────────
+
+// DirEntries converts a listing to the file manager's JSON shape.
+func DirEntries(entries []xboxfs.Entry) []DirEntry { return dirEntries(entries) }
+
+// Get copies one console file to a local path over an open session.
+func Get(fs xboxfs.FS, remotePath, localPath string) error {
+	return downloadFile(fs, remotePath, localPath, nil)
+}
+
+// Put copies one local file to the console over an open session,
+// replacing any existing file.
+func Put(fs xboxfs.FS, localPath, remotePath string) error {
+	return uploadFile(fs, localPath, remotePath, nil)
+}

@@ -34,10 +34,10 @@ type ProfileSaves struct {
 var contentDrives = []string{"Usb0", "Usb1", "Hdd1", "HddX"}
 
 // findContentDrive locates a drive that has a Content directory.
-func (s *Service) findContentDrive(ip string) (string, error) {
+func (s *Service) findContentDrive(c *console, ip string) (string, error) {
 	for _, drive := range contentDrives {
 		path := fmt.Sprintf("/%s/Content", drive)
-		if _, err := s.FTPMgr.List(ip, path); err == nil {
+		if _, err := c.List(path); err == nil {
 			s.App.Logf("SAVES: found Content on /%s/Content", drive)
 			return drive, nil
 		}
@@ -46,24 +46,24 @@ func (s *Service) findContentDrive(ip string) (string, error) {
 }
 
 // resolveDrive returns the drive to use, auto-detecting if needed.
-func (s *Service) resolveDrive(ip, drive string) (string, error) {
+func (s *Service) resolveDrive(c *console, ip, drive string) (string, error) {
 	clean := strings.TrimSuffix(drive, ":")
 	if clean == "" || clean == "auto" {
-		return s.findContentDrive(ip)
+		return s.findContentDrive(c, ip)
 	}
 	return clean, nil
 }
 
 // ListAllProfiles quickly lists every profile directory under Content
 // without crawling individual titles. Used for copy-to target picker.
-func (s *Service) ListAllProfiles(ip, drive string) ([]ProfileSaves, error) {
-	cleanDrive, err := s.resolveDrive(ip, drive)
+func (s *Service) listAllProfiles(c *console, ip, drive string) ([]ProfileSaves, error) {
+	cleanDrive, err := s.resolveDrive(c, ip, drive)
 	if err != nil {
 		return nil, err
 	}
 
 	contentRoot := fmt.Sprintf("/%s/Content", cleanDrive)
-	entries, err := s.FTPMgr.List(ip, contentRoot)
+	entries, err := c.List(contentRoot)
 	if err != nil {
 		return nil, fmt.Errorf("list %s: %w", contentRoot, err)
 	}
@@ -79,7 +79,7 @@ func (s *Service) ListAllProfiles(ip, drive string) ([]ProfileSaves, error) {
 		if len(entry.Name) != 16 || !isHexString(entry.Name) {
 			continue
 		}
-		name := s.ResolveProfileName(ip, cleanDrive, entry.Name)
+		name := s.resolveProfileName(c, ip, cleanDrive, entry.Name)
 		profiles = append(profiles, ProfileSaves{ProfileID: entry.Name, ProfileName: name})
 	}
 
@@ -92,8 +92,8 @@ func (s *Service) ListAllProfiles(ip, drive string) ([]ProfileSaves, error) {
 // DiscoverSaves scans Xbox Content directory for non-zero profile IDs
 // that have save data (content type 00000001). If titleID is non-empty,
 // only counts saves for that specific title (and fuzzy variants).
-func (s *Service) DiscoverSaves(ip, drive, titleID string) ([]ProfileSaves, error) {
-	cleanDrive, err := s.resolveDrive(ip, drive)
+func (s *Service) discoverSaves(c *console, ip, drive, titleID string) ([]ProfileSaves, error) {
+	cleanDrive, err := s.resolveDrive(c, ip, drive)
 	if err != nil {
 		return nil, err
 	}
@@ -101,7 +101,7 @@ func (s *Service) DiscoverSaves(ip, drive, titleID string) ([]ProfileSaves, erro
 	contentRoot := fmt.Sprintf("/%s/Content", cleanDrive)
 	s.App.Logf("SAVES: discover on %s for title=%s", contentRoot, titleID)
 
-	entries, err := s.FTPMgr.List(ip, contentRoot)
+	entries, err := c.List(contentRoot)
 	if err != nil {
 		return nil, fmt.Errorf("list %s: %w", contentRoot, err)
 	}
@@ -136,7 +136,7 @@ func (s *Service) DiscoverSaves(ip, drive, titleID string) ([]ProfileSaves, erro
 		}
 
 		titleDir := fmt.Sprintf("%s/%s", contentRoot, entry.Name)
-		titleEntries, err := s.FTPMgr.List(ip, titleDir)
+		titleEntries, err := c.List(titleDir)
 		if err != nil {
 			continue
 		}
@@ -160,7 +160,7 @@ func (s *Service) DiscoverSaves(ip, drive, titleID string) ([]ProfileSaves, erro
 				}
 			}
 			saveDir := fmt.Sprintf("%s/%s/00000001", titleDir, te.Name)
-			saveEntries, err := s.FTPMgr.List(ip, saveDir)
+			saveEntries, err := c.List(saveDir)
 			if err != nil {
 				continue
 			}
@@ -171,7 +171,7 @@ func (s *Service) DiscoverSaves(ip, drive, titleID string) ([]ProfileSaves, erro
 		if saveCount > 0 {
 			profiles = append(profiles, ProfileSaves{
 				ProfileID:    entry.Name,
-				ProfileName:  s.ResolveProfileName(ip, cleanDrive, entry.Name),
+				ProfileName:  s.resolveProfileName(c, ip, cleanDrive, entry.Name),
 				SaveCount:    saveCount,
 				LastModified: "",
 			})
@@ -192,8 +192,8 @@ type SaveEntry struct {
 
 // ListSaveFiles lists the files inside a specific save directory.
 // Tries the exact title ID first, then fuzzy variants.
-func (s *Service) ListSaveFiles(ip, drive, titleID, profileID string) ([]SaveEntry, error) {
-	cleanDrive, err := s.resolveDrive(ip, drive)
+func (s *Service) listSaveFiles(c *console, ip, drive, titleID, profileID string) ([]SaveEntry, error) {
+	cleanDrive, err := s.resolveDrive(c, ip, drive)
 	if err != nil {
 		return nil, err
 	}
@@ -216,7 +216,7 @@ func (s *Service) ListSaveFiles(ip, drive, titleID, profileID string) ([]SaveEnt
 
 	for _, tid := range candidates {
 		savePath := fmt.Sprintf("/%s/Content/%s/%s/00000001", cleanDrive, profileID, tid)
-		entries, err := s.FTPMgr.List(ip, savePath)
+		entries, err := c.List(savePath)
 		if err != nil {
 			continue
 		}
@@ -238,7 +238,7 @@ func (s *Service) ListSaveFiles(ip, drive, titleID, profileID string) ([]SaveEnt
 
 // resolveSaveTitleID finds the actual title ID directory that contains save files.
 // Tries exact match first, then fuzzy variants (last 2 hex bytes differ).
-func (s *Service) resolveSaveTitleID(ip, drive, profileID, titleID string) string {
+func (s *Service) resolveSaveTitleID(c *console, ip, drive, profileID, titleID string) string {
 	titleID = strings.ToUpper(titleID)
 	profileID = strings.ToUpper(profileID)
 
@@ -256,7 +256,7 @@ func (s *Service) resolveSaveTitleID(ip, drive, profileID, titleID string) strin
 	saveDir := fmt.Sprintf("/%s/Content/%s", drive, profileID)
 	for _, tid := range candidates {
 		testPath := fmt.Sprintf("%s/%s/00000001", saveDir, tid)
-		entries, err := s.FTPMgr.List(ip, testPath)
+		entries, err := c.List(testPath)
 		if err != nil {
 			continue
 		}
@@ -272,18 +272,18 @@ func (s *Service) resolveSaveTitleID(ip, drive, profileID, titleID string) strin
 
 // DownloadSave downloads all save files from Xbox to a local backup folder.
 // Layout: <localDir>/Saves/<gamertag> (<profileID>)/<gameName> - <titleID>/<files>
-func (s *Service) DownloadSave(ip, drive, titleID, profileID, localDir, gameName string) error {
-	cleanDrive, err := s.resolveDrive(ip, drive)
+func (s *Service) downloadSave(c *console, ip, drive, titleID, profileID, localDir, gameName string) error {
+	cleanDrive, err := s.resolveDrive(c, ip, drive)
 	if err != nil {
 		return err
 	}
 
-	actualTitleID := s.resolveSaveTitleID(ip, cleanDrive, profileID, titleID)
+	actualTitleID := s.resolveSaveTitleID(c, ip, cleanDrive, profileID, titleID)
 
 	remotePath := fmt.Sprintf("/%s/Content/%s/%s/00000001", cleanDrive,
 		strings.ToUpper(profileID), actualTitleID)
 
-	entries, err := s.FTPMgr.List(ip, remotePath)
+	entries, err := c.List(remotePath)
 	if err != nil {
 		return fmt.Errorf("list save files for download: %w", err)
 	}
@@ -302,7 +302,7 @@ func (s *Service) DownloadSave(ip, drive, titleID, profileID, localDir, gameName
 	if gameName != "" {
 		gameFolder = gameName + " - " + titleID
 	}
-	profileFolder := profileFolderName(s.ResolveProfileName(ip, cleanDrive, profileID), profileID)
+	profileFolder := profileFolderName(s.resolveProfileName(c, ip, cleanDrive, profileID), profileID)
 	localDirPath := filepath.Join(localDir, "Saves", profileFolder, gameFolder)
 	if err := os.MkdirAll(localDirPath, 0755); err != nil {
 		return fmt.Errorf("create local dir %s: %w", localDirPath, err)
@@ -312,7 +312,7 @@ func (s *Service) DownloadSave(ip, drive, titleID, profileID, localDir, gameName
 		rp := filepath.ToSlash(filepath.Join(remotePath, name))
 		lp := filepath.Join(localDirPath, name)
 		s.App.Logf("SAVES: downloading %s -> %s", rp, lp)
-		if err := s.FTPMgr.DownloadFile(ip, rp, lp); err != nil {
+		if err := c.DownloadFile(rp, lp); err != nil {
 			return fmt.Errorf("download %s: %w", name, err)
 		}
 	}
@@ -322,17 +322,17 @@ func (s *Service) DownloadSave(ip, drive, titleID, profileID, localDir, gameName
 }
 
 // DeleteSave deletes the entire save directory from Xbox.
-func (s *Service) DeleteSave(ip, drive, titleID, profileID string) error {
-	cleanDrive, err := s.resolveDrive(ip, drive)
+func (s *Service) deleteSave(c *console, ip, drive, titleID, profileID string) error {
+	cleanDrive, err := s.resolveDrive(c, ip, drive)
 	if err != nil {
 		return err
 	}
 
-	actualTitleID := s.resolveSaveTitleID(ip, cleanDrive, profileID, titleID)
+	actualTitleID := s.resolveSaveTitleID(c, ip, cleanDrive, profileID, titleID)
 
 	savePath := fmt.Sprintf("/%s/Content/%s/%s/00000001", cleanDrive,
 		strings.ToUpper(profileID), actualTitleID)
-	return s.FTPMgr.Delete(ip, savePath)
+	return c.Delete(savePath)
 }
 
 // ── Save resigning (STFS/CON format) ──────────────────────────────────────
@@ -439,7 +439,7 @@ func computePrivKey(kv *KeyVault) *big.Int {
 
 // TryFindKeyVaultOnConsole attempts to locate and download a keyvault
 // from common paths on the Xbox via FTP.
-func (s *Service) TryFindKeyVaultOnConsole(ip string) (*KeyVault, error) {
+func (s *Service) tryFindKeyVaultOnConsole(c *console, ip string) (*KeyVault, error) {
 	paths := []string{
 		"/Hdd1/kv.bin",
 		"/Hdd1/keyvault.bin",
@@ -451,14 +451,14 @@ func (s *Service) TryFindKeyVaultOnConsole(ip string) (*KeyVault, error) {
 	for _, p := range paths {
 		dir := filepath.Dir(p)
 		base := filepath.Base(p)
-		entries, err := s.FTPMgr.List(ip, dir)
+		entries, err := c.List(dir)
 		if err != nil {
 			continue
 		}
 		for _, e := range entries {
 			if strings.EqualFold(e.Name, base) && e.Type != "dir" {
 				s.App.Logf("SAVES: found keyvault at %s", p)
-				kv, err := s.downloadAndParseKV(ip, p)
+				kv, err := s.downloadAndParseKV(c, ip, p)
 				if err != nil {
 					s.App.Logf("SAVES: failed to parse keyvault at %s: %v", p, err)
 					continue
@@ -470,9 +470,9 @@ func (s *Service) TryFindKeyVaultOnConsole(ip string) (*KeyVault, error) {
 	return nil, fmt.Errorf("keyvault not found on console")
 }
 
-func (s *Service) downloadAndParseKV(ip, remotePath string) (*KeyVault, error) {
+func (s *Service) downloadAndParseKV(c *console, ip, remotePath string) (*KeyVault, error) {
 	tmpFile := filepath.Join(s.App.ToolsDir, "Temp", "godsend_kv_"+ipToFilename(ip)+".bin")
-	if err := s.FTPMgr.DownloadFile(ip, remotePath, tmpFile); err != nil {
+	if err := c.DownloadFile(remotePath, tmpFile); err != nil {
 		return nil, err
 	}
 	return ParseKeyVaultFile(tmpFile)
@@ -528,12 +528,12 @@ func ParseKeyVaultFile(path string) (*KeyVault, error) {
 
 // ResolveProfileName downloads the account STFS file for a profile
 // and extracts the gamertag. Returns "" if extraction fails.
-func (s *Service) ResolveProfileName(ip, drive, profileID string) string {
+func (s *Service) resolveProfileName(c *console, ip, drive, profileID string) string {
 	accountPath := fmt.Sprintf("/%s/Content/%s/FFFE07D1/00010000/%s", drive,
 		strings.ToUpper(profileID), strings.ToUpper(profileID))
 
 	tmpFile := filepath.Join(s.App.ToolsDir, "Temp", "godsend_acc_"+profileID+".bin")
-	if err := s.FTPMgr.DownloadFile(ip, accountPath, tmpFile); err != nil {
+	if err := c.DownloadFile(accountPath, tmpFile); err != nil {
 		s.App.Logf("SAVES: cannot download account for %s: %v", profileID, err)
 		return ""
 	}
@@ -625,18 +625,18 @@ func looksLikePath(s string) bool {
 // If a keyvault is provided, the save will be resigned for the target profile.
 // If no keyvault is provided, the raw file is copied directly (may not work
 // for all games, but some accept same-console copies without resigning).
-func (s *Service) CopySaveToProfile(ip, drive, titleID, srcProfile, dstProfile, localDir string, kv *KeyVault) (*CopyResult, error) {
-	cleanDrive, err := s.resolveDrive(ip, drive)
+func (s *Service) copySaveToProfile(c *console, ip, drive, titleID, srcProfile, dstProfile, localDir string, kv *KeyVault) (*CopyResult, error) {
+	cleanDrive, err := s.resolveDrive(c, ip, drive)
 	if err != nil {
 		return nil, err
 	}
 
-	actualTitleID := s.resolveSaveTitleID(ip, cleanDrive, srcProfile, titleID)
+	actualTitleID := s.resolveSaveTitleID(c, ip, cleanDrive, srcProfile, titleID)
 
 	srcPath := fmt.Sprintf("/%s/Content/%s/%s/00000001", cleanDrive,
 		strings.ToUpper(srcProfile), actualTitleID)
 
-	entries, err := s.FTPMgr.List(ip, srcPath)
+	entries, err := c.List(srcPath)
 	if err != nil {
 		return nil, fmt.Errorf("list source saves: %w", err)
 	}
@@ -654,7 +654,7 @@ func (s *Service) CopySaveToProfile(ip, drive, titleID, srcProfile, dstProfile, 
 	// Ensure target directory exists on Xbox
 	dstDir := fmt.Sprintf("/%s/Content/%s/%s/00000001", cleanDrive,
 		strings.ToUpper(dstProfile), actualTitleID)
-	if err := s.FTPMgr.Mkdir(ip, dstDir); err != nil {
+	if err := c.Mkdir(dstDir); err != nil {
 		s.App.Logf("SAVES: mkdir %s: %v (may already exist)", dstDir, err)
 	}
 
@@ -677,7 +677,7 @@ func (s *Service) CopySaveToProfile(ip, drive, titleID, srcProfile, dstProfile, 
 		lp := filepath.Join(tempDir, name)
 
 		// Download
-		if err := s.FTPMgr.DownloadFile(ip, rp, lp); err != nil {
+		if err := c.DownloadFile(rp, lp); err != nil {
 			return nil, fmt.Errorf("download %s: %w", name, err)
 		}
 
@@ -709,7 +709,7 @@ func (s *Service) CopySaveToProfile(ip, drive, titleID, srcProfile, dstProfile, 
 
 		// Upload to destination
 		dstPath := filepath.ToSlash(filepath.Join(dstDir, name))
-		if err := s.FTPMgr.UploadSingleFile(ip, lp, dstPath); err != nil {
+		if err := c.UploadSingleFile(lp, dstPath); err != nil {
 			return nil, fmt.Errorf("upload %s to destination: %w", name, err)
 		}
 
@@ -748,17 +748,17 @@ type BackupAllResult struct {
 //
 // Errors against individual profiles/titles are collected and returned in the
 // result rather than aborting the whole backup.
-func (s *Service) BackupAllProfiles(ip, drive, localDir string) (*BackupAllResult, error) {
+func (s *Service) backupAllProfiles(c *console, ip, drive, localDir string) (*BackupAllResult, error) {
 	if localDir == "" {
 		return nil, fmt.Errorf("save backup folder is not set")
 	}
-	cleanDrive, err := s.resolveDrive(ip, drive)
+	cleanDrive, err := s.resolveDrive(c, ip, drive)
 	if err != nil {
 		return nil, err
 	}
 
 	contentRoot := fmt.Sprintf("/%s/Content", cleanDrive)
-	entries, err := s.FTPMgr.List(ip, contentRoot)
+	entries, err := c.List(contentRoot)
 	if err != nil {
 		return nil, fmt.Errorf("list %s: %w", contentRoot, err)
 	}
@@ -774,11 +774,11 @@ func (s *Service) BackupAllProfiles(ip, drive, localDir string) (*BackupAllResul
 		profileID := strings.ToUpper(e.Name)
 		res.ProfilesProcessed++
 
-		gamertag := s.ResolveProfileName(ip, cleanDrive, profileID)
+		gamertag := s.resolveProfileName(c, ip, cleanDrive, profileID)
 		profileDir := filepath.Join(localDir, "Saves", profileFolderName(gamertag, profileID))
 
 		// 1. Profile STFS package
-		if err := s.backupProfilePackage(ip, cleanDrive, profileID, profileDir); err != nil {
+		if err := s.backupProfilePackage(c, ip, cleanDrive, profileID, profileDir); err != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: profile package: %v", profileID, err))
 		} else {
 			res.ProfilesBackedUp++
@@ -786,7 +786,7 @@ func (s *Service) BackupAllProfiles(ip, drive, localDir string) (*BackupAllResul
 		}
 
 		// 2. Per-title save files
-		titleEntries, err := s.FTPMgr.List(ip, contentRoot+"/"+profileID)
+		titleEntries, err := c.List(contentRoot + "/" + profileID)
 		if err != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: list titles: %v", profileID, err))
 			continue
@@ -799,7 +799,7 @@ func (s *Service) BackupAllProfiles(ip, drive, localDir string) (*BackupAllResul
 			if titleID == "FFFE07D1" { // profile asset folder, already handled above
 				continue
 			}
-			n, err := s.backupTitleSaves(ip, cleanDrive, profileID, titleID, profileDir)
+			n, err := s.backupTitleSaves(c, ip, cleanDrive, profileID, titleID, profileDir)
 			if err != nil {
 				res.Errors = append(res.Errors, fmt.Sprintf("%s/%s: %v", profileID, titleID, err))
 				continue
@@ -831,14 +831,14 @@ func (s *Service) BackupAllProfiles(ip, drive, localDir string) (*BackupAllResul
 // backupProfilePackage downloads /Content/<profileID>/FFFE07D1/00010000/<profileID>
 // to <profileDir>/Profile/<profileID>. On FTP failure (no account file), the
 // empty placeholder file and its parent dir are removed.
-func (s *Service) backupProfilePackage(ip, drive, profileID, profileDir string) error {
+func (s *Service) backupProfilePackage(c *console, ip, drive, profileID, profileDir string) error {
 	src := fmt.Sprintf("/%s/Content/%s/FFFE07D1/00010000/%s", drive, profileID, profileID)
 	dstDir := filepath.Join(profileDir, "Profile")
 	if err := os.MkdirAll(dstDir, 0755); err != nil {
 		return err
 	}
 	dst := filepath.Join(dstDir, profileID)
-	if err := s.FTPMgr.DownloadFile(ip, src, dst); err != nil {
+	if err := c.DownloadFile(src, dst); err != nil {
 		os.Remove(dst)
 		os.Remove(dstDir) // only succeeds if empty
 		return err
@@ -848,9 +848,9 @@ func (s *Service) backupProfilePackage(ip, drive, profileID, profileDir string) 
 
 // backupTitleSaves downloads every file under Content/<profile>/<title>/00000001/
 // to <profileDir>/<gameName> - <titleID>/. Returns count of files downloaded.
-func (s *Service) backupTitleSaves(ip, drive, profileID, titleID, profileDir string) (int, error) {
+func (s *Service) backupTitleSaves(c *console, ip, drive, profileID, titleID, profileDir string) (int, error) {
 	remoteSaveDir := fmt.Sprintf("/%s/Content/%s/%s/00000001", drive, profileID, titleID)
-	entries, err := s.FTPMgr.List(ip, remoteSaveDir)
+	entries, err := c.List(remoteSaveDir)
 	if err != nil {
 		return 0, nil // no saves for this title; not an error
 	}
@@ -879,7 +879,7 @@ func (s *Service) backupTitleSaves(ip, drive, profileID, titleID, profileDir str
 	for _, name := range fileNames {
 		src := filepath.ToSlash(filepath.Join(remoteSaveDir, name))
 		dst := filepath.Join(dstDir, name)
-		if err := s.FTPMgr.DownloadFile(ip, src, dst); err != nil {
+		if err := c.DownloadFile(src, dst); err != nil {
 			s.App.Logf("SAVES: backup-all: skip %s: %v", src, err)
 			continue
 		}
@@ -946,3 +946,95 @@ func isHexString(s string) bool {
 
 // Ensure io import is used
 var _ = io.Discard
+
+// ── Public entry points: one session per call ─────────────────────────
+
+// ListAllProfiles opens one console session for the whole operation.
+func (s *Service) ListAllProfiles(ip, drive string) ([]ProfileSaves, error) {
+	c, err := s.open(ip)
+	if err != nil {
+		return nil, err
+	}
+	defer c.close()
+	return s.listAllProfiles(c, ip, drive)
+}
+
+// DiscoverSaves opens one console session for the whole operation.
+func (s *Service) DiscoverSaves(ip, drive, titleID string) ([]ProfileSaves, error) {
+	c, err := s.open(ip)
+	if err != nil {
+		return nil, err
+	}
+	defer c.close()
+	return s.discoverSaves(c, ip, drive, titleID)
+}
+
+// ListSaveFiles opens one console session for the whole operation.
+func (s *Service) ListSaveFiles(ip, drive, titleID, profileID string) ([]SaveEntry, error) {
+	c, err := s.open(ip)
+	if err != nil {
+		return nil, err
+	}
+	defer c.close()
+	return s.listSaveFiles(c, ip, drive, titleID, profileID)
+}
+
+// DownloadSave opens one console session for the whole operation.
+func (s *Service) DownloadSave(ip, drive, titleID, profileID, localDir, gameName string) error {
+	c, err := s.open(ip)
+	if err != nil {
+		return err
+	}
+	defer c.close()
+	return s.downloadSave(c, ip, drive, titleID, profileID, localDir, gameName)
+}
+
+// DeleteSave opens one console session for the whole operation.
+func (s *Service) DeleteSave(ip, drive, titleID, profileID string) error {
+	c, err := s.open(ip)
+	if err != nil {
+		return err
+	}
+	defer c.close()
+	return s.deleteSave(c, ip, drive, titleID, profileID)
+}
+
+// TryFindKeyVaultOnConsole opens one console session for the whole operation.
+func (s *Service) TryFindKeyVaultOnConsole(ip string) (*KeyVault, error) {
+	c, err := s.open(ip)
+	if err != nil {
+		return nil, err
+	}
+	defer c.close()
+	return s.tryFindKeyVaultOnConsole(c, ip)
+}
+
+// ResolveProfileName opens one console session for the whole operation.
+func (s *Service) ResolveProfileName(ip, drive, profileID string) string {
+	c, err := s.open(ip)
+	if err != nil {
+		return ""
+	}
+	defer c.close()
+	return s.resolveProfileName(c, ip, drive, profileID)
+}
+
+// CopySaveToProfile opens one console session for the whole operation.
+func (s *Service) CopySaveToProfile(ip, drive, titleID, srcProfile, dstProfile, localDir string, kv *KeyVault) (*CopyResult, error) {
+	c, err := s.open(ip)
+	if err != nil {
+		return nil, err
+	}
+	defer c.close()
+	return s.copySaveToProfile(c, ip, drive, titleID, srcProfile, dstProfile, localDir, kv)
+}
+
+// BackupAllProfiles opens one console session for the whole operation.
+func (s *Service) BackupAllProfiles(ip, drive, localDir string) (*BackupAllResult, error) {
+	c, err := s.open(ip)
+	if err != nil {
+		return nil, err
+	}
+	defer c.close()
+	return s.backupAllProfiles(c, ip, drive, localDir)
+}

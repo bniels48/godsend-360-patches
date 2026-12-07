@@ -7,6 +7,18 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [2.15.2] - 2026-12-07
+
+### Changed
+- Saves use one console session per operation. Discovering profiles, listing,
+  copying and "Back up all" used to open a new connection for every folder
+  listing and file, hundreds for a full backup.
+- Code cleanup with no behaviour change: `infrastructure/ftp` is now
+  `infrastructure/transfer`; the content service is split by job (scan,
+  markers, packages, activate, discover, queue), its three package-install
+  paths share one `installPackage`, and the content and saves services are
+  built once at startup.
+
 ## [2.15.1] - 2026-12-07
 
 ### Added

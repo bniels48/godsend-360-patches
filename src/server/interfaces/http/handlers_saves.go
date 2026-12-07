@@ -24,7 +24,7 @@ func (d *Deps) handleSavesDiscover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	svc := &saves.Service{App: d.App, FTPMgr: d.FTPMgr}
+	svc := d.saves()
 	var profiles []saves.ProfileSaves
 	var err error
 	if titleID == "" {
@@ -62,7 +62,7 @@ func (d *Deps) handleSavesList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	svc := &saves.Service{App: d.App, FTPMgr: d.FTPMgr}
+	svc := d.saves()
 	entries, err := svc.ListSaveFiles(ip, drive, titleID, profileID)
 	if err != nil {
 		d.App.Logf("SAVES: list error: %v", err)
@@ -107,7 +107,7 @@ func (d *Deps) handleSavesDownload(w http.ResponseWriter, r *http.Request) {
 		localDir = d.App.TransferDir
 	}
 
-	svc := &saves.Service{App: d.App, FTPMgr: d.FTPMgr}
+	svc := d.saves()
 	if err := svc.DownloadSave(req.IP, req.Drive, req.TitleID, req.ProfileID, localDir, req.GameName); err != nil {
 		d.App.Logf("SAVES: download error: %v", err)
 		jsonError(w, http.StatusInternalServerError, err.Error())
@@ -149,7 +149,7 @@ func (d *Deps) handleSavesBackupAll(w http.ResponseWriter, r *http.Request) {
 		localDir = d.App.TransferDir
 	}
 
-	svc := &saves.Service{App: d.App, FTPMgr: d.FTPMgr}
+	svc := d.saves()
 	result, err := svc.BackupAllProfiles(req.IP, req.Drive, localDir)
 	if err != nil {
 		d.App.Logf("SAVES: backup-all error: %v", err)
@@ -187,7 +187,7 @@ func (d *Deps) handleSavesDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	svc := &saves.Service{App: d.App, FTPMgr: d.FTPMgr}
+	svc := d.saves()
 	if err := svc.DeleteSave(req.IP, req.Drive, req.TitleID, req.ProfileID); err != nil {
 		d.App.Logf("SAVES: delete error: %v", err)
 		jsonError(w, http.StatusInternalServerError, err.Error())
@@ -232,7 +232,7 @@ func (d *Deps) handleSavesCopy(w http.ResponseWriter, r *http.Request) {
 		localDir = d.App.TransferDir
 	}
 
-	svc := &saves.Service{App: d.App, FTPMgr: d.FTPMgr}
+	svc := d.saves()
 
 	var kv *saves.KeyVault
 	if req.UseKV {
@@ -276,13 +276,18 @@ func (d *Deps) handleSavesKeyvaultStatus(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	svc := &saves.Service{App: d.App, FTPMgr: d.FTPMgr}
+	svc := d.saves()
 	kv, err := svc.TryFindKeyVaultOnConsole(ip)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"ok":      true,
-		"found":   err == nil && kv != nil,
-		"message": func() string { if err != nil { return err.Error() }; return "keyvault available" }(),
+		"ok":    true,
+		"found": err == nil && kv != nil,
+		"message": func() string {
+			if err != nil {
+				return err.Error()
+			}
+			return "keyvault available"
+		}(),
 	})
 }
