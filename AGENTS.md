@@ -208,90 +208,6 @@ Build-script map (run from repo root):
 
 > **macOS Intel DMG gotcha:** on an Apple Silicon host, `build:electron:mac` with no arch flag defaults to arm64 and **overwrites** `dist/godsend-X.Y.Z-arm64.dmg` instead of producing the Intel build. To get the x64 DMG, run `npm run build:mac:dmg:x64` (or `build:electron:mac:arm` for arm64) explicitly. A plain `build:electron:mac && build:electron:mac:arm` on an arm64 host produces two identical arm64 DMGs and silently drops the Intel one.
 
-### Release assets (Cloudflare R2 + README links)
-
-**Do NOT create git tags or GitHub releases.** All build assets are uploaded to
-**Cloudflare R2** (bucket `torrent-search-covers-eu`, prefix
-`godsend-360/releases/<version>/`, public at `https://covers.debrid.in`) and
-linked directly from `README.md` - the download table has one Download column.
-
-#### Upload workflow
-
-`scripts/refresh-release-links.sh` is the single entry point. It builds every
-platform, uploads each file to `godsend-360/releases/<version>/<filename>` with a
-one-year immutable cache, rewrites both download tables and the site's platform
-cards through `scripts/patch-release-links.py`, commits and pushes, then prunes
-every R2 version except the current and the previous one. `links.txt` rows are
-`name | url`.
-
-Credentials live in `~/.r2.env` (`R2_S3_ENDPOINT`, `R2_S3_ACCESS_KEY_ID`,
-`R2_S3_SECRET_ACCESS_KEY`); the machine also needs the `aws` CLI. A one-off
-upload of a single file:
-
-```bash
-set -a; . ~/.r2.env; set +a
-AWS_ACCESS_KEY_ID=$R2_S3_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY=$R2_S3_SECRET_ACCESS_KEY \
-AWS_DEFAULT_REGION=auto aws s3 cp dist/FILENAME \
-  "s3://torrent-search-covers-eu/godsend-360/releases/X.Y.Z/FILENAME" \
-  --endpoint-url "$R2_S3_ENDPOINT" --content-type application/octet-stream \
-  --cache-control 'public, max-age=31536000, immutable'
-```
-
-The public URL is
-`https://covers.debrid.in/godsend-360/releases/X.Y.Z/FILENAME`.
-
-##### Files to upload
-
-After building on macOS, the following files in `dist/` are uploaded:
-
-| File | Description |
-|---|---|
-| `godsend-Setup-X.Y.Z.exe` | Windows NSIS installer (tray app + backend) |
-| `godsend-Portable-X.Y.Z.exe` | Windows portable exe (no install needed) |
-| `godsend-X.Y.Z-arm64.dmg` | macOS Apple Silicon DMG |
-| `godsend-X.Y.Z-x64.dmg` | macOS Intel DMG |
-| `godsend-X.Y.Z-x86_64.AppImage` | Linux x64 AppImage |
-| `godsend-X.Y.Z-arm64.AppImage` | Linux arm64 AppImage |
-| `godsend.exe` | Headless Windows backend |
-| `godsend-darwin-arm64` | Headless macOS Apple Silicon backend |
-| `godsend-darwin-amd64` | Headless macOS Intel backend |
-| `godsend-mac` | Headless macOS (Electron helper copy) |
-| `godsend-linux-x64` | Headless Linux x64 backend |
-| `godsend-linux-arm64` | Headless Linux arm64 backend |
-
-#### Updating README download links
-
-The script updates both tables in `README.md` and `docs/headless-setup.md`.
-Each row collapses to a single Download cell:
-
-```markdown
-| **macOS (Apple Silicon)** | [`godsend-X.Y.Z-arm64.dmg`](https://covers.debrid.in/godsend-360/releases/X.Y.Z/godsend-X.Y.Z-arm64.dmg) |
-```
-
-It also updates inline version references in `README.md` (filenames in prose,
-installer names in instructions).
-
-#### Rules
-
-- **Never** create git tags, GitHub releases, or push tags to the remote.
-- Upload each platform build as a **separate file** - do not zip multiple builds together.
-- When bumping versions, update `README.md` download links **in the same commit** as the version bump.
-- R2 keys are versioned and immutable. Never re-upload different bytes at an
-  existing version (the edge caches for a year); bump the version instead.
-
-#### Scheduled publish
-
-R2 links do not expire, so nothing needs a weekly re-upload. The launchd job
-still exists as a cheap check: `refresh-release-links.sh` compares the repo
-version with the live `downloads.json` and exits unless the repo is ahead
-(`FORCE=1` overrides). A run builds every platform, uploads, rewrites the
-tables, commits, pushes, prunes older R2 versions, and removes `dist/`.
-
-`refresh-release-links.sh --selftest` and `patch-release-links.py --demo`
-exercise the manifest bookkeeping and link rewriting.
-
----
-
 ### Version bump, build & release workflow
 
 **Every non-trivial change must include a version bump.** Agents should never commit functional changes without also bumping the version string in all four places listed below and updating `CHANGELOG.md`. Do not wait for an explicit "bump version" request - it is part of the standard commit workflow.
@@ -311,14 +227,9 @@ When asked to **bump the version**, **cut a release**, or **commit changes** tha
 
 Move the `[Unreleased]` section to a `[X.Y.Z] - YYYY-MM-DD` heading and create a fresh empty `[Unreleased]` above it.
 
-#### 3. Update README.md version references
+#### 3. Build and test
 
-Search-and-replace the old version with the new one in all filenames and inline references:
-- Installer filenames (e.g. `godsend-Setup-2.10.0.exe` → `godsend-Setup-2.11.0.exe`, `godsend-Portable-2.10.0.exe` → `godsend-Portable-2.11.0.exe`)
-- DMG/AppImage filenames
-- Prose mentioning the version
-
-#### 4. Build all targets locally
+Run `go test ./...` from `src/server` and `npm --prefix web run build` first; the targets below are only needed when you package the desktop app.
 
 Cross-compile the Go backends and package the Electron apps with the `npm run build:*` scripts (see the **Build tooling** section for the full command→output map). From a macOS host:
 
@@ -333,47 +244,28 @@ npm run build:electron:mac && npm run build:electron:mac:arm
 npm run build:electron:linux
 ```
 
-You only need to rebuild the platforms that changed since the last release.
+You only need to rebuild the platforms that changed since the last build.
 
-#### 5. Upload all dist files to Cloudflare R2
-
-Run `scripts/refresh-release-links.sh` (it builds, uploads every artifact under
-`godsend-360/releases/<version>/`, rewrites the tables, commits, pushes and
-prunes older versions), or upload the changed files by hand with the `aws s3 cp`
-command above.
-
-#### 6. Update README.md download links
-
-Replace the `covers.debrid.in` URLs in both download tables with the fresh per-file links from step 5 (only for the platforms you rebuilt).
-
-#### 7. Commit and push
+#### 4. Commit and push
 
 Stage all changed files and commit. Then push:
 
 ```bash
-git push github HEAD
+git push origin HEAD
 ```
 
 ### Git remote and pushing
 
-The active remote is **github** (GitHub). The legacy GitGud remote (`origin`) is no longer updated.
-
-| Remote | URL | Notes |
-|--------|-----|-------|
-| **github** | `https://github.com/ghostyshell/GODSend-360.git` | [GitHub repo](https://github.com/ghostyshell/GODSend-360) - push here |
-| **origin** (legacy) | `git@gitgud.io:ghosty99/godsend-360.git` | GitGud - no longer updated |
-
-When pushing changes, push to **github** only:
+The repository is `https://github.com/bniels48/godsend-360-patches` and the
+remote is `origin`. `main` is the working branch. Push with:
 
 ```bash
-git push github HEAD
+git push origin HEAD
 ```
 
-If the current branch does not track a remote yet, use `-u` on the first push:
-
-```bash
-git push -u github HEAD
-```
+If the current branch does not track a remote yet, use `-u` on the first push.
+There are no published releases, so there is nothing to upload and no download
+links to update.
 
 ---
 

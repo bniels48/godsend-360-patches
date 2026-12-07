@@ -1,3 +1,8 @@
 *
 !src/server/
 !src/server/**
+!web/
+!web/**
+web/node_modules
+src/server/interfaces/http/webui/*
+!src/server/interfaces/http/webui/README.txt

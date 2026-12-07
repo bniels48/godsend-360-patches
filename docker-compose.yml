@@ -1,8 +1,6 @@
 services:
   godsend:
     build: .
-    # Or, once a release image is published:
-    # image: ghcr.io/ghostyshell/godsend-360:latest
     container_name: godsend
     restart: unless-stopped
     ports:

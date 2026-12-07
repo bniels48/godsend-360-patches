@@ -7,6 +7,25 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [2.16.6] - 2026-12-07
+
+### Fixed
+- The Docker image never built the web console, so the container served an empty
+  `/ui/`. The Dockerfile now builds the web UI in its own stage and embeds it.
+  `.dockerignore` lets `web/` into the build context.
+- `docs/headless-setup.md` pointed at the original project's prebuilt downloads
+  and repository. It now covers building from source, which is the only way to
+  install because there are no releases yet.
+
+### Changed
+- README getting-started section rewritten and checked from a clean clone: the
+  deploy script builds and serves the console at `/ui/`.
+- `AGENTS.md` no longer describes the Cloudflare R2 release upload, README
+  download tables or the original remote. Removed the three release scripts
+  that supported it.
+
+---
+
 ## [2.16.5] - 2026-12-07
 
 ### Changed

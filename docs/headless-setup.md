@@ -2,42 +2,31 @@
 
 The Go backend works as a standalone headless server - no Electron, no GUI, no display required. This is useful for always-on home servers, NAS boxes, Raspberry Pi, Docker containers, or any Linux/macOS/Windows machine you want to run unattended.
 
-## 1. Get the server binary
+## 1. Build the server
 
-**Option A - Download a prebuilt binary** *(hosted on Cloudflare R2; the link stays valid until the next version)*:
+There are no prebuilt releases, so you build it from source. You need Git, Go 1.24 or newer, and Node 20 or newer. The web console is built first and embedded into the Go binary, so one file is all you deploy.
 
-| Platform | Download |
-| --- | --- |
-| **Windows (x64)** | [`godsend.exe`](https://covers.debrid.in/godsend-360/releases/2.14.5/godsend.exe) |
-| **Linux (x64 / amd64)** | [`godsend-linux-x64`](https://covers.debrid.in/godsend-360/releases/2.14.5/godsend-linux-x64) |
-| **Linux (arm64)** | [`godsend-linux-arm64`](https://covers.debrid.in/godsend-360/releases/2.14.5/godsend-linux-arm64) |
-| **macOS (Apple Silicon)** | [`godsend-darwin-arm64`](https://covers.debrid.in/godsend-360/releases/2.14.5/godsend-darwin-arm64) |
-| **macOS (Intel)** | [`godsend-darwin-amd64`](https://covers.debrid.in/godsend-360/releases/2.14.5/godsend-darwin-amd64) |
-
-For the **full desktop app** (tray UI + bundled backend), see the download table in the main [README](../readme.md#quick-installation).
-
-On Linux / macOS, make the binary executable after downloading: `chmod +x godsend-*`
-
-**Option B - Build from source** (requires **Go 1.21+**):
+**Linux, the easy way.** The deploy script does everything: builds the web console, runs the tests, compiles the binary, installs it as a systemd service, and rolls back if the new build does not come up.
 
 ```bash
-# Windows
-go build -C src/server -o ../../dist/godsend.exe .
-
-# Linux amd64
-GOOS=linux GOARCH=amd64 go build -C src/server -o ../../dist/godsend-linux-x64 .
-
-# Linux arm64 (Raspberry Pi 4/5, Oracle ARM, etc.)
-GOOS=linux GOARCH=arm64 go build -C src/server -o ../../dist/godsend-linux-arm64 .
-
-# macOS Apple Silicon
-GOOS=darwin GOARCH=arm64 go build -C src/server -o ../../dist/godsend-darwin-arm64 .
-
-# macOS Intel
-GOOS=darwin GOARCH=amd64 go build -C src/server -o ../../dist/godsend-darwin-amd64 .
+git clone https://github.com/bniels48/godsend-360-patches.git
+cd godsend-360-patches
+sudo scripts/godsend-deploy.sh --home /srv/godsend --god-path Content/0000000000000000
 ```
 
-Or use the npm helper: `npm run build:server:all` (builds all platforms).
+Run it with `--help` to see every option. Add `--build-only` to build without installing anything. The binary is left in a temp folder, or in the one you pass with `--work DIR`.
+
+**Any platform, by hand:**
+
+```bash
+git clone https://github.com/bniels48/godsend-360-patches.git
+cd godsend-360-patches
+npm --prefix web ci
+npm --prefix web run build                 # writes into src/server/interfaces/http/webui
+CGO_ENABLED=0 go build -C src/server -o ../../godsend .
+```
+
+For Windows use `-o ../../godsend.exe`. Cross-compile by setting `GOOS` and `GOARCH`, for example `GOOS=linux GOARCH=arm64` for a Raspberry Pi. Skipping the `npm` steps still gives a working server, but the web console at `/ui/` will be empty.
 
 ## 2. Configure via environment variables
 
@@ -68,7 +57,7 @@ The backend reads all its settings from environment variables - no config file n
 ```bash
 export GODSEND_HOME="/opt/godsend"
 export GODSEND_PORT="8080"
-./godsend-linux-x64
+./godsend
 ```
 
 **Windows (PowerShell):**
@@ -97,7 +86,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=godsend
-ExecStart=/opt/godsend/godsend-linux-x64
+ExecStart=/opt/godsend/godsend
 Environment=GODSEND_HOME=/opt/godsend
 Environment=GODSEND_PORT=8080
 Restart=on-failure
@@ -192,8 +181,8 @@ Good fit for an always-on NAS. The repo root has a `Dockerfile` (Alpine, backend
 The image runs as uid 1000, not root, so the bind-mounted data folder needs to be owned by that uid up front - otherwise the backend can't create `Transfer/`, `Ready/`, `Temp/`, `cache/` under it and exits on startup:
 
 ```bash
-git clone https://github.com/ghostyshell/GODSend-360.git
-cd GODSend-360
+git clone https://github.com/bniels48/godsend-360-patches.git
+cd godsend-360-patches
 mkdir -p data && sudo chown -R 1000:1000 data
 docker compose up -d --build
 ```

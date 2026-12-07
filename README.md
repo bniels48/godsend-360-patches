@@ -5,8 +5,9 @@ on the console, and the server fetches it, converts it to Games on Demand
 format, and installs it on the console's drive over your home network.
 
 It runs as one Go binary with a React web console built in, so it fits a small
-Linux box or container that stays on all the time. A desktop app and an Aurora
-script are included for people who prefer those.
+Linux box or container that stays on all the time. An Aurora script and an
+Electron desktop app are in the repo too, but the web console is the main way
+to use it.
 
 ## What it does
 
@@ -28,24 +29,46 @@ script are included for people who prefer those.
 - **Web console.** Works from a phone or desktop browser. Queue, transfer
   progress, settings and the console connection are saved on the server, and
   the accent colour is selectable.
-- **Aurora script.** The original in-dashboard browser still ships for people
-  who want to start installs from the couch.
+- **Aurora script.** Browse and start installs from the dashboard itself.
 
-## Running it
+## Getting started
 
-Build, test and install as a systemd service in one step:
+There are no prebuilt releases yet, so you build it from source. You need Git,
+Go 1.24 or newer and Node 20 or newer. The server is one static binary with the
+web console embedded in it.
 
-    sudo scripts/godsend-deploy.sh --home /mnt/storage --god-path Content/0000000000000000
+**1. Build and install (Linux).** This builds the web console, runs the tests,
+compiles the binary, installs a systemd service and rolls back if the new build
+does not come up:
 
-The script builds the web UI into the server, runs `go vet` and the test
-suite, compiles one static binary, installs the service, and rolls back if the
-new binary does not come up. Use `--build-only` to stop after the build.
+    git clone https://github.com/bniels48/godsend-360-patches.git
+    cd godsend-360-patches
+    sudo scripts/godsend-deploy.sh --home /srv/godsend --god-path Content/0000000000000000
 
-Docker is also supported through `docker-compose.yml`. For headless setup see
-[docs/headless-setup.md](docs/headless-setup.md).
+`--home` is where games, caches and settings live. `--god-path` makes GOD
+installs land in the console's Content tree so the dashboard lists them. Run
+the script with `--help` for the rest, or `--build-only` to build without
+installing.
 
-On the console you need an RGH or JTAG machine with DashLaunch, and either
-`xbdm.xex` loaded as a plugin or Aurora running with its FTP server on.
+**Any other platform, or Docker.** Build by hand, or use Compose. Both are
+covered in [docs/headless-setup.md](docs/headless-setup.md).
+
+**2. Open the web console** at `http://<server-ip>:8080/ui/`, go to
+Configuration and enter your Xbox's IP address. There is no login, so keep the
+server on your home network.
+
+**3. Prepare the console.** An RGH or JTAG Xbox 360 with DashLaunch, plus one of:
+
+- `xbdm.xex` loaded as a DashLaunch plugin (port 730). Works on any dashboard,
+  no Aurora needed.
+- Aurora running with its FTP server on.
+
+If you use both, leave the transport on `auto` and the server picks whichever
+is free.
+
+**4. Optional: the Aurora script.** Copy the `aurora-scripts/` folder to your
+Aurora scripts folder on the console and set the server's IP in
+`aurora-scripts/state.lua`. It lets you start installs from the couch.
 
 ## Settings worth knowing
 
