@@ -7,6 +7,39 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [2.15.0] - 2026-12-07
+
+### Added
+- **xbdm transport.** GODsend can reach the console through the debug monitor
+  (TCP 730, the service Xbox 360 Neighborhood uses), loaded as a DashLaunch
+  plugin. Unlike Aurora's FTP it is up on any dashboard and inside games.
+  Installs go over xbdm while browsing, content scans and the file manager use
+  whichever of xbdm and FTP is free, so an install no longer blocks every
+  other console operation. Configuration > Console connection picks
+  Automatic (default), Aurora FTP only, or xbdm only;
+  `GODSEND_XBOX_TRANSPORT=auto|ftp|xbdm` pins it.
+- **Accent colours.** Configuration > Appearance offers Xbox green, cyan,
+  magenta, yellow, red, blue, violet and orange. The choice is stored on the
+  server so every device matches.
+- The connectivity test checks both FTP and xbdm and says which works.
+
+### Changed
+- **Hard fork.** This repository now carries the full GODsend 360 and web
+  console source with the local changes folded in, instead of patch files
+  applied to upstream at deploy time. `scripts/godsend-deploy.sh` builds the
+  tree directly; the web UI builds straight into the server's embed folder.
+- New `infrastructure/xboxfs` package is the only way the backend touches
+  console files: one interface, an FTP backend holding every Aurora
+  workaround, an xbdm backend, and a broker that hands out sessions per
+  purpose. About 60 raw FTP call sites across the transfer service, the file
+  manager and the content service now go through it.
+
+### Fixed
+- File-manager job progress was written by job goroutines while the jobs
+  endpoint encoded it, a data race; jobs are now read through snapshots.
+- Uploading a single file over an existing one from the file manager failed on
+  Aurora (no overwrite); it now replaces the file.
+
 ## [2.14.5] - 2026-11-25
 
 ### Added

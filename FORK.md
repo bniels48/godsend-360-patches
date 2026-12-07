@@ -1,18 +1,35 @@
-# GODsend 360 — patched build
+# GODsend 360: Brady's hard fork
 
-A build of [GODsend 360](https://github.com/ghostyshell/GODSend-360) with the
-[web console](https://github.com/alanmatiasdev/godsend-web-console) integrated,
-plus a small patch set for running it headless on Linux.
+A hard fork of [GODsend 360](https://github.com/ghostyshell/GODSend-360) with the
+[web console](https://github.com/alanmatiasdev/godsend-web-console) folded in,
+built for running headless on Linux.
 
-**This is not a competing project.** Everything here is a patch against the two
-upstream repositories, kept separately so it can be submitted and then retired.
-Issues are open upstream for each change, linked below. If they land, the
-corresponding patch is deleted from this repo and this README gets shorter.
-That is the intended outcome.
+This started as a patch set kept against both upstreams so each change could be
+submitted and retired. As of 2.15.0 it is a hard fork: the full source of both
+projects lives here with the changes committed, and development continues here.
+The `main` branch keeps the old patch-set history; the notes below describe
+what the patch set added and still apply.
 
-Credit for the actual work belongs upstream: **ghostyshell** for GODsend 360 and
+Credit for the foundations belongs upstream: **ghostyshell** for GODsend 360 and
 **Alan Matias** for the web console. Both are MIT licensed and this repository
 keeps their licence texts intact.
+
+## Building and deploying
+
+    sudo scripts/godsend-deploy.sh --home /mnt/storage --god-path Content/0000000000000000
+
+The script builds the web UI into the server's embed folder, runs `go vet` and
+the whole test suite, compiles one static binary, installs it as a systemd
+service and rolls back if the new binary does not come up. `--build-only`
+stops after the build.
+
+## Since the hard fork
+
+- **xbdm transport.** Installs go over the Xbox debug monitor (TCP 730, the
+  service Xbox 360 Neighborhood uses, loaded as a DashLaunch plugin), which is
+  up on any dashboard. Reads use whichever of xbdm and Aurora FTP is free, so
+  browsing keeps working during an install. See `src/server/infrastructure/xboxfs`.
+- **Accent colours** on the Configuration page.
 
 ---
 
@@ -35,7 +52,7 @@ patch uses the bare Title ID when a custom GOD path is set, and leaves the
 default folder behaviour untouched.
 
 Also removes `GodFolderName`, which looked like it did this job but was never
-called from anywhere — the naming was inline in `TransferGame`.
+called from anywhere - the naming was inline in `TransferGame`.
 
 → [ghostyshell/GODSend-360#7](https://github.com/ghostyshell/GODSend-360/issues/7) *·* `godsend-upstream.patch`
 
@@ -67,7 +84,7 @@ Adds a shared module so the library root, the artwork root and the script instal
 destination all derive from one value, saved server-side. The script destination
 follows the root unless you hand-edit it, in which case your override sticks.
 
-This matters for any install whose Aurora folder is not named `Aurora` —
+This matters for any install whose Aurora folder is not named `Aurora` -
 `discoverAuroraRoot` probes a fixed candidate list, so a custom folder name is
 never auto-detected and previously had to be typed in every field, in every
 browser.
@@ -95,7 +112,7 @@ more than connection settings.
 
 Upstream's `TestMCPCoversEveryRoute` asserts every registered route has a matching
 MCP tool. The integration registers 17 `/webui/*` routes and declares no tools for
-them, so the test fails on any patched checkout — before this patch set, not
+them, so the test fails on any patched checkout - before this patch set, not
 because of it.
 
 MCP is a loopback-only interface for the Aurora script; browser endpoints are not
@@ -114,7 +131,7 @@ semaphore for as long as it runs.
 When a console stops reading its data channel it advertises a zero TCP receive
 window, and the upload's `Write` blocks. The kernel retransmits with
 exponential backoff, reaching intervals of many minutes. The existing stall
-watchdog fires correctly after 60s and calls `Quit()` — but that closes the
+watchdog fires correctly after 60s and calls `Quit()` - but that closes the
 *control* connection, and the blocked write is on the *data* connection. The
 write stays parked, the semaphore stays held, and every other operation to that
 console queues behind a transfer that will never finish. Observed in the wild:
@@ -130,8 +147,8 @@ cannot move in 60s means roughly half a KB/s.
 ### 7. Failed content installs retry instead of vanishing
 
 Games route through `SavePendingFTPJob` / `RetryFTPJobForever`: persisted to
-disk, retried forever, surviving restarts. Content installs — title updates and
-DLC — were a fire-and-forget goroutine that logged the error and dropped the
+disk, retried forever, surviving restarts. Content installs - title updates and
+DLC - were a fire-and-forget goroutine that logged the error and dropped the
 job. A console that was asleep or briefly unreachable lost the install outright,
 while a game queued behind the same outage recovered on its own.
 
@@ -188,7 +205,7 @@ Three changes:
 Loading the Aurora library was entirely client-side: every browser FTP-fetched
 `content.db` and `settings.db`, parsed them with sql.js, then ran a probe batch
 of `cd`/`pwd` across every scan path and candidate drive. Every tab, every
-refresh, from scratch — all of it behind the same semaphore an upload holds. The
+refresh, from scratch - all of it behind the same semaphore an upload holds. The
 page simply timed out mid-transfer.
 
 Upstream had already built the escape hatch: `/ftp/batch` accepts
@@ -207,7 +224,7 @@ server and it still builds with `CGO_ENABLED=0`.
 ### 10. Installed DLC and updates come from an index
 
 Same problem, same shape: the DLC and updates panel scanned the console's
-Content tree over FTP on every open, so it timed out during a transfer —
+Content tree over FTP on every open, so it timed out during a transfer -
 which is exactly when you are most likely to be queueing the next thing.
 
 Adds an index of what is installed, stored per title and drive, re-confirmed
@@ -496,7 +513,7 @@ sudo ./godsend-deploy.sh --help
 
 The script clones both upstreams, applies both patches, builds the UI, runs the
 integration, runs the tests, compiles a static binary, and installs it as a
-systemd service — verifying the result and rolling back automatically if the new
+systemd service - verifying the result and rolling back automatically if the new
 binary does not come up.
 
 A typical headless install with data on a NAS mount and GOD titles going into the
@@ -547,7 +564,7 @@ FlareSolverr, which `--install-solver` binds to loopback for that reason.
 MIT, matching both upstreams. `THIRD-PARTY-NOTICES` carries the licence text of
 every dependency linked into the binary or bundled into the web UI, which is
 required if you redistribute builds rather than just source. It is generated from
-the dependency graph — regenerate it when dependencies change.
+the dependency graph - regenerate it when dependencies change.
 
 Not affiliated with ghostyshell/GODSend-360, alanmatiasdev/godsend-web-console,
 Microsoft, or the Aurora dashboard project.

@@ -57,6 +57,7 @@ The backend reads all its settings from environment variables - no config file n
 | `GODSEND_REALDEBRID_KEY` | For Debrid | Real-Debrid private token. Required when provider is `realdebrid`. |
 | `GODSEND_TORBOX_KEY` | For Debrid | TorBox API key. Required when provider is `torbox`. |
 | `GODSEND_FTP_USER` | For FTP | FTP username for the Xbox (default `xboxftp`). |
+| `GODSEND_XBOX_TRANSPORT` | No | `auto` (default), `ftp` or `xbdm`. xbdm (TCP 730) needs the xbdm DashLaunch plugin on the console and works on any dash; Aurora FTP only works while Aurora runs. |
 | `GODSEND_FTP_PASS` | For FTP | FTP password for the Xbox (default `xboxftp`). |
 | `GODSEND_ROM_PATH` | No | Drive-relative ROM install path (default `Emulators\RetroArch\roms`). |
 

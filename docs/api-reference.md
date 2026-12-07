@@ -85,6 +85,7 @@ The backend creates these under its working directory (or `GODSEND_HOME` if set)
 | `GODSEND_TORBOX_KEY` | - | TorBox API key. Required when provider is `torbox`. |
 | `GODSEND_PORT` | `8080` | Backend listen port |
 | `GODSEND_FTP_USER` | - | FTP username for the Xbox (default `xboxftp`) |
+| `GODSEND_XBOX_TRANSPORT` | - | How the backend reaches consoles: `auto` (default; xbdm for installs, either protocol for reads), `ftp` (Aurora FTP only) or `xbdm` (debug monitor only). Overrides the web UI setting |
 | `GODSEND_FTP_PASS` | - | FTP password for the Xbox (default `xboxftp`) |
 | `GODSEND_ROM_PATH` | `Emulators\RetroArch\roms` | Drive-relative ROM install path |
 | `GODSEND_DEFAULT_DRIVE` | - | Default Xbox destination drive (e.g. `Hdd1:`); when set, Aurora skips the drive picker |
