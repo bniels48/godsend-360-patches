@@ -382,3 +382,10 @@ func TestISOUploadStoresCompleteFilesOnly(t *testing.T) {
 		t.Fatal("truncated upload left a .part file")
 	}
 }
+
+func TestNormalizeQueueItemKeepsKeepOriginal(t *testing.T) {
+	item, err := normalizeQueueItem(&queueItem{Game: "Halo 3", IP: "10.0.0.20", Source: "minerva", KeepOriginal: true})
+	if err != nil || !item.KeepOriginal {
+		t.Fatalf("item=%+v err=%v", item, err)
+	}
+}

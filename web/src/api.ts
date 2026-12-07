@@ -1,11 +1,17 @@
-export type Source = 'local' | 'minerva' | 'ia' | 'rom'
+export type Source = 'local' | 'minerva' | 'ia' | 'rom' | 'dlxb'
 export type InstallType = 'god' | 'content' | 'xex'
-export type Job = { game: string; state: string; message: string; kind?: 'game' | 'ftp'; progress?: number; removeId?: number }
+// retryable: GODsend kept this finished upload's files, so it can be re-sent
+// without downloading or converting anything again.
+export type Job = { game: string; state: string; message: string; kind?: 'game' | 'ftp'; progress?: number; removeId?: number; retryable?: boolean; keptBytes?: number }
 export type ServerConfig = { default_drive?: string; custom_god_path?: string; custom_xex_path?: string }
 export type BrowseResult = { games: string[]; loading?: { loaded: number; total: number } }
 export type FtpEntry = { name: string; type: 'dir' | 'file'; size?: number }
 export type FtpJob = { id: number; name: string; state: string; progress?: number; detail?: string; speed?: string; error?: string }
-export type ContentItem = { title_id: string; content_type: string; display_name: string; file_name: string; size?: number; version?: number; source: string; source_url?: string; installed: boolean; active: boolean; drive?: string }
+export type ContentItem = { title_id: string; content_type: string; display_name: string; description?: string; file_name: string; size?: number; version?: number; source: string; source_url?: string; installed: boolean; active: boolean; drive?: string
+  /** Aurora has a backup of this update it can switch back to. */
+  aurora_cached?: boolean
+  /** Known only from Aurora's database: not the file in 000B0000 right now. */
+  aurora_only?: boolean }
 export type ContentManifest = { title_id: string; game_name?: string; dlcs?: ContentItem[]; title_updates?: ContentItem[] }
 export type SaveProfile = { profile_id: string; profile_name: string; save_count?: number; last_modified?: string }
 export type SaveEntry = { name: string; size: number }
@@ -81,6 +87,21 @@ export async function getServerLogs(after = 0): Promise<ServerLog[]> {
 }
 export async function getArtworkSyncConfig(): Promise<ArtworkSyncConfig> { return (await request('/webui/artwork/config')).json() }
 export async function saveArtworkSyncConfig(config: ArtworkSyncConfig): Promise<ArtworkSyncConfig> { return jsonRequest('/webui/artwork/config', config) }
+// The credential fields are write-only: the server never returns them, only
+// whether each one is set (ia_cookie_set / ia_authorization_set).
+export type WebUISettings = {
+  xbox_ip?: string; aurora_root?: string; language?: string; cf_solver_url?: string
+  dlxb_enabled?: boolean
+  /** Minutes before a finished upload leaves the queue with its kept files. -1 never, 0 immediately. */
+  completed_cleanup_minutes?: number
+  ia_cookie?: string; ia_authorization?: string
+  ia_cookie_set?: boolean; ia_authorization_set?: boolean
+}
+/** Fired on window when the dlxbgame source is switched on or off. */
+export const DLXB_SETTING_EVENT = 'godsend:dlxb-enabled'
+
+export async function getWebUISettings(baseUrl?: string): Promise<WebUISettings> { return (await request('/webui/settings', undefined, baseUrl ?? apiBaseUrl)).json() }
+export async function saveWebUISettings(patch: WebUISettings): Promise<WebUISettings> { return jsonRequest('/webui/settings', patch) }
 export async function syncAuroraArtwork(ip: string, root: string, titles: Array<{ title_id: string; name: string }>): Promise<number> {
   const data = await jsonRequest<{ queued: number }>('/webui/artwork/sync', { xbox_ip: ip, aurora_root: root, titles })
   return data.queued
@@ -99,10 +120,28 @@ export async function getQueue(): Promise<Job[]> {
     typeof item?.game === 'string' && typeof item?.state === 'string' && typeof item?.message === 'string') : []
 }
 
+type RetainedUpload = { game: string; type: string; title_id?: string; size_bytes: number; completed_at: string }
+
+/** Finished uploads whose files the server kept for "Retry upload". */
+export async function getRetainedUploads(): Promise<RetainedUpload[]> {
+  const data = await (await request('/webui/retained')).json() as { uploads?: RetainedUpload[] }
+  return Array.isArray(data.uploads) ? data.uploads : []
+}
+
+/** Send a finished upload to the console again from the kept files. */
+export async function retryUpload(game: string, ip?: string): Promise<void> {
+  await jsonRequest('/webui/retry-upload', { game, ip: ip || '' })
+}
+
 export async function getUnifiedQueue(): Promise<Job[]> {
-  const [gameJobs, ftpJobs] = await Promise.all([getQueue(), getFtpJobs()])
+  const [gameJobs, ftpJobs, retained] = await Promise.all([
+    getQueue(), getFtpJobs(),
+    // Older servers have no such endpoint; the queue still works without it.
+    getRetainedUploads().catch(() => [] as RetainedUpload[]),
+  ])
+  const kept = new Map(retained.map(item => [item.game, item.size_bytes]))
   return [
-    ...gameJobs.map(job => ({ ...job, kind: 'game' as const })),
+    ...gameJobs.map(job => ({ ...job, kind: 'game' as const, retryable: kept.has(job.game), keptBytes: kept.get(job.game) })),
     ...ftpJobs.map(job => ({
       game: job.name,
       state: job.state,
@@ -121,6 +160,21 @@ export async function removeGameJob(game: string): Promise<void> {
 export async function ftpBatch(ip: string, ops: Array<Record<string, unknown>>, timeoutMs = 120000): Promise<Array<{ ok: boolean; data?: unknown; error?: string }>> {
   const data = await jsonRequest<{ results?: Array<{ ok: boolean; data?: unknown; error?: string }> }>('/ftp/batch', { ip, ops }, 'POST', timeoutMs)
   return Array.isArray(data.results) ? data.results : []
+}
+
+/**
+ * Like ftpBatch, but gives up if the console's FTP lock is held by another
+ * transfer. Returns null when the lock was unavailable, so a caller can skip
+ * the work instead of queueing behind a multi-minute upload.
+ */
+export async function ftpBatchTry(ip: string, ops: Array<Record<string, unknown>>, lockWaitMs: number, timeoutMs = 120000): Promise<Array<{ ok: boolean; data?: unknown; error?: string }> | null> {
+  try {
+    const data = await jsonRequest<{ ok?: boolean; busy?: boolean; results?: Array<{ ok: boolean; data?: unknown; error?: string }> }>('/ftp/batch', { ip, ops, lock_wait_ms: lockWaitMs }, 'POST', timeoutMs)
+    if (data.busy || data.ok === false) return null
+    return Array.isArray(data.results) ? data.results : []
+  } catch {
+    return null
+  }
 }
 
 export async function uploadBrowserFiles(ip: string, remotePath: string, files: File[]): Promise<void> {
@@ -198,15 +252,49 @@ function sqlQuery(db: import('sql.js').Database, sql: string): Array<Record<stri
   return rows
 }
 
-export async function loadAuroraLibrary(ip: string, root: string): Promise<AuroraGame[]> {
+export type AuroraLibrary = {
+  games: AuroraGame[]
+  /** Unix seconds when the server last read the databases off the console. */
+  cachedAt: number
+  ageSeconds: number
+  /** The server served an older copy because the console was busy. */
+  stale: boolean
+  busy: boolean
+  source: 'cache' | 'live'
+}
+
+type AuroraCachePayload = {
+  ok: boolean
+  source?: 'cache' | 'live'
+  busy?: boolean
+  stale?: boolean
+  cached_at?: number
+  age_seconds?: number
+  content_db?: string
+  settings_db?: string
+  drives?: Record<string, string>
+  error?: string
+}
+
+/**
+ * Read the Aurora library through the server-side cache.
+ *
+ * The databases are fetched once by the server and shared by every browser,
+ * so opening the page in a second tab costs no FTP at all. When the console is
+ * busy - a GOD upload holds the per-IP FTP lock for as long as it runs - the
+ * server answers with the cached copy and flags it stale instead of leaving
+ * the page to time out.
+ */
+export async function loadAuroraLibrary(ip: string, root: string, maxAgeSeconds = 90): Promise<AuroraLibrary> {
   const base = root.replace(/\\/g, '/').replace(/\/+$/, '')
-  const dir = `${base}/Data/Databases`
-  const [contentResult, settingsResult] = await ftpBatch(ip, [
-    { op: 'download_base64', path: `${dir}/content.db` },
-    { op: 'download_base64', path: `${dir}/settings.db` },
-  ], 5 * 60 * 1000)
-  if (!contentResult?.ok) throw new Error(`Could not read Aurora content.db: ${contentResult?.error || 'FTP error'}`)
-  if (!settingsResult?.ok) throw new Error(`Could not read Aurora settings.db: ${settingsResult?.error || 'FTP error'}`)
+  const query = new URLSearchParams({ ip, root: base, max_age: String(maxAgeSeconds) })
+  const cache = await jsonRequest<AuroraCachePayload>(`/webui/aurora/library?${query}`, undefined, 'GET', 2 * 60 * 1000)
+  if (!cache.ok || !cache.content_db || !cache.settings_db) {
+    throw new Error(cache.error || 'Could not read the Aurora databases from the console')
+  }
+  const contentResult = { ok: true, data: cache.content_db }
+  const settingsResult = { ok: true, data: cache.settings_db }
+  const cachedDrives = cache.drives || {}
   const [{ default: initSqlJs }, wasm] = await Promise.all([import('sql.js'), import('sql.js/dist/sql-wasm.wasm?url')])
   const SQL = await initSqlJs({ locateFile: () => wasm.default })
   const contentDb = new SQL.Database(fromBase64(contentResult.data))
@@ -246,16 +334,35 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
         probes.push({ scanId, drive, expected: `/${drive}/${segments.join('/')}`.replace(/\/+$/, ''), resultIndex })
       }
     }
+    // Which drive each scan path lives on changes only when drives are added
+    // or removed, and resolving it costs a long run of cd/pwd ops over the
+    // same FTP lock the upload holds. Reuse what the server already knows and
+    // probe only when it knows nothing.
     const driveByScanId = new Map<number, string>()
-    if (probeOps.length) {
-      const probeResults = await ftpBatch(ip, probeOps, 120000)
-      for (const probe of probes) {
-        if (driveByScanId.has(probe.scanId)) continue
-        const pwd = probeResults[probe.resultIndex]?.data
-        if (typeof pwd === 'string' && pwd.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() === probe.expected.toLowerCase()) driveByScanId.set(probe.scanId, probe.drive)
+    for (const [scanId, drive] of Object.entries(cachedDrives)) {
+      const id = Number(scanId)
+      if (Number.isFinite(id) && drive) driveByScanId.set(id, drive)
+    }
+    const needsProbe = probes.some(probe => !driveByScanId.has(probe.scanId))
+    if (probeOps.length && needsProbe) {
+      // A bounded lock wait: if the console is mid-transfer, render without
+      // drive labels rather than hanging, and resolve them on a later load.
+      const probeResults = await ftpBatchTry(ip, probeOps, 8000, 120000)
+      if (probeResults) {
+        for (const probe of probes) {
+          if (driveByScanId.has(probe.scanId)) continue
+          const pwd = probeResults[probe.resultIndex]?.data
+          if (typeof pwd === 'string' && pwd.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() === probe.expected.toLowerCase()) driveByScanId.set(probe.scanId, probe.drive)
+        }
+        if (driveByScanId.size) {
+          const drives: Record<string, string> = {}
+          for (const [scanId, drive] of driveByScanId) drives[String(scanId)] = drive
+          // Best effort: a cache write failing must not fail the page.
+          void jsonRequest('/webui/aurora/drives', { ip, root: base, drives }).catch(() => undefined)
+        }
       }
     }
-    return games.filter(row => !hiddenIds.has(Number(row.Id))).map(row => {
+    const rows = games.filter(row => !hiddenIds.has(Number(row.Id))).map(row => {
       const id = Number(row.Id); const titleId = (Number(row.TitleId) >>> 0).toString(16).toUpperCase().padStart(8, '0')
       return {
         contentId: id, titleId, name: String(row.TitleName || titleId), description: String(row.Description || ''),
@@ -265,7 +372,78 @@ export async function loadAuroraLibrary(ip: string, root: string): Promise<Auror
         sourceDrive: driveByScanId.get(Number(row.ScanPathId)) || '', gameDataDir: `${titleId}_${id.toString(16).toUpperCase().padStart(8, '0')}`,
       }
     })
+    return {
+      games: rows,
+      cachedAt: cache.cached_at || 0,
+      ageSeconds: cache.age_seconds || 0,
+      stale: Boolean(cache.stale),
+      busy: Boolean(cache.busy),
+      source: cache.source === 'live' ? 'live' : 'cache',
+    }
   } finally { contentDb.close(); settingsDb.close() }
+}
+
+/**
+ * A title update Aurora knows about for one game, from its own database.
+ *
+ * Aurora keeps every update it has seen in content.db and a backup copy of
+ * each under Data/TitleUpdates, so this lists the ones it can switch between,
+ * not just the one sitting in 000B0000 right now.
+ */
+export type AuroraTitleUpdate = {
+  id: number
+  titleId: string
+  displayName: string
+  fileName: string
+  version: number
+  baseVersion: number
+  hash: string
+  /** Aurora's own size string, e.g. "1.3 GB". */
+  sizeText: string
+  /** Aurora has a backup copy it can restore. */
+  cached: boolean
+  /** Aurora's selected update for this game (ActiveTitleUpdates). */
+  active: boolean
+}
+
+/**
+ * Read a title's updates from the server's copy of Aurora's databases.
+ *
+ * By default this reuses whatever copy the server already has (it is shared
+ * with the Xbox Library page), so it costs no FTP. maxAgeSeconds 0 asks the
+ * server to re-read the databases; a busy console gets the cached copy back.
+ */
+export async function loadAuroraTitleUpdates(ip: string, root: string, titleId: string, maxAgeSeconds = 24 * 60 * 60): Promise<AuroraTitleUpdate[]> {
+  const id = Number.parseInt(titleId, 16)
+  if (!/^[0-9A-F]{8}$/i.test(titleId) || !Number.isFinite(id)) return []
+  const base = root.replace(/\\/g, '/').replace(/\/+$/, '')
+  const query = new URLSearchParams({ ip, root: base, max_age: String(maxAgeSeconds) })
+  const cache = await jsonRequest<AuroraCachePayload>(`/webui/aurora/library?${query}`, undefined, 'GET', 2 * 60 * 1000)
+  if (!cache.ok || !cache.content_db) return []
+  const [{ default: initSqlJs }, wasm] = await Promise.all([import('sql.js'), import('sql.js/dist/sql-wasm.wasm?url')])
+  const SQL = await initSqlJs({ locateFile: () => wasm.default })
+  const contentDb = new SQL.Database(fromBase64(cache.content_db))
+  const settingsDb = cache.settings_db ? new SQL.Database(fromBase64(cache.settings_db)) : null
+  try {
+    let active = new Set<number>()
+    try { if (settingsDb) active = new Set(sqlQuery(settingsDb, 'SELECT TitleUpdateId FROM ActiveTitleUpdates').map(row => Number(row.TitleUpdateId))) } catch { /* Optional Aurora table. */ }
+    // TitleId is stored as a signed or unsigned 32-bit integer depending on
+    // the Aurora build, so match both spellings.
+    const signed = id > 0x7fffffff ? id - 0x100000000 : id
+    const rows = sqlQuery(contentDb, `SELECT Id, DisplayName, FileName, TitleId, BaseVersion, Version, Hash, BackupPath, FileSize FROM TitleUpdates WHERE TitleId = ${id} OR TitleId = ${signed} ORDER BY Version DESC, Id DESC`)
+    return rows.map(row => ({
+      id: Number(row.Id),
+      titleId: titleId.toUpperCase(),
+      displayName: String(row.DisplayName || ''),
+      fileName: String(row.FileName || ''),
+      version: Number(row.Version) || 0,
+      baseVersion: Number(row.BaseVersion) || 0,
+      hash: String(row.Hash || ''),
+      sizeText: String(row.FileSize || ''),
+      cached: Boolean(String(row.BackupPath || '').trim()),
+      active: active.has(Number(row.Id)),
+    }))
+  } finally { contentDb.close(); settingsDb?.close() }
 }
 
 const artworkSlots: Record<string, { slot: number; prefix: string; group?: 'GL' | 'SS' }> = {
@@ -412,9 +590,9 @@ export async function getDiscInfo(game: string): Promise<DiscInfo | null> {
 }
 
 export async function queueGame(args: {
-  game: string; platform: string; source: Source; ip: string; drive: string; installType: InstallType
+  game: string; platform: string; source: Source; ip: string; drive: string; installType: InstallType; keepOriginal?: boolean
 }): Promise<string> {
-  const { game, platform, source, ip, drive, installType } = args
+  const { game, platform, source, ip, drive, installType, keepOriginal } = args
   const registration = await (await request(query('/register', {
     game, ip, drive, platform: source === 'local' ? 'local' : platform,
     mode: 'ftp', install_type: installType,
@@ -422,18 +600,19 @@ export async function queueGame(args: {
   if (registration.error) throw new Error(registration.error)
   const result = await (await request(query('/trigger', {
     game, platform: source === 'local' ? 'local' : platform,
-    source, install_type: installType,
+    source, install_type: installType, ...(keepOriginal ? { keep_original: '1' } : {}),
   }))).json()
   if (result.error) throw new Error(result.error)
   if (result.status === 'local_unavailable') throw new ApiError('localUnavailable')
+  if (result.status === 'dlxb_unavailable') throw new Error(result.message || 'Not found in the dlxbgame list')
   return result.status || 'triggered'
 }
 
-export type QueueItem = { id: string; game: string; platform: string; source: Source; ip: string; drive: string; installType: InstallType; held: boolean; error?: string }
+export type QueueItem = { id: string; game: string; platform: string; source: Source; ip: string; drive: string; installType: InstallType; keepOriginal?: boolean; held: boolean; error?: string }
 export type SchedulerState = { paused: boolean; maxConcurrent: number; wishlist: QueueItem[]; pending: QueueItem[]; skipped?: string[] }
-export type QueueEntry = { game: string; platform: string; source: Source; ip: string; drive: string; installType: InstallType }
+export type QueueEntry = { game: string; platform: string; source: Source; ip: string; drive: string; installType: InstallType; keepOriginal?: boolean }
 export type SchedulerAction =
-  | { action: 'enqueue' | 'wishlist_add'; item: { game: string; platform: string; source: string; ip: string; drive: string; installType: string } }
+  | { action: 'enqueue' | 'wishlist_add'; item: { game: string; platform: string; source: string; ip: string; drive: string; installType: string; keepOriginal?: boolean } }
   | { action: 'wishlist_send'; ids?: string[] }
   | { action: 'wishlist_update'; id: string; drive?: string; installType?: InstallType }
   | { action: 'move'; id: string; direction: 'up' | 'down' | 'top' | 'bottom' }
@@ -450,7 +629,7 @@ export async function schedulerAction(action: SchedulerAction): Promise<Schedule
 }
 
 function queueEntryBody(entry: QueueEntry) {
-  return { game: entry.game, platform: entry.source === 'local' ? 'local' : entry.platform, source: entry.source, ip: entry.ip, drive: entry.drive, installType: entry.installType }
+  return { game: entry.game, platform: entry.source === 'local' ? 'local' : entry.platform, source: entry.source, ip: entry.ip, drive: entry.drive, installType: entry.installType, keepOriginal: Boolean(entry.keepOriginal) }
 }
 
 export async function addToWishlist(entry: QueueEntry): Promise<void> {
@@ -465,7 +644,7 @@ export async function enqueueGame(entry: QueueEntry): Promise<string> {
     return 'queued'
   } catch (error) {
     if (!(error instanceof HttpError) || (error.status !== 404 && error.status !== 405)) throw error
-    return queueGame({ game: entry.game, platform: entry.platform, source: entry.source, ip: entry.ip, drive: entry.drive, installType: entry.installType })
+    return queueGame({ game: entry.game, platform: entry.platform, source: entry.source, ip: entry.ip, drive: entry.drive, installType: entry.installType, keepOriginal: entry.keepOriginal })
   }
 }
 
@@ -523,6 +702,50 @@ export async function removeFtpJob(id: number): Promise<void> { await request(qu
 export async function getContent(titleId: string, gameName: string, xboxIp: string, drive: string): Promise<ContentManifest> {
   return (await request(query('/content/discover', { title_id: titleId, game_name: gameName, xbox_ip: xboxIp, drive }))).json()
 }
+export type InstalledContentIndex = {
+  ok: boolean
+  title_id: string
+  drive: string
+  report?: { title_id: string; dlcs: ContentItem[] | null; title_updates: ContentItem[] | null }
+  scanned_at?: number
+  age_seconds: number
+  /** The server has scanned this title at least once. */
+  known: boolean
+  stale: boolean
+  /** A rescan is waiting for the console to be free. */
+  queued: boolean
+  scanning: boolean
+}
+
+/**
+ * What is actually installed on the console, from the server's index.
+ *
+ * This never touches FTP, so it answers at the same speed whether or not a
+ * transfer is running. The index is re-confirmed against the console after
+ * every upload and whenever a refresh is requested.
+ */
+export async function getInstalledContent(ip: string, drive: string, titleId: string, maxAgeSeconds = 600): Promise<InstalledContentIndex> {
+  const query = new URLSearchParams({ ip, drive, title_id: titleId.toUpperCase(), max_age: String(maxAgeSeconds) })
+  return jsonRequest<InstalledContentIndex>(`/webui/xbox/content?${query}`, undefined, 'GET', 20000)
+}
+
+export type XboxDiscover = { manifest: ContentManifest; index: InstalledContentIndex }
+
+/**
+ * The DLC and updates panel in one call: installed items from the server's
+ * index, available items from the catalog. Neither half waits on the console.
+ */
+export async function discoverXboxContent(ip: string, drive: string, titleId: string, gameName: string, opts: { refresh?: boolean } = {}): Promise<XboxDiscover> {
+  const query = new URLSearchParams({ ip, drive, title_id: titleId.toUpperCase(), game_name: gameName })
+  if (opts.refresh) { query.set('refresh', '1'); query.set('max_age', '0') }
+  return jsonRequest<XboxDiscover>(`/webui/xbox/discover?${query}`, undefined, 'GET', 60000)
+}
+
+/** Ask the server to re-confirm one title, or a whole library, against the console. */
+export async function refreshInstalledContent(ip: string, drive: string, titleIds: string[]): Promise<{ queued: number }> {
+  return jsonRequest<{ queued: number }>('/webui/xbox/content/refresh', { ip, drive, title_ids: titleIds.map(id => id.toUpperCase()) })
+}
+
 export async function getTitleUpdates(titleId: string): Promise<ContentItem[]> {
   const data = await (await request(query('/content/tu', { title_id: titleId }))).json()
   return Array.isArray(data.title_updates) ? data.title_updates : []
@@ -571,3 +794,23 @@ export async function copySave(ip: string, drive: string, titleId: string, srcPr
 export type IsoInfo = { titleId: string; mediaId: string; discNumber: number; discCount: number; isOriginalXbox: boolean; displayName: string }
 export async function probeIso(isoPath: string): Promise<IsoInfo> { return jsonRequest('/tools/probe-iso', { isoPath }, 'POST', 120000) }
 export async function convertIso(format: 'god' | 'xex', isoPath: string, outDir: string): Promise<{ displayName: string; outputDir: string }> { return jsonRequest(`/tools/iso2${format}`, { isoPath, outDir }, 'POST', 60 * 60 * 1000) }
+
+export type VPNRegion = { id: string; name: string; country: string; geo?: boolean }
+export type VPNStatus = { interface_up: boolean; connected: boolean; handshake_age?: number | null; endpoint?: string }
+export type VPNInfo = {
+  installed: boolean
+  username?: string
+  region?: string
+  active_region?: string
+  active_region_name?: string
+  applied_at?: string
+  status?: VPNStatus
+  busy?: boolean
+  regions?: VPNRegion[]
+}
+export type VPNApplyResult = { ok: boolean; error?: string; code?: string; region_name?: string; server?: string; log?: string[] }
+export async function getVPN(): Promise<VPNInfo> { return (await request('/webui/vpn', undefined, apiBaseUrl, 45000)).json() }
+export async function applyVPN(body: { username: string; password: string; region: string; force?: boolean }): Promise<VPNApplyResult> {
+  return jsonRequest('/webui/vpn/apply', body, 'POST', 270000)
+}
+export async function signInInternetArchive(email: string, password: string): Promise<WebUISettings> { return jsonRequest('/webui/ia/login', { email, password }, 'POST', 40000) }

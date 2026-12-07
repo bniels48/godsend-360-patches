@@ -14,6 +14,6 @@ func (d *Deps) handleWebUIPaths(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]string{
 		"transfer_dir": d.App.TransferDir,
-		"ready_dir": filepath.Join(d.App.ToolsDir, "Ready"),
+		"ready_dir":    filepath.Join(d.App.ToolsDir, "Ready"),
 	})
 }

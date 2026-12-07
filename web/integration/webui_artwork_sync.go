@@ -97,7 +97,11 @@ func (d *Deps) handleWebUIArtworkConfig(w stdhttp.ResponseWriter, r *stdhttp.Req
 }
 
 func (d *Deps) installWebUIHooks() {
-	app.SetWebUIFTPCompleteHook(func(gameName, titleID, xboxIP string) {
+	d.applyStoredCFSolver()
+	d.applyStoredIAAuth()
+	d.InstallXboxIndexHooks()
+	d.installCompletedCleanup()
+	app.AddWebUIFTPCompleteHook(func(gameName, titleID, xboxIP string) {
 		config := d.readArtworkConfig()
 		if !config.Enabled || !strings.EqualFold(config.XboxIP, xboxIP) || !artworkTitleIDPattern.MatchString(titleID) {
 			return

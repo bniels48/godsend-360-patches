@@ -12,7 +12,7 @@ var webUIEvents struct {
 	sync.RWMutex
 	logs       []WebUILog
 	nextID     uint64
-	ftpOnReady func(gameName, titleID, xboxIP string)
+	ftpOnReady []func(gameName, titleID, xboxIP string)
 }
 
 // AppendWebUILog keeps a bounded, process-local history for the embedded UI.
@@ -38,18 +38,30 @@ func RecentWebUILogs(after uint64) []WebUILog {
 	return result
 }
 
-// SetWebUIFTPCompleteHook installs the optional post-transfer automation.
-func SetWebUIFTPCompleteHook(hook func(gameName, titleID, xboxIP string)) {
+// AddWebUIFTPCompleteHook registers post-transfer automation. Hooks accumulate
+// rather than replace: artwork sync and the installed-content index both need
+// to know when a transfer lands, and a setter would silently drop whichever
+// registered first.
+func AddWebUIFTPCompleteHook(hook func(gameName, titleID, xboxIP string)) {
+	if hook == nil {
+		return
+	}
 	webUIEvents.Lock()
-	webUIEvents.ftpOnReady = hook
+	webUIEvents.ftpOnReady = append(webUIEvents.ftpOnReady, hook)
 	webUIEvents.Unlock()
 }
 
 func NotifyWebUIFTPComplete(gameName, titleID, xboxIP string) {
 	webUIEvents.RLock()
-	hook := webUIEvents.ftpOnReady
+	hooks := make([]func(string, string, string), len(webUIEvents.ftpOnReady))
+	copy(hooks, webUIEvents.ftpOnReady)
 	webUIEvents.RUnlock()
-	if hook != nil {
-		hook(gameName, titleID, xboxIP)
+	for _, hook := range hooks {
+		// One failing hook must not stop the others, and must not take down
+		// the transfer goroutine that is reporting completion.
+		func() {
+			defer func() { _ = recover() }()
+			hook(gameName, titleID, xboxIP)
+		}()
 	}
 }

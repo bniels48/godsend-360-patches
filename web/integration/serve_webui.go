@@ -7,6 +7,7 @@ import (
 )
 
 // The integration script copies the Vite output into webui before building Go.
+//
 //go:embed webui
 var webUI embed.FS
 

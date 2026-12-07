@@ -35,15 +35,16 @@ const (
 )
 
 type queueItem struct {
-	ID          string `json:"id"`
-	Game        string `json:"game"`
-	Platform    string `json:"platform"`
-	Source      string `json:"source"`
-	IP          string `json:"ip"`
-	Drive       string `json:"drive"`
-	InstallType string `json:"installType"`
-	Held        bool   `json:"held"`
-	Error       string `json:"error,omitempty"`
+	ID           string `json:"id"`
+	Game         string `json:"game"`
+	Platform     string `json:"platform"`
+	Source       string `json:"source"`
+	IP           string `json:"ip"`
+	Drive        string `json:"drive"`
+	InstallType  string `json:"installType"`
+	KeepOriginal bool   `json:"keepOriginal,omitempty"`
+	Held         bool   `json:"held"`
+	Error        string `json:"error,omitempty"`
 }
 
 type queueState struct {
@@ -172,12 +173,13 @@ func normalizeQueueItem(in *queueItem) (queueItem, error) {
 		return queueItem{}, badQueueRequest("item is required")
 	}
 	item := queueItem{
-		Game:        strings.TrimSpace(in.Game),
-		Platform:    strings.TrimSpace(in.Platform),
-		Source:      strings.ToLower(strings.TrimSpace(in.Source)),
-		IP:          strings.TrimSpace(in.IP),
-		Drive:       strings.TrimSpace(in.Drive),
-		InstallType: strings.ToLower(strings.TrimSpace(in.InstallType)),
+		Game:         strings.TrimSpace(in.Game),
+		Platform:     strings.TrimSpace(in.Platform),
+		Source:       strings.ToLower(strings.TrimSpace(in.Source)),
+		IP:           strings.TrimSpace(in.IP),
+		Drive:        strings.TrimSpace(in.Drive),
+		InstallType:  strings.ToLower(strings.TrimSpace(in.InstallType)),
+		KeepOriginal: in.KeepOriginal,
 	}
 	if item.Game == "" || len(item.Game) > 300 || strings.ContainsAny(item.Game, "\x00\r\n") {
 		return queueItem{}, badQueueRequest("game is required")
@@ -192,7 +194,7 @@ func normalizeQueueItem(in *queueItem) (queueItem, error) {
 		item.Drive = "Hdd1:"
 	}
 	switch item.Source {
-	case "", "local", "minerva", "ia", "rom":
+	case "", "local", "minerva", "ia", "rom", "dlxb":
 	default:
 		return queueItem{}, badQueueRequest("unknown source %q", item.Source)
 	}
@@ -545,6 +547,7 @@ func (d *Deps) releaseQueueItem(item queueItem) error {
 	}
 	result, err := call(d.handleTrigger, "/trigger", url.Values{
 		"game": {item.Game}, "platform": {item.Platform}, "source": {item.Source}, "install_type": {item.InstallType},
+		"keep_original": {map[bool]string{true: "1", false: ""}[item.KeepOriginal]},
 	})
 	if err != nil {
 		return err

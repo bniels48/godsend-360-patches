@@ -1,17 +1,25 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import {
   backupAllSaves, convertIso, copyFtp, copySave, deleteFtp, deleteSave, discoverSaves, downloadBrowserArchive, downloadBrowserFile, downloadSave,
-  getContent, getFtpJobs, getServerPaths, getTitleUpdates, listFtp, listSaves, mkdirFtp, probeIso,
+  discoverXboxContent, getFtpJobs, getServerPaths, getTitleUpdates, listFtp, listSaves, mkdirFtp, probeIso, refreshInstalledContent,
   queueContent, removeFtpJob, renameFtp, setTitleUpdateActive, syncAuroraArtwork, uploadBrowserFiles, uploadFtp, uploadIso,
-  deleteInstalledContent, discoverAuroraRoot, getAuroraCover, getDrives, loadAuroraLibrary, moveInstalledContent, moveXboxGame,
-  type AuroraGame,
-  type ContentItem, type ContentManifest, type FtpEntry, type FtpJob, type IsoInfo, type SaveEntry, type SaveProfile,
+  deleteInstalledContent, discoverAuroraRoot, getAuroraCover, getDrives, loadAuroraLibrary, loadAuroraTitleUpdates, moveInstalledContent, moveXboxGame,
+  type AuroraGame, type AuroraLibrary, type AuroraTitleUpdate,
+  type ContentItem, type InstalledContentIndex, type ContentManifest, type FtpEntry, type FtpJob, type IsoInfo, type SaveEntry, type SaveProfile,
   type ServerConfig,
 } from './api'
 import { ArtworkDialog } from './artwork'
 import { useI18n } from './i18n'
+import { rememberAuroraRoot, resolveAuroraRoot, storedAuroraRoot } from './aurora-root'
 
 function errorText(error: unknown): string { return error instanceof Error ? error.message : 'Unknown error' }
+// Coarse on purpose: the point is "is this current", not an exact duration.
+function relativeAge(seconds: number): string {
+  if (seconds < 60) return `${Math.max(0, Math.round(seconds))}s`
+  if (seconds < 3600) return `${Math.round(seconds / 60)}m`
+  if (seconds < 86400) return `${Math.round(seconds / 3600)}h`
+  return `${Math.round(seconds / 86400)}d`
+}
 function joinPath(path: string, name: string): string { return `${path.replace(/\/+$/, '')}/${name}`.replace(/\/+/g, '/') }
 function validXboxDestination(value: string): boolean { return /^\/[A-Za-z0-9]+\/.+/.test(value) && !value.includes('\\') && value.split('/').every(part => part !== '.' && part !== '..') }
 function bytes(value?: number): string {
@@ -56,8 +64,8 @@ function LibraryCover({ xboxIp, root, game }: { xboxIp: string; root: string; ga
 
 export function XboxLibrary({ xboxIp, onOpenContent, onOpenSaves }: { xboxIp: string; onOpenContent: (game: AuroraGame) => void; onOpenSaves: (game: AuroraGame) => void }) {
   const { t } = useI18n()
-  const [root, setRoot] = useState(() => { try { return localStorage.getItem('godsend.auroraRoot') || '' } catch { return '' } })
-  const [rootInput, setRootInput] = useState(root || '/Hdd1/Aurora')
+  // The Aurora folder is set in one place, Configuration. This page only reads it.
+  const [root, setRoot] = useState(storedAuroraRoot)
   const [games, setGames] = useState<AuroraGame[]>([])
   const [drives, setDrives] = useState<string[]>([])
   const [search, setSearch] = useState('')
@@ -71,20 +79,62 @@ export function XboxLibrary({ xboxIp, onOpenContent, onOpenSaves }: { xboxIp: st
   const [artworkGame, setArtworkGame] = useState<AuroraGame | null>(null)
   const [syncingArtwork, setSyncingArtwork] = useState(false)
   const [expandedContentId, setExpandedContentId] = useState<number | null>(null)
+  const [libraryAge, setLibraryAge] = useState<AuroraLibrary | null>(null)
 
-  const load = useCallback(async (requestedRoot = rootInput) => {
+  const load = useCallback(async (requestedRoot = root, opts: { force?: boolean } = {}) => {
     if (!xboxIp) return
     setBusy(true); setError(''); setNotice('')
     try {
       let selectedRoot = requestedRoot.trim()
-      if (!selectedRoot) selectedRoot = await discoverAuroraRoot(xboxIp)
-      const [library, availableDrives] = await Promise.all([loadAuroraLibrary(xboxIp, selectedRoot), getDrives(xboxIp)])
-      setRoot(selectedRoot); setRootInput(selectedRoot); setGames(library); setDrives(availableDrives)
-      try { localStorage.setItem('godsend.auroraRoot', selectedRoot) } catch { /* Storage may be disabled. */ }
+      // Nothing configured yet: find it on the console once and save it as
+      // the configured folder, so Configuration shows what was found.
+      const discovered = !selectedRoot
+      if (discovered) selectedRoot = await discoverAuroraRoot(xboxIp)
+      // The drive list is a separate FTP call and contends with any running
+      // transfer. It is decoration next to the library itself, so let it fail
+      // quietly and keep whatever list we already had.
+      const [library, availableDrives] = await Promise.all([
+        loadAuroraLibrary(xboxIp, selectedRoot, opts.force ? 0 : 90),
+        getDrives(xboxIp).catch(() => null),
+      ])
+      if (opts.force && library.games.length) {
+        // Re-confirm what is installed for every title too, so the DLC and
+        // updates panels are current and not just the game list. Queued
+        // server-side, so this returns immediately even mid-transfer.
+        // Group by the drive each game actually lives on; content sits beside
+        // the game, so refreshing against the wrong drive would find nothing.
+        const byDrive = new Map<string, string[]>()
+        for (const game of library.games) {
+          if (!/^[0-9A-F]{8}$/i.test(game.titleId)) continue
+          const target = game.sourceDrive ? `${game.sourceDrive.replace(/:$/, '')}:` : 'Hdd1:'
+          const existing = byDrive.get(target) || []
+          if (!existing.includes(game.titleId)) existing.push(game.titleId)
+          byDrive.set(target, existing)
+        }
+        let queuedTotal = 0
+        for (const [target, titleIds] of byDrive) {
+          const queued = await refreshInstalledContent(xboxIp, target, titleIds).catch(() => null)
+          queuedTotal += queued?.queued || 0
+        }
+        if (queuedTotal) setNotice(t('indexRefreshQueued', { count: queuedTotal }))
+      }
+      setRoot(selectedRoot); setGames(library.games)
+      if (availableDrives) setDrives(availableDrives)
+      setLibraryAge(library.stale || library.source === 'cache' ? library : null)
+      if (discovered) rememberAuroraRoot(selectedRoot)
     } catch (cause) { setError(errorText(cause)) }
     finally { setBusy(false) }
-  }, [rootInput, xboxIp])
-  useEffect(() => { if (xboxIp) void load(root || '') }, [xboxIp]) // Load when this page first opens or when the console changes.
+  }, [root, xboxIp])
+  useEffect(() => {
+    if (!xboxIp) return
+    void (async () => {
+      // The configured folder wins over this browser's copy, so a change made
+      // in Configuration anywhere is picked up here.
+      const start = await resolveAuroraRoot().catch(() => '') || root
+      if (start) setRoot(start)
+      await load(start || '')
+    })()
+  }, [xboxIp]) // Load when this page first opens or when the console changes.
 
   const filtered = games.filter(game => (!favoritesOnly || game.isFavorite) && `${game.name} ${game.titleId} ${game.publisher}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())).sort((a, b) => sortBy === 'recent' ? (b.lastPlayed || '').localeCompare(a.lastPlayed || '') || a.name.localeCompare(b.name) : sortBy === 'played' ? b.timesPlayed - a.timesPlayed || a.name.localeCompare(b.name) : a.name.localeCompare(b.name))
   async function move(game: AuroraGame) {
@@ -110,14 +160,15 @@ export function XboxLibrary({ xboxIp, onOpenContent, onOpenSaves }: { xboxIp: st
   return <div className="page-content tool-page">
     <div className="page-intro"><span className="eyebrow">XBOX / AURORA</span><h1>{t('xboxLibraryTitle')}</h1><p>{t('xboxLibraryDescription')}</p></div>
     {!xboxIp ? <div className="empty-state panel-message"><p>{t('xboxRequired')}</p></div> : <>
-      <section className="tool-panel library-controls"><label className="compact-field grow"><span>{t('auroraRoot')}</span><input value={rootInput} onChange={event => setRootInput(event.target.value)} placeholder="/Hdd1/Aurora" /></label><button className="button primary" disabled={busy} onClick={() => void load()}>{busy ? t('loadingLibrary') : t('refreshLibrary')}</button><button className="button secondary" disabled={busy || syncingArtwork || !games.length || !root} onClick={() => void syncAllArtwork()}>{syncingArtwork ? t('syncingArtwork') : t('syncLibraryArtwork')}</button><label className="search-field library-search"><span aria-hidden="true">⌕</span><input value={search} onChange={event => setSearch(event.target.value)} placeholder={t('searchGames')} aria-label={t('searchGames')} /></label><label className="compact-field library-sort"><span>{t('sortBy')}</span><select value={sortBy} onChange={event => setSortBy(event.target.value as 'name' | 'recent' | 'played')}><option value="name">{t('sortName')}</option><option value="recent">{t('sortRecent')}</option><option value="played">{t('sortMostPlayed')}</option></select></label><label className="check-field library-favorites"><input type="checkbox" checked={favoritesOnly} onChange={event => setFavoritesOnly(event.target.checked)} />{t('favoritesOnly')}</label><span className="result-count">{t('manyTitles', { count: filtered.length })}</span></section>
+      <section className="tool-panel library-controls"><span className="compact-field grow library-root" title={t('auroraRootFromSettings')}><span>{t('auroraRoot')}</span><strong>{root || '—'}</strong></span><button className="button primary" disabled={busy} onClick={() => void load()}>{busy ? t('loadingLibrary') : t('refreshLibrary')}</button><button className="button secondary" disabled={busy} onClick={() => void load(root, { force: true })}>{t('recheckConsole')}</button><button className="button secondary" disabled={busy || syncingArtwork || !games.length || !root} onClick={() => void syncAllArtwork()}>{syncingArtwork ? t('syncingArtwork') : t('syncLibraryArtwork')}</button><label className="search-field library-search"><span aria-hidden="true">⌕</span><input value={search} onChange={event => setSearch(event.target.value)} placeholder={t('searchGames')} aria-label={t('searchGames')} /></label><label className="compact-field library-sort"><span>{t('sortBy')}</span><select value={sortBy} onChange={event => setSortBy(event.target.value as 'name' | 'recent' | 'played')}><option value="name">{t('sortName')}</option><option value="recent">{t('sortRecent')}</option><option value="played">{t('sortMostPlayed')}</option></select></label><label className="check-field library-favorites"><input type="checkbox" checked={favoritesOnly} onChange={event => setFavoritesOnly(event.target.checked)} />{t('favoritesOnly')}</label><span className="result-count">{t('manyTitles', { count: filtered.length })}</span></section>
       {error && <p className="inline-error">{error}</p>}{notice && <p className="connection-message success">{notice}</p>}
+      {libraryAge && <p className="connection-message">{libraryAge.busy ? t('libraryCachedBusy', { age: relativeAge(libraryAge.ageSeconds) }) : t('libraryCached', { age: relativeAge(libraryAge.ageSeconds) })}</p>}
       <section className="tool-panel library-list"><div className="library-list-head"><span>{t('game')}</span><span>{t('titleId')}</span><span>{t('drive')}</span><span>{t('move')}</span><span>{t('manage')}</span></div>
         {busy && games.length === 0 && <div className="empty-table">{t('loadingLibrary')}</div>}
         {!busy && !error && filtered.length === 0 && <div className="empty-table">{games.length ? t('noSearchMatches') : t('noAuroraGames')}</div>}
         {filtered.map(game => <Fragment key={game.contentId}>
           <article className="library-game"><div className="library-game-title"><LibraryCover xboxIp={xboxIp} root={root} game={game} /><div><strong>{game.name}{game.isFavorite ? ' ★' : ''}</strong><small>{[game.publisher, game.releaseDate, game.discsInSet > 1 ? `Disc ${game.discNum}/${game.discsInSet}` : ''].filter(Boolean).join(' · ')}</small></div></div><code>{game.titleId}</code><span>{game.sourceDrive || '—'}</span><div className="move-controls"><select aria-label={t('move')} value={targetByGame[game.contentId] || ''} disabled={!game.sourceDrive} onChange={event => setTargetByGame(current => ({ ...current, [game.contentId]: event.target.value }))}><option value="">{game.sourceDrive ? t('chooseDrive') : t('driveUnknown')}</option>{drives.filter(drive => drive.replace(/:$/, '') !== game.sourceDrive).map(drive => <option key={drive} value={drive}>{drive.replace(/:$/, '')}</option>)}</select><button className="button secondary" disabled={!targetByGame[game.contentId] || moving === game.contentId} onClick={() => void move(game)}>{moving === game.contentId ? '…' : t('move')}</button></div><div className="library-actions"><button className="button secondary" onClick={() => setArtworkGame(game)}>{t('artwork')}</button><button className="button secondary" aria-expanded={expandedContentId === game.contentId} onClick={() => setExpandedContentId(current => current === game.contentId ? null : game.contentId)}>{t('content')}</button><button className="button secondary" onClick={() => onOpenContent(game)}>{t('openFullPage')}</button><button className="button secondary" onClick={() => onOpenSaves(game)}>{t('saves')}</button></div></article>
-          {expandedContentId === game.contentId && <ContentManager embedded xboxIp={xboxIp} drive={game.sourceDrive || drives[0] || 'Hdd1:'} initialTitleId={game.titleId} initialGameName={game.name} />}
+          {expandedContentId === game.contentId && <ContentManager embedded xboxIp={xboxIp} drive={game.sourceDrive || drives[0] || 'Hdd1:'} initialTitleId={game.titleId} initialGameName={game.name} auroraRoot={root} />}
         </Fragment>)}
       </section>
       {artworkGame && <ArtworkDialog xboxIp={xboxIp} root={root} game={artworkGame} onClose={() => setArtworkGame(null)} />}
@@ -216,36 +267,170 @@ export function FtpManager({ xboxIp }: { xboxIp: string }) {
   </div>
 }
 
-function ContentRows({ items, title, drives, busy, onQueue, onToggle, onDelete, onMove }: { items: ContentItem[]; title: string; drives: string[]; busy: boolean; onQueue: (item: ContentItem) => void; onToggle?: (item: ContentItem) => void; onDelete: (item: ContentItem) => void; onMove: (item: ContentItem, drive: string) => void }) {
+const contentSourceLabels: Record<string, string> = { minerva: 'Minerva', ia: 'Internet Archive', xboxunity: 'Xbox Unity' }
+function contentSourceLabel(source: string): string { return contentSourceLabels[source.toLowerCase()] || source }
+
+function ContentRows({ items, title, note, drives, busy, onQueue, onToggle, onDelete, onMove }: { items: ContentItem[]; title: string; note?: string; drives: string[]; busy: boolean; onQueue: (item: ContentItem) => void; onToggle?: (item: ContentItem) => void; onDelete: (item: ContentItem) => void; onMove: (item: ContentItem, drive: string) => void }) {
   const { t } = useI18n()
   const [targetByItem, setTargetByItem] = useState<Record<string, string>>({})
-  return <section className="tool-panel content-panel"><div className="section-heading"><div><span className="eyebrow">CONTENT</span><h2>{title}</h2></div></div>{items.length === 0 ? <div className="empty-table">{t('noContent')}</div> : items.map(item => {
+  return <section className="tool-panel content-panel"><div className="section-heading"><div><span className="eyebrow">CONTENT</span><h2>{title}</h2>{note && <small>{note}</small>}</div></div>{items.length === 0 ? <div className="empty-table">{t('noContent')}</div> : items.map(item => {
     const key = `${item.content_type}-${item.file_name}-${item.source}`
     const sourceDrive = item.drive?.replace(/:$/, '')
-    return <div className="content-row" key={key}><div><strong>{item.display_name}</strong><small>{item.source}{item.version ? ` · v${item.version}` : ''}{item.size ? ` · ${bytes(item.size)}` : ''}{sourceDrive ? ` · ${sourceDrive}` : ''}</small></div><div className="content-actions">{item.installed && <span className="tag">{t('installed')}</span>}{item.active && <span className="tag ready-tag">{t('active')}</span>}{item.installed ? <>{onToggle && <button className="button secondary" disabled={busy} onClick={() => onToggle(item)}>{t(item.active ? 'deactivate' : 'activate')}</button>}<select aria-label={t('targetDriveFor', { name: item.display_name })} value={targetByItem[key] || ''} disabled={busy} onChange={event => setTargetByItem(current => ({ ...current, [key]: event.target.value }))}><option value="">{t('chooseDrive')}</option>{drives.filter(drive => drive.replace(/:$/, '').toLowerCase() !== sourceDrive?.toLowerCase()).map(drive => <option key={drive} value={drive}>{drive}</option>)}</select><button className="button secondary" disabled={busy || !targetByItem[key]} onClick={() => onMove(item, targetByItem[key])}>{t('move')}</button><button className="text-button destructive" disabled={busy} onClick={() => onDelete(item)}>{t('delete')}</button></> : <button className="button primary" disabled={busy} onClick={() => onQueue(item)}>{t('install')}</button>}</div></div>
+    return <div className="content-row" key={key}><div><strong title={item.file_name && item.file_name !== item.display_name ? item.file_name : undefined}>{item.display_name}</strong>{item.description && item.description !== item.display_name && <small>{item.description}</small>}<small>{contentSourceLabel(item.source)}{item.version ? ` · v${item.version}` : ''}{item.size ? ` · ${bytes(item.size)}` : ''}{sourceDrive ? ` · ${sourceDrive}` : ''}</small></div><div className="content-actions">{item.installed && <span className="tag">{t('installed')}</span>}{item.active && <span className="tag ready-tag">{t('active')}</span>}{item.aurora_cached !== undefined && <span className="tag">{t(item.aurora_cached ? 'auroraCached' : 'auroraNotCached')}</span>}{item.aurora_only ? null : item.installed ? <>{onToggle && <button className="button secondary" disabled={busy} onClick={() => onToggle(item)}>{t(item.active ? 'deactivate' : 'activate')}</button>}<select aria-label={t('targetDriveFor', { name: item.display_name })} value={targetByItem[key] || ''} disabled={busy} onChange={event => setTargetByItem(current => ({ ...current, [key]: event.target.value }))}><option value="">{t('chooseDrive')}</option>{drives.filter(drive => drive.replace(/:$/, '').toLowerCase() !== sourceDrive?.toLowerCase()).map(drive => <option key={drive} value={drive}>{drive}</option>)}</select><button className="button secondary" disabled={busy || !targetByItem[key]} onClick={() => onMove(item, targetByItem[key])}>{t('move')}</button><button className="text-button destructive" disabled={busy} onClick={() => onDelete(item)}>{t('delete')}</button></> : <button className="button primary" disabled={busy} onClick={() => onQueue(item)}>{t('install')}</button>}</div></div>
   })}</section>
 }
 
-export function ContentManager({ xboxIp, drive, initialTitleId = '', initialGameName = '', embedded = false }: { xboxIp: string; drive: string; initialTitleId?: string; initialGameName?: string; embedded?: boolean }) {
+/** Aurora's size strings ("232.9 MB", "1.3 GB") back to an approximate byte count. */
+function auroraSizeBytes(text: string): number {
+  const match = /^\s*([\d.]+)\s*(B|KB|MB|GB)\s*$/i.exec(text)
+  if (!match) return 0
+  const power = ['B', 'KB', 'MB', 'GB'].indexOf(match[2].toUpperCase())
+  return Number(match[1]) * 1024 ** power
+}
+
+/**
+ * Fold Aurora's list of known updates into the installed ones.
+ *
+ * The file in 000B0000 is matched to Aurora's active entry by file name and
+ * size (every Minecraft update is called tu00000001_00000000, so the name
+ * alone says nothing), which gives it its real version number. Every other
+ * update Aurora knows about is listed after it, marked as Aurora-only.
+ */
+function mergeAuroraTitleUpdates(installed: ContentItem[], known: AuroraTitleUpdate[]): ContentItem[] {
+  if (!known.length) return installed
+  const used = new Set<number>()
+  const sameFile = (item: ContentItem, row: AuroraTitleUpdate) => {
+    if (row.fileName.toLowerCase() !== item.file_name.toLowerCase()) return false
+    const approx = auroraSizeBytes(row.sizeText)
+    return !item.size || !approx || Math.abs(item.size - approx) <= Math.max(approx * 0.1, 1024 * 1024)
+  }
+  const merged = installed.map(item => {
+    if (!/^000b0000$/i.test(item.content_type)) return item
+    const row = known.find(candidate => !used.has(candidate.id) && candidate.active && sameFile(item, candidate)) || known.find(candidate => !used.has(candidate.id) && sameFile(item, candidate))
+    if (!row) return item
+    used.add(row.id)
+    return { ...item, display_name: row.displayName || item.display_name, version: row.version || item.version, aurora_cached: row.cached }
+  })
+  const rest = known.filter(row => !used.has(row.id)).map((row): ContentItem => ({
+    title_id: row.titleId, content_type: '000B0000', display_name: row.displayName || `Title Update ${row.version}`, file_name: row.fileName,
+    version: row.version, source: 'Aurora', installed: false, active: row.active, aurora_cached: row.cached, aurora_only: true,
+  }))
+  return [...merged, ...rest]
+}
+
+/**
+ * Game name with suggestions from the console's Aurora library.
+ *
+ * Typing any part of a name (or a title ID) lists matching games; picking one
+ * fills in the title ID and drive, so nobody has to know that Minecraft is
+ * 584111F7. The library comes from the server's shared copy of Aurora's
+ * database, so this costs no FTP.
+ */
+function GameNameField({ xboxIp, value, onChange, onPick }: { xboxIp: string; value: string; onChange: (value: string) => void; onPick: (game: AuroraGame) => void }) {
+  const { t } = useI18n()
+  const [games, setGames] = useState<AuroraGame[]>([])
+  const [open, setOpen] = useState(false)
+  const [highlight, setHighlight] = useState(0)
+  useEffect(() => {
+    if (!xboxIp) return
+    let active = true
+    void (async () => {
+      const root = await resolveAuroraRoot().catch(() => '')
+      if (!root) return
+      const library = await loadAuroraLibrary(xboxIp, root, 24 * 60 * 60).catch(() => null)
+      if (!active || !library) return
+      // One entry per title: multi-disc games appear once per disc in Aurora.
+      const unique = new Map<string, AuroraGame>()
+      for (const game of library.games) if (/^[0-9A-F]{8}$/i.test(game.titleId) && !unique.has(game.titleId.toUpperCase())) unique.set(game.titleId.toUpperCase(), game)
+      setGames([...unique.values()].sort((a, b) => a.name.localeCompare(b.name)))
+    })()
+    return () => { active = false }
+  }, [xboxIp])
+  const query = value.trim().toLocaleLowerCase()
+  const matches = query ? games.filter(game => game.name.toLocaleLowerCase().includes(query) || game.titleId.toLowerCase().startsWith(query))
+    .sort((a, b) => Number(!a.name.toLocaleLowerCase().startsWith(query)) - Number(!b.name.toLocaleLowerCase().startsWith(query)) || a.name.localeCompare(b.name)).slice(0, 8) : []
+  const showList = open && matches.length > 0
+  function pick(game: AuroraGame) { setOpen(false); onPick(game) }
+  return <label className="field game-name-field"><span>{t('gameName')}</span>
+    <input value={value} role="combobox" aria-expanded={showList} aria-autocomplete="list" aria-controls="game-name-options" autoComplete="off" placeholder={games.length ? t('gameNameSearch') : undefined}
+      onChange={event => { onChange(event.target.value); setOpen(true); setHighlight(0) }}
+      onFocus={() => setOpen(true)} onBlur={() => setTimeout(() => setOpen(false), 120)}
+      onKeyDown={event => {
+        if (!showList) return
+        if (event.key === 'ArrowDown') { event.preventDefault(); setHighlight(index => (index + 1) % matches.length) }
+        else if (event.key === 'ArrowUp') { event.preventDefault(); setHighlight(index => (index - 1 + matches.length) % matches.length) }
+        else if (event.key === 'Enter') { event.preventDefault(); pick(matches[Math.min(highlight, matches.length - 1)]) }
+        else if (event.key === 'Escape') setOpen(false)
+      }} />
+    {showList && <ul className="game-suggestions" id="game-name-options" role="listbox">{matches.map((game, index) => <li key={game.titleId} role="option" aria-selected={index === highlight} className={index === highlight ? 'active' : undefined} onMouseDown={event => { event.preventDefault(); pick(game) }} onMouseEnter={() => setHighlight(index)}><strong>{game.name}</strong><small>{game.titleId.toUpperCase()}{game.sourceDrive ? ` · ${game.sourceDrive}` : ''}</small></li>)}</ul>}
+  </label>
+}
+
+export function ContentManager({ xboxIp, drive, initialTitleId = '', initialGameName = '', embedded = false, auroraRoot = '' }: { xboxIp: string; drive: string; initialTitleId?: string; initialGameName?: string; embedded?: boolean; auroraRoot?: string }) {
   const { t } = useI18n(); const [titleId, setTitleId] = useState(initialTitleId); const [gameName, setGameName] = useState(initialGameName)
-  const [manifest, setManifest] = useState<ContentManifest | null>(null); const [tus, setTus] = useState<ContentItem[]>([]); const [drives, setDrives] = useState<string[]>([]); const [error, setError] = useState(''); const [notice, setNotice] = useState(''); const [busy, setBusy] = useState(false)
+  const [manifest, setManifest] = useState<ContentManifest | null>(null); const [sourceFilter, setSourceFilter] = useState('all'); const [tus, setTus] = useState<ContentItem[]>([]); const [drives, setDrives] = useState<string[]>([]); const [error, setError] = useState(''); const [notice, setNotice] = useState(''); const [busy, setBusy] = useState(false)
   const [selectedDrive, setSelectedDrive] = useState(drive)
+  const [index, setIndex] = useState<InstalledContentIndex | null>(null)
   useEffect(() => { if (xboxIp) void getDrives(xboxIp).then(setDrives).catch(() => setDrives([])) }, [xboxIp])
   useEffect(() => { setSelectedDrive(drive) }, [drive])
   useEffect(() => { if (embedded && initialTitleId) void load() }, [embedded, initialTitleId, xboxIp])
-  async function load() { if (!titleId.trim()) return; setBusy(true); setError(''); try { const [content, updates] = await Promise.all([getContent(titleId.trim(), gameName.trim(), xboxIp, selectedDrive), getTitleUpdates(titleId.trim())]); setManifest(content); const installed = content.title_updates || []; const seen = new Set(installed.map(item => `${item.file_name}:${item.source}`)); setTus([...installed, ...updates.filter(item => !seen.has(`${item.file_name}:${item.source}`))]) } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
-  async function queue(item: ContentItem) { setBusy(true); setError(''); try { await queueContent(item, gameName.trim(), xboxIp, selectedDrive) } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
+  // While a rescan is queued or running, poll so the panel updates itself
+  // once the console frees up, instead of showing stale data until someone
+  // clicks refresh again.
+  useEffect(() => {
+    if (!index?.queued && !index?.scanning) return
+    const timer = setTimeout(() => { void load() }, 8000)
+    return () => clearTimeout(timer)
+  }, [index?.queued, index?.scanning, index?.scanned_at])
+  // Installed items come from the server's index and available ones from the
+  // catalog, so this panel no longer competes with a running transfer for the
+  // console's single FTP slot.
+  async function load(opts: { refresh?: boolean; id?: string; name?: string; drive?: string } = {}) {
+    const id = (opts.id ?? titleId).trim().toUpperCase()
+    const name = (opts.name ?? gameName).trim()
+    const targetDrive = opts.drive ?? selectedDrive
+    if (!id) return
+    setBusy(true); setError('')
+    try {
+      const [discovered, updates, known] = await Promise.all([
+        discoverXboxContent(xboxIp, targetDrive, id, name, { refresh: opts.refresh }),
+        getTitleUpdates(id).catch(() => [] as ContentItem[]),
+        // Every update Aurora has a copy of, from the server's shared copy of
+        // its database. Re-checking the console re-reads that too.
+        (async () => {
+          const root = auroraRoot || await resolveAuroraRoot().catch(() => '')
+          return root ? loadAuroraTitleUpdates(xboxIp, root, id, opts.refresh ? 0 : undefined).catch(() => [] as AuroraTitleUpdate[]) : []
+        })(),
+      ])
+      setManifest(discovered.manifest); setIndex(discovered.index)
+      const installed = mergeAuroraTitleUpdates(discovered.manifest.title_updates || [], known)
+      const seen = new Set(installed.map(item => `${item.file_name}:${item.source}`))
+      setTus([...installed, ...updates.filter(item => !seen.has(`${item.file_name}:${item.source}`))])
+    } catch (cause) { setError(errorText(cause)) }
+    finally { setBusy(false) }
+  }
+  async function queue(item: ContentItem) { setBusy(true); setError(''); try { await queueContent(item, gameName.trim() || manifest?.game_name?.trim() || titleId.trim().toUpperCase(), xboxIp, selectedDrive) } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
   async function toggle(item: ContentItem) { setBusy(true); setError(''); try { await setTitleUpdateActive(item, xboxIp, item.drive || selectedDrive, !item.active); await load() } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
   async function deleteItem(item: ContentItem) { if (!window.confirm(t('confirmDeleteContent', { name: item.display_name }))) return; setBusy(true); setError(''); setNotice(''); try { await deleteInstalledContent(item, xboxIp, selectedDrive); setNotice(t('contentDeleted', { name: item.display_name })); await load() } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
   async function moveItem(item: ContentItem, target: string) { setBusy(true); setError(''); setNotice(''); try { await moveInstalledContent(item, xboxIp, selectedDrive, target); setNotice(t('contentMoved', { name: item.display_name, drive: target })); await load() } catch (cause) { setError(errorText(cause)) } finally { setBusy(false) } }
   return <div className={embedded ? 'inline-content' : 'page-content tool-page'}>
     {!embedded && <div className="page-intro"><span className="eyebrow">XBOX / CONTENT</span><h1>{t('contentTitle')}</h1><p>{t('contentDescription')}</p></div>}
     {!xboxIp ? <div className="empty-state panel-message"><p>{t('xboxRequired')}</p></div> : <>
-      {embedded && <div className="inline-content-head"><div><span className="eyebrow">{t('content')}</span><strong>{gameName || titleId}</strong></div><button className="button secondary" disabled={busy} onClick={() => void load()}>{busy ? '…' : t('refresh')}</button></div>}
-      {!embedded && <section className="tool-panel query-panel"><div className="settings-form"><label className="field"><span>{t('gameName')}</span><input value={gameName} onChange={event => setGameName(event.target.value)} /></label><label className="field"><span>{t('titleId')}</span><input value={titleId} onChange={event => setTitleId(event.target.value.toUpperCase())} placeholder="4D5307E6" /></label><label className="field"><span>{t('drive')}</span><select value={selectedDrive} onChange={event => { setSelectedDrive(event.target.value); setManifest(null); setTus([]) }}>{[...new Set([selectedDrive, ...drives])].map(item => <option key={item} value={item}>{item}</option>)}</select></label><button className="button primary" disabled={!titleId.trim() || busy} onClick={() => void load()}>{t('loadContent')}</button></div>{error && <p className="inline-error">{error}</p>}{notice && <p className="connection-message success">{notice}</p>}</section>}
+      {embedded && <div className="inline-content-head"><div><span className="eyebrow">{t('content')}</span><strong>{gameName || titleId}</strong></div><button className="button secondary" disabled={busy} onClick={() => void load()}>{busy ? '…' : t('refresh')}</button><button className="button secondary" disabled={busy || index?.scanning} onClick={() => void load({ refresh: true })}>{t('recheckConsole')}</button></div>}
+      {index && <p className="connection-message">{index.scanning ? t('indexScanning') : index.queued ? t('indexQueued') : index.known ? t('indexConfirmed', { age: relativeAge(index.age_seconds) }) : t('indexUnknown')}</p>}
+      {!embedded && <section className="tool-panel query-panel"><div className="settings-form"><GameNameField xboxIp={xboxIp} value={gameName} onChange={setGameName} onPick={game => { const pickedDrive = game.sourceDrive ? `${game.sourceDrive.replace(/:$/, '')}:` : selectedDrive; setGameName(game.name); setTitleId(game.titleId.toUpperCase()); setSelectedDrive(pickedDrive); setManifest(null); setTus([]); void load({ id: game.titleId, name: game.name, drive: pickedDrive }) }} /><label className="field"><span>{t('titleId')}</span><input value={titleId} onChange={event => setTitleId(event.target.value.toUpperCase())} placeholder="4D5307E6" /></label><label className="field"><span>{t('drive')}</span><select value={selectedDrive} onChange={event => { setSelectedDrive(event.target.value); setManifest(null); setTus([]) }}>{[...new Set([selectedDrive, ...drives])].map(item => <option key={item} value={item}>{item}</option>)}</select></label><button className="button primary" disabled={!titleId.trim() || busy} onClick={() => void load()}>{t('loadContent')}</button><button className="button secondary" disabled={!titleId.trim() || busy || index?.scanning} onClick={() => void load({ refresh: true })}>{t('recheckConsole')}</button></div>{error && <p className="inline-error">{error}</p>}{notice && <p className="connection-message success">{notice}</p>}</section>}
       {embedded && error && <p className="inline-error">{error}</p>}{embedded && notice && <p className="connection-message success">{notice}</p>}
       {busy && !manifest && <div className="empty-table">{t('loadingContent')}</div>}
-      {manifest && <div className={embedded ? 'inline-content-panels' : 'stacked-panels'}><ContentRows title={t('availableDlc')} items={manifest.dlcs || []} drives={drives} busy={busy} onQueue={item => void queue(item)} onDelete={item => void deleteItem(item)} onMove={(item, target) => void moveItem(item, target)} /><ContentRows title={t('titleUpdates')} items={tus} drives={drives} busy={busy} onQueue={item => void queue(item)} onToggle={item => void toggle(item)} onDelete={item => void deleteItem(item)} onMove={(item, target) => void moveItem(item, target)} /></div>}
+      {manifest && (() => {
+        const downloadable = (item: ContentItem) => !item.installed && !item.aurora_only && Boolean(item.source)
+        const sources = [...new Set([...(manifest.dlcs || []), ...tus].filter(downloadable).map(item => item.source))].sort()
+        const active = sources.includes(sourceFilter) ? sourceFilter : 'all'
+        const shown = (items: ContentItem[]) => active === 'all' ? items : items.filter(item => !downloadable(item) || item.source === active)
+        return <>
+          {sources.length > 1 && <label className="field content-source-filter"><span>{t('contentSource')}</span><select value={active} onChange={event => setSourceFilter(event.target.value)}><option value="all">{t('allSources')}</option>{sources.map(source => <option key={source} value={source}>{contentSourceLabel(source)}</option>)}</select></label>}
+          <div className={embedded ? 'inline-content-panels' : 'stacked-panels'}><ContentRows title={t('availableDlc')} items={shown(manifest.dlcs || [])} drives={drives} busy={busy} onQueue={item => void queue(item)} onDelete={item => void deleteItem(item)} onMove={(item, target) => void moveItem(item, target)} /><ContentRows title={t('titleUpdates')} note={tus.some(item => item.aurora_cached !== undefined) ? t('auroraTuNote') : undefined} items={shown(tus)} drives={drives} busy={busy} onQueue={item => void queue(item)} onToggle={item => void toggle(item)} onDelete={item => void deleteItem(item)} onMove={(item, target) => void moveItem(item, target)} /></div>
+        </>
+      })()}
     </>}
   </div>
 }
