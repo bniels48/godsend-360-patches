@@ -17,7 +17,6 @@ import (
 	"godsend/app"
 	"godsend/infrastructure/xboxfs"
 	"godsend/models"
-	"godsend/services/content"
 )
 
 // Installed-content index.
@@ -301,7 +300,7 @@ func (d *Deps) scanXboxIndexTitle(work xboxIndexWork) bool {
 	}
 	probe.Close()
 
-	contentSvc := &content.Service{App: d.App, FTP: d.FTP, Torrent: d.Pipeline.Torrent}
+	contentSvc := d.content()
 	report, err := contentSvc.ScanInstalledContent(work.IP, work.Drive, work.TitleID)
 	if err != nil || report == nil {
 		d.App.Logf("XBOX INDEX: scan failed for %s on %s: %v", work.TitleID, work.Drive, err)
@@ -454,7 +453,7 @@ func (d *Deps) handleWebUIXboxDiscover(w stdhttp.ResponseWriter, r *stdhttp.Requ
 	}
 	index.Queued, index.Scanning = xboxIndexQueueState(xboxIndexWork{IP: ip, Drive: drive, TitleID: titleID})
 
-	contentSvc := &content.Service{App: d.App, FTP: d.FTP, Torrent: d.Pipeline.Torrent}
+	contentSvc := d.content()
 	manifest, err := contentSvc.DiscoverDLCWithInstalled(titleID, gameName, installed)
 	if err != nil {
 		// The catalog is a network lookup and can fail on its own. What is

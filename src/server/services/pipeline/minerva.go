@@ -114,7 +114,7 @@ func (s *Service) ProcessMinervaGenericGame(gameName string, entry models.Minerv
 		return
 	}
 	folderName := filepath.Base(xexFolder)
-	if xboxConn != nil && xboxConn.Mode == "ftp" {
+	if xboxConn.Pushes() {
 		if err := s.FTP.TransferXEX(xexFolder, folderName, xboxConn, gameName); err != nil {
 			s.App.Logf("FTP: initial XEX transfer failed for %s: %v - scheduling for retry", gameName, err)
 			job := transfer.PendingFTPJob{
@@ -196,7 +196,7 @@ func (s *Service) ProcessMinervaDigital(gameName string, entry models.MinervaEnt
 		s.App.Logf("Minerva Digital: WARNING - content files carry different TitleIDs: %v", ids)
 	}
 
-	if xboxConn != nil && xboxConn.Mode == "ftp" {
+	if xboxConn.Pushes() {
 		if err := s.transferDigitalContentFilesFTP(contentFiles, xboxConn, gameName); err != nil {
 			s.App.LogStatus(gameName, "Error", fmt.Sprintf("FTP upload: %v", err))
 		} else {

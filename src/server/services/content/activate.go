@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"godsend/app"
 	"godsend/infrastructure/transfer"
 	"godsend/infrastructure/xboxfs"
 )
@@ -45,17 +44,16 @@ func (closedSession) Close() error { return nil }
 // setTUActiveWithConn is the core of SetTUActive on an already-open session.
 // The upload paths use it directly: they already hold a session, and opening
 // another for the same console could wait on the slot they hold.
-// RegisterFTPHooks installs content-specific behaviour on the FTP layer so a
+// RegisterHooks installs content-specific behaviour on the transfer layer so a
 // retried install behaves like a first-attempt one. Without it a title update
 // that only succeeded on retry would leave its older siblings active too.
 // Call once at startup.
-func RegisterFTPHooks(a *app.App) {
+func (s *Service) RegisterHooks() {
 	transfer.ContentPostTransferHook = func(conn xboxfs.FS, drive, titleID, contentType, fileName string) error {
 		if !isTUContentType(contentType) {
 			return nil
 		}
-		svc := &Service{App: a}
-		return svc.setTUActiveWithConn(conn, drive, titleID, contentType, fileName, true)
+		return s.setTUActiveWithConn(conn, drive, titleID, contentType, fileName, true)
 	}
 }
 

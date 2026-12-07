@@ -9,6 +9,7 @@ import (
 	"godsend/app"
 	"godsend/infrastructure/transfer"
 	"godsend/services/cache"
+	"godsend/services/content"
 	"godsend/services/local"
 	"godsend/services/pipeline"
 )
@@ -24,6 +25,20 @@ type Deps struct {
 	Pipeline *pipeline.Service
 	FTP      *transfer.Service
 	FTPMgr   *transfer.Manager
+	Content  *content.Service
+}
+
+// content returns the shared content service. Tests that build a partial
+// Deps get one assembled from what they set.
+func (d *Deps) content() *content.Service {
+	if d.Content != nil {
+		return d.Content
+	}
+	svc := &content.Service{App: d.App, FTP: d.FTP}
+	if d.Pipeline != nil {
+		svc.Torrent = d.Pipeline.Torrent
+	}
+	return svc
 }
 
 // jsonError writes a JSON error response.

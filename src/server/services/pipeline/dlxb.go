@@ -183,7 +183,7 @@ func groupDiscLinks(links []models.DlxbLink) []discGroup {
 // extracts into Content/.../00000002 after the GOD parts.
 func (s *Service) installExtraDiscs(gameName, safeName string, discs []discDownload, titleID, mediaID, installType string, xboxConn *models.XboxConnection, passwords []string) {
 	gameDir := filepath.Join(s.App.ToolsDir, "Ready", safeName)
-	ftpMode := xboxConn != nil && xboxConn.Mode == "ftp"
+	ftpMode := xboxConn.Pushes()
 	resolvedName := services.LookupTitleName(titleID)
 	var dlcList []string
 
@@ -671,7 +671,7 @@ func (s *Service) transferXEXFolder(gameName, safeName, gameDir, xexFolder strin
 // transferXEXFolderNamed is transferXEXFolder with an explicit console folder
 // name, used to keep Disc 2's XEX folder from colliding with Disc 1.
 func (s *Service) transferXEXFolderNamed(gameName, safeName, gameDir, xexFolder, folderName string, xboxConn *models.XboxConnection) bool {
-	if xboxConn != nil && xboxConn.Mode == "ftp" {
+	if xboxConn.Pushes() {
 		if err := s.FTP.TransferXEX(xexFolder, folderName, xboxConn, gameName); err != nil {
 			s.App.Logf("FTP: initial XEX transfer failed for %s: %v - scheduling for retry", gameName, err)
 			job := transfer.PendingFTPJob{

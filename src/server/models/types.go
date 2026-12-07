@@ -59,6 +59,11 @@ type XboxConnection struct {
 	Timestamp time.Time
 }
 
+// Pushes reports whether GODsend sends files to the console itself (Aurora's
+// "ftp" mode, carried over whichever transport xboxfs picks) rather than
+// preparing them for the console to pull over HTTP.
+func (c *XboxConnection) Pushes() bool { return c.Pushes() }
+
 // GameStatus represents the current state/message for a queued game.
 type GameStatus struct {
 	State   string `json:"state"`

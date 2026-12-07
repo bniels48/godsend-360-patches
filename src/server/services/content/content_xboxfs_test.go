@@ -2,12 +2,15 @@ package content
 
 import (
 	"encoding/binary"
+	"os"
+	"strings"
 	"testing"
 
 	"godsend/app"
 	"godsend/infrastructure/transfer"
 	"godsend/infrastructure/xboxfs"
 	"godsend/infrastructure/xboxfs/xboxfstest"
+	"godsend/models"
 )
 
 func memContentService(t *testing.T, mem *xboxfstest.Mem) *Service {
@@ -54,5 +57,35 @@ func TestScanAndActivateOverXboxfs(t *testing.T) {
 	}
 	if _, ok := mem.Get(base + "/000B0000/tu00000001_00000000.disabled"); !ok {
 		t.Error("previously active TU not disabled")
+	}
+}
+
+func TestInstallPackageWritesMarkerAndActivatesTU(t *testing.T) {
+	mem := xboxfstest.New("Hdd1")
+	folder := "/Hdd1/Content/0000000000000000/415608CB/000B0000"
+	mem.Put(folder+"/tu00000001_00000000", pkg(0x415608CB, 0xB0000))
+	s := memContentService(t, mem)
+	local := t.TempDir() + "/tu00000002_00000000"
+	if err := os.WriteFile(local, pkg(0x415608CB, 0xB0000), 0644); err != nil {
+		t.Fatal(err)
+	}
+	fs, err := s.FTP.Broker.Open("10.0.0.20", xboxfs.Transfer, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close()
+	item := models.ContentItem{TitleID: "415608CB", ContentType: "000B0000", FileName: "tu00000002_00000000", DisplayName: "TU 2", Source: "XboxUnity"}
+	if err := s.installPackage(fs, "Hdd1:", item, local, "MW3 TU", 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := mem.Get(folder + "/tu00000002_00000000"); !ok {
+		t.Fatal("package not uploaded")
+	}
+	if _, ok := mem.Get(folder + "/tu00000001_00000000.disabled"); !ok {
+		t.Error("older TU left active")
+	}
+	marker, ok := mem.Get(folder + "/" + godsendMarkerName)
+	if !ok || !strings.Contains(string(marker), "TU 2") || !strings.Contains(string(marker), `"size":1024`) {
+		t.Errorf("marker = %s", marker)
 	}
 }

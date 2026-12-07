@@ -74,7 +74,7 @@ func (s *Service) processContentInstallFromISO(gameName, safeName, isoPath strin
 		return ""
 	}
 
-	if xboxConn != nil && xboxConn.Mode == "ftp" {
+	if xboxConn.Pushes() {
 		s.App.LogStatus(gameName, "Processing", "FTP Transfer starting...")
 		if err := s.FTP.TransferContent(contentDir, xboxConn, gameName, titleID, ""); err != nil {
 			s.App.Logf("FTP: initial content transfer failed for %s: %v - scheduling for retry", gameName, err)
@@ -175,7 +175,7 @@ func (s *Service) ProcessGenericGame(gameName string) {
 		}
 		folderName := filepath.Base(xexFolder)
 		s.App.LogStatus(gameName, "Processing", fmt.Sprintf("XEX folder: %s", folderName))
-		if xboxConn != nil && xboxConn.Mode == "ftp" {
+		if xboxConn.Pushes() {
 			if err := s.FTP.TransferXEX(xexFolder, folderName, xboxConn, gameName); err != nil {
 				s.App.Logf("FTP: initial XEX transfer failed for %s: %v - scheduling for retry", gameName, err)
 				job := transfer.PendingFTPJob{
@@ -393,7 +393,7 @@ func (s *Service) ProcessDigital(gameName, platform string) {
 		s.App.Logf("Digital: WARNING - content files carry different TitleIDs: %v", ids)
 	}
 
-	if xboxConn != nil && xboxConn.Mode == "ftp" {
+	if xboxConn.Pushes() {
 		if err := s.transferDigitalContentFilesFTP(contentFiles, xboxConn, gameName); err != nil {
 			s.App.LogStatus(gameName, "Error", fmt.Sprintf("FTP upload: %v", err))
 		} else {

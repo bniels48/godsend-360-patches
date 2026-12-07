@@ -9,7 +9,6 @@ import (
 
 	"godsend/app"
 	"godsend/models"
-	"godsend/services/content"
 )
 
 // handleContentDiscover returns all known DLC for a given TitleID,
@@ -32,7 +31,7 @@ func (d *Deps) handleContentDiscover(w stdhttp.ResponseWriter, r *stdhttp.Reques
 		drive = "Hdd1:"
 	}
 
-	contentSvc := &content.Service{App: d.App, FTP: d.FTP, Torrent: d.Pipeline.Torrent}
+	contentSvc := d.content()
 	manifest, err := contentSvc.DiscoverDLC(titleID, gameName, xboxIP, drive)
 	if err != nil {
 		d.App.Logf("CONTENT DISCOVER error for %s: %v", titleID, err)
@@ -54,7 +53,7 @@ func (d *Deps) handleContentTitleUpdates(w stdhttp.ResponseWriter, r *stdhttp.Re
 		return
 	}
 
-	contentSvc := &content.Service{App: d.App}
+	contentSvc := d.content()
 	tus := contentSvc.DiscoverTitleUpdates(titleID)
 
 	w.Header().Set("Content-Type", "application/json")
@@ -86,7 +85,7 @@ func (d *Deps) handleContentInstalled(w stdhttp.ResponseWriter, r *stdhttp.Reque
 		drive = "Hdd1:"
 	}
 
-	contentSvc := &content.Service{App: d.App, FTP: d.FTP, Torrent: d.Pipeline.Torrent}
+	contentSvc := d.content()
 	report, err := contentSvc.ScanInstalledContent(xboxIP, drive, titleID)
 	if err != nil {
 		jsonError(w, 500, err.Error())
@@ -142,7 +141,7 @@ func (d *Deps) handleContentQueue(w stdhttp.ResponseWriter, r *stdhttp.Request) 
 		xboxConn = &derived
 	}
 
-	contentSvc := &content.Service{App: d.App, FTP: d.FTP, Torrent: d.Pipeline.Torrent}
+	contentSvc := d.content()
 	go func() {
 		if err := contentSvc.QueueContentDownload(req, xboxConn); err != nil {
 			d.App.Logf("CONTENT QUEUE error for %s: %v", req.DisplayName, err)
@@ -183,7 +182,7 @@ func (d *Deps) handleContentSetActive(w stdhttp.ResponseWriter, r *stdhttp.Reque
 		req.Drive = "Hdd1:"
 	}
 
-	contentSvc := &content.Service{App: d.App, FTP: d.FTP}
+	contentSvc := d.content()
 	if err := contentSvc.SetTUActive(req.XboxIP, req.Drive, req.TitleID, req.ContentType, req.FileName, req.SetActive); err != nil {
 		d.App.Logf("CONTENT SET-ACTIVE error for %s: %v", req.FileName, err)
 		jsonError(w, 500, err.Error())

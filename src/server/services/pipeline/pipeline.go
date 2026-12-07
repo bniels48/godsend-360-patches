@@ -62,7 +62,7 @@ func (s *Service) ProcessLocalISO(gameName, isoPath string) {
 		gameDir := filepath.Join(s.App.ToolsDir, "Ready", safeName)
 		os.MkdirAll(gameDir, 0755)
 		folderName := safeName
-		if xboxConn != nil && xboxConn.Mode == "ftp" {
+		if xboxConn.Pushes() {
 			if err := s.FTP.TransferXEX(xexDir, folderName, xboxConn, gameName); err != nil {
 				s.App.Logf("FTP: initial XEX transfer failed for %s: %v - scheduling for retry", gameName, err)
 				job := transfer.PendingFTPJob{
@@ -197,7 +197,7 @@ func (s *Service) ProcessGame(gameName, platform string) {
 		}
 		folderName := filepath.Base(xexFolder)
 		s.App.LogStatus(gameName, "Processing", fmt.Sprintf("XEX folder: %s", folderName))
-		if xboxConn != nil && xboxConn.Mode == "ftp" {
+		if xboxConn.Pushes() {
 			if err := s.FTP.TransferXEX(xexFolder, folderName, xboxConn, gameName); err != nil {
 				s.App.Logf("FTP: initial XEX transfer failed for %s: %v - scheduling for retry", gameName, err)
 				job := transfer.PendingFTPJob{
@@ -277,7 +277,7 @@ func (s *Service) finalizeGOD(gameName, safeName, gameDir, godDir, titleID, medi
 // folder instead of overwriting Disc 1.
 func (s *Service) finalizeGODNamed(gameName, safeName, gameDir, godDir, titleID, mediaID, resolvedName string, xboxConn *models.XboxConnection) {
 
-	if xboxConn != nil && xboxConn.Mode == "ftp" {
+	if xboxConn.Pushes() {
 		s.App.LogStatus(gameName, "Processing", "FTP Transfer starting...")
 		if err := s.FTP.TransferGame(godDir, xboxConn, gameName, titleID, mediaID, resolvedName); err != nil {
 			s.App.Logf("FTP: initial transfer failed for %s: %v - scheduling for retry", gameName, err)

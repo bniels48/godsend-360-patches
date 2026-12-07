@@ -83,7 +83,7 @@ func (s *Service) ProcessROM(gameName, sysid string) {
 	// Xbox install path: [Drive]\[romRootPath]\[SystemFolder]\
 	xboxROMPath := s.App.ROMRootPath + "\\" + sys.Folder + "\\"
 
-	if xboxConn != nil && xboxConn.Mode == "ftp" {
+	if xboxConn.Pushes() {
 		s.App.LogStatus(gameName, "Processing", "FTP transfer starting...")
 		drive := strings.TrimSuffix(xboxConn.Drive, ":")
 		remotePath := "/" + drive + "/" + strings.ReplaceAll(xboxROMPath, "\\", "/")

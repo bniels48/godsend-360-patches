@@ -25,6 +25,43 @@ import (
 // be fire-and-forget: a console that was asleep, busy, or briefly unreachable
 // lost the install outright, while a game queued behind the same outage
 // recovered on its own.
+// contentFolder is where the console looks for a title's content of one type.
+func contentFolder(drive, titleID, contentType string) string {
+	return fmt.Sprintf("/%s/Content/0000000000000000/%s/%s", strings.TrimSuffix(drive, ":"), titleID, contentType)
+}
+
+// installPackage puts one content package on the console over an open
+// session: folder, marker, upload, marker again with the final size, and for
+// a title update, making it the only active one.
+//
+// The first marker goes up before the bytes so a stalled or aborted upload
+// still leaves a breadcrumb tying the partial file to its source; without it
+// a half-installed DLC shows as a hash-named row that matches nothing in the
+// catalog. Progress is reported under the job's own queue key: reporting it
+// under the game name once created a second queue entry that never finished.
+// TU activation reuses the open session, since opening another for the same
+// console could wait on the slot this one holds.
+func (s *Service) installPackage(fs xboxfs.FS, drive string, item models.ContentItem, localPath, queueKey string, n, total int) error {
+	base := contentFolder(drive, item.TitleID, item.ContentType)
+	if info, err := os.Stat(localPath); err == nil {
+		item.Size = info.Size()
+	}
+	s.App.LogStatus(queueKey, "Processing", fmt.Sprintf("Uploading %d/%d to %s…", n, total, base))
+	_ = xboxfs.MkdirAll(fs, base)
+	_ = s.writeContentMarker(fs, base, item)
+	var xfer int64
+	if err := s.FTP.UploadFile(fs, localPath, base+"/"+item.FileName, queueKey, &xfer, item.Size, n, total, time.Now(), new(float64)); err != nil {
+		return err
+	}
+	_ = s.writeContentMarker(fs, base, item)
+	if isTUContentType(item.ContentType) {
+		if err := s.setTUActiveWithConn(fs, drive, item.TitleID, item.ContentType, item.FileName, true); err != nil {
+			s.App.Logf("CONTENT QUEUE: post-upload TU activation failed: %v", err)
+		}
+	}
+	return nil
+}
+
 func (s *Service) scheduleContentRetry(queueKey, gameDir string, req models.ContentQueueRequest, xboxConn *models.XboxConnection, cause error) {
 	s.App.Logf("CONTENT QUEUE: install of %s failed (%v) - scheduling for retry", req.DisplayName, cause)
 	job := transfer.PendingFTPJob{
@@ -107,50 +144,24 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn 
 			req.ContentType = hdrCT
 		}
 
-		if xboxConn != nil && xboxConn.Mode == "ftp" {
-			drive := strings.TrimSuffix(xboxConn.Drive, ":")
-			base := fmt.Sprintf("/%s/Content/0000000000000000/%s/%s", drive, strings.ToUpper(req.TitleID), strings.ToUpper(req.ContentType))
-			s.App.LogStatus(queueKey, "Processing", fmt.Sprintf("FTP uploading to %s…", base))
+		if xboxConn.Pushes() {
 			fc, err := s.FTP.Broker.OpenRetry(xboxConn.IP, xboxfs.Transfer)
 			if err != nil {
 				s.scheduleContentRetry(queueKey, gameDir, req, xboxConn, err)
 				return nil
 			}
 			defer fc.Close()
-			_ = xboxfs.MkdirAll(fc, base)
-			info, _ := os.Stat(localPath)
-			// Pre-upload marker (see queueViaTorrent for rationale): leaves a
-			// dedup breadcrumb if the upload stalls partway.
-			_ = s.writeContentMarker(fc, base, models.ContentItem{
-				TitleID:     req.TitleID,
-				ContentType: req.ContentType,
-				FileName:    fileName,
-				DisplayName: req.DisplayName,
-				Source:      req.Source,
-				SourceURL:   req.SourceURL,
-				Size:        info.Size(),
-			})
-			var xfer int64
-			// Progress is reported under the job's own queue key. Reporting it
-			// under req.GameName created a second queue entry, named after the
-			// game (or blank), that never received a finished state.
-			if err := s.FTP.UploadFile(fc, localPath, base+"/"+fileName, queueKey, &xfer, info.Size(), 1, 1, time.Now(), new(float64)); err != nil {
+			item := models.ContentItem{
+				TitleID: strings.ToUpper(req.TitleID), ContentType: strings.ToUpper(req.ContentType), FileName: fileName,
+				DisplayName: req.DisplayName, Source: req.Source, SourceURL: req.SourceURL,
+			}
+			if err := s.installPackage(fc, xboxConn.Drive, item, localPath, queueKey, 1, 1); err != nil {
 				// Release this console's session before the retry worker
 				// tries to take it, then hand the install to the same
 				// persisted queue that games use.
 				fc.Close()
 				s.scheduleContentRetry(queueKey, gameDir, req, xboxConn, err)
 				return nil
-			}
-			// A fresh TU must leave exactly one active file: disable every
-			// existing bare TU sibling so the library page doesn't show two
-			// "Active" rows (the old scan truth: any bare file = active).
-			// Uses the session already held: opening another for the same
-			// console could wait on the slot this one holds.
-			if isTUContentType(req.ContentType) {
-				if aerr := s.setTUActiveWithConn(fc, drive, req.TitleID, req.ContentType, fileName, true); aerr != nil {
-					s.App.Logf("CONTENT QUEUE: post-upload TU activation failed: %v", aerr)
-				}
 			}
 			// Keep the file so the queue can offer "Retry upload". gameDir
 			// holds only this download, under the name it was uploaded as.
@@ -243,53 +254,20 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
 	}
 
 	finalName := filepath.Base(contentFile)
-	if xboxConn != nil && xboxConn.Mode == "ftp" {
-		drive := strings.TrimSuffix(xboxConn.Drive, ":")
-		base := fmt.Sprintf("/%s/Content/0000000000000000/%s/%s", drive, destTitleID, typeDir)
-		s.App.LogStatus(queueKey, "Processing", fmt.Sprintf("FTP uploading to %s…", base))
+	if xboxConn.Pushes() {
 		fc, err := s.FTP.Broker.OpenRetry(xboxConn.IP, xboxfs.Transfer)
 		if err != nil {
-			s.App.LogStatus(queueKey, "Error", fmt.Sprintf("FTP connect: %v", err))
+			s.App.LogStatus(queueKey, "Error", fmt.Sprintf("Connect: %v", err))
 			return err
 		}
 		defer fc.Close()
-		_ = xboxfs.MkdirAll(fc, base)
-		info, _ := os.Stat(contentFile)
-		// Pre-upload marker - written BEFORE the bytes go up so a stalled or
-		// aborted upload still leaves a breadcrumb tying the partial file on
-		// the Xbox to its Minerva source. Without it, a half-installed DLC
-		// shows on the library page as a hash-named row that can't be
-		// matched to its catalog entry. Size will be overwritten with the
-		// real value once the upload completes.
-		_ = s.writeContentMarker(fc, base, models.ContentItem{
-			TitleID:     destTitleID,
-			ContentType: typeDir,
-			FileName:    finalName,
-			DisplayName: req.DisplayName,
-			Source:      req.Source,
-			SourceURL:   req.SourceURL,
-			Size:        info.Size(),
-		})
-		var xfer int64
-		if err := s.FTP.UploadFile(fc, contentFile, base+"/"+finalName, queueKey, &xfer, info.Size(), 1, 1, time.Now(), new(float64)); err != nil {
-			s.App.LogStatus(queueKey, "Error", fmt.Sprintf("FTP upload: %v", err))
-			return err
+		item := models.ContentItem{
+			TitleID: destTitleID, ContentType: typeDir, FileName: finalName,
+			DisplayName: req.DisplayName, Source: req.Source, SourceURL: req.SourceURL,
 		}
-		_ = s.writeContentMarker(fc, base, models.ContentItem{
-			TitleID:     destTitleID,
-			ContentType: typeDir,
-			FileName:    finalName,
-			DisplayName: req.DisplayName,
-			Source:      req.Source,
-			SourceURL:   req.SourceURL,
-			Size:        info.Size(),
-		})
-		// Same single-active guarantee for the torrent path (Minerva TUs),
-		// reusing the held session.
-		if isTUContentType(typeDir) {
-			if aerr := s.setTUActiveWithConn(fc, drive, destTitleID, typeDir, finalName, true); aerr != nil {
-				s.App.Logf("CONTENT QUEUE: post-upload TU activation failed: %v", aerr)
-			}
+		if err := s.installPackage(fc, xboxConn.Drive, item, contentFile, queueKey, 1, 1); err != nil {
+			s.App.LogStatus(queueKey, "Error", fmt.Sprintf("Upload: %v", err))
+			return err
 		}
 		// Keep just the uploaded package for "Retry upload": move it into a
 		// folder of its own under its uploaded name, then drop the rest of
@@ -458,7 +436,7 @@ func (s *Service) installFromArchive(req models.ContentQueueRequest, xboxConn *m
 	}
 	s.App.Logf("CONTENT QUEUE: %s holds %d package(s)", req.DisplayName, len(packages))
 
-	if xboxConn == nil || xboxConn.Mode != "ftp" {
+	if !xboxConn.Pushes() {
 		for _, pkg := range packages {
 			name := filepath.Base(pkg.path)
 			if err := helpers.CopyFileBuffered(pkg.path, filepath.Join(gameDir, name)); err != nil {
@@ -472,10 +450,9 @@ func (s *Service) installFromArchive(req models.ContentQueueRequest, xboxConn *m
 		return nil
 	}
 
-	drive := strings.TrimSuffix(xboxConn.Drive, ":")
 	fc, err := s.FTP.Broker.OpenRetry(xboxConn.IP, xboxfs.Transfer)
 	if err != nil {
-		s.App.LogStatus(queueKey, "Error", fmt.Sprintf("FTP connect: %v", err))
+		s.App.LogStatus(queueKey, "Error", fmt.Sprintf("Connect: %v", err))
 		return err
 	}
 	defer fc.Close()
@@ -490,25 +467,13 @@ func (s *Service) installFromArchive(req models.ContentQueueRequest, xboxConn *m
 		if !strings.EqualFold(destTitleID, req.TitleID) {
 			s.App.Logf("CONTENT QUEUE: %s belongs to title %s (requested under %s) - installing under %s", name, pkg.titleID, req.TitleID, destTitleID)
 		}
-		base := fmt.Sprintf("/%s/Content/0000000000000000/%s/%s", drive, destTitleID, pkg.typeDir)
-		s.App.LogStatus(queueKey, "Processing", fmt.Sprintf("FTP uploading %d/%d to %s…", n+1, len(packages), base))
-		_ = xboxfs.MkdirAll(fc, base)
-		info, _ := os.Stat(pkg.path)
 		item := models.ContentItem{
 			TitleID: destTitleID, ContentType: pkg.typeDir, FileName: name,
-			DisplayName: req.DisplayName, Source: req.Source, SourceURL: req.SourceURL, Size: info.Size(),
+			DisplayName: req.DisplayName, Source: req.Source, SourceURL: req.SourceURL,
 		}
-		_ = s.writeContentMarker(fc, base, item)
-		var xfer int64
-		if err := s.FTP.UploadFile(fc, pkg.path, base+"/"+name, queueKey, &xfer, info.Size(), n+1, len(packages), time.Now(), new(float64)); err != nil {
-			s.App.LogStatus(queueKey, "Error", fmt.Sprintf("FTP upload: %v", err))
+		if err := s.installPackage(fc, xboxConn.Drive, item, pkg.path, queueKey, n+1, len(packages)); err != nil {
+			s.App.LogStatus(queueKey, "Error", fmt.Sprintf("Upload: %v", err))
 			return err
-		}
-		_ = s.writeContentMarker(fc, base, item)
-		if isTUContentType(pkg.typeDir) {
-			if aerr := s.setTUActiveWithConn(fc, drive, destTitleID, pkg.typeDir, name, true); aerr != nil {
-				s.App.Logf("CONTENT QUEUE: post-upload TU activation failed: %v", aerr)
-			}
 		}
 	}
 	// Finished: drop the extracted files and the working folder. (Packages from

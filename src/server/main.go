@@ -42,11 +42,12 @@ func main() {
 	ftpMgr := transfer.NewManager(a, ftpSvc)
 	// Lets a retried content install finish the job properly (activating a
 	// new title update) without the FTP layer importing the content service.
-	content.RegisterFTPHooks(a)
 	torrentSvc := &torrent.Service{
 		App:                a,
 		DarwinCandidatesFn: darwinAria2cExtraCandidates,
 	}
+	contentSvc := &content.Service{App: a, FTP: ftpSvc, Torrent: torrentSvc}
+	contentSvc.RegisterHooks()
 
 	// macOS aria2c bootstrap (no-op on other platforms)
 	if err := ensureAria2cDarwinAtStartup(a, torrentSvc); err != nil {
@@ -149,6 +150,7 @@ func main() {
 		Pipeline: pipelineSvc,
 		FTP:      ftpSvc,
 		FTPMgr:   ftpMgr,
+		Content:  contentSvc,
 	}
 	mux := deps.NewRouter()
 
