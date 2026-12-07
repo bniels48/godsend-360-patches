@@ -20,9 +20,9 @@ import (
 	"unicode/utf16"
 
 	"godsend/app"
-	"godsend/infrastructure/ftp"
 	"godsend/infrastructure/helpers"
 	"godsend/infrastructure/torrent"
+	"godsend/infrastructure/transfer"
 	"godsend/infrastructure/xboxfs"
 	"godsend/models"
 	"godsend/utils"
@@ -31,7 +31,7 @@ import (
 // Service handles DLC/TU discovery, scanning, and queueing.
 type Service struct {
 	App     *app.App
-	FTP     *ftp.Service
+	FTP     *transfer.Service
 	Torrent *torrent.Service
 }
 
@@ -557,7 +557,7 @@ func (closedSession) Close() error { return nil }
 // that only succeeded on retry would leave its older siblings active too.
 // Call once at startup.
 func RegisterFTPHooks(a *app.App) {
-	ftp.ContentPostTransferHook = func(conn xboxfs.FS, drive, titleID, contentType, fileName string) error {
+	transfer.ContentPostTransferHook = func(conn xboxfs.FS, drive, titleID, contentType, fileName string) error {
 		if !isTUContentType(contentType) {
 			return nil
 		}
@@ -573,7 +573,7 @@ func RegisterFTPHooks(a *app.App) {
 // recovered on its own.
 func (s *Service) scheduleContentRetry(queueKey, gameDir string, req models.ContentQueueRequest, xboxConn *models.XboxConnection, cause error) {
 	s.App.Logf("CONTENT QUEUE: install of %s failed (%v) - scheduling for retry", req.DisplayName, cause)
-	job := ftp.PendingFTPJob{
+	job := transfer.PendingFTPJob{
 		ID:          helpers.SanitizeFilename(queueKey) + "_" + strconv.FormatInt(time.Now().UnixNano(), 36),
 		GameName:    queueKey,
 		Type:        "content",
@@ -1293,7 +1293,7 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn 
 			}
 			// Keep the file so the queue can offer "Retry upload". gameDir
 			// holds only this download, under the name it was uploaded as.
-			s.FTP.CompleteTransfer(ftp.PendingFTPJob{
+			s.FTP.CompleteTransfer(transfer.PendingFTPJob{
 				ID:       helpers.SanitizeFilename(queueKey) + "_" + strconv.FormatInt(time.Now().UnixNano(), 36),
 				GameName: queueKey, Type: "content", SourceDir: gameDir,
 				XboxIP: xboxConn.IP, Drive: xboxConn.Drive,
@@ -1437,7 +1437,7 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
 		os.RemoveAll(keepDir)
 		if os.MkdirAll(keepDir, 0755) == nil && os.Rename(contentFile, filepath.Join(keepDir, finalName)) == nil {
 			os.RemoveAll(gameDir)
-			s.FTP.CompleteTransfer(ftp.PendingFTPJob{
+			s.FTP.CompleteTransfer(transfer.PendingFTPJob{
 				ID:       helpers.SanitizeFilename(queueKey) + "_" + strconv.FormatInt(time.Now().UnixNano(), 36),
 				GameName: queueKey, Type: "content", SourceDir: keepDir,
 				XboxIP: xboxConn.IP, Drive: xboxConn.Drive,

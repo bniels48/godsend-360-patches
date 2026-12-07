@@ -16,9 +16,9 @@ import (
 
 	"godsend/app"
 	"godsend/infrastructure/dlxb"
-	"godsend/infrastructure/ftp"
 	"godsend/infrastructure/helpers"
 	"godsend/infrastructure/proxy"
+	"godsend/infrastructure/transfer"
 	"godsend/models"
 	"godsend/services"
 	"godsend/utils"
@@ -674,7 +674,7 @@ func (s *Service) transferXEXFolderNamed(gameName, safeName, gameDir, xexFolder,
 	if xboxConn != nil && xboxConn.Mode == "ftp" {
 		if err := s.FTP.TransferXEX(xexFolder, folderName, xboxConn, gameName); err != nil {
 			s.App.Logf("FTP: initial XEX transfer failed for %s: %v - scheduling for retry", gameName, err)
-			job := ftp.PendingFTPJob{
+			job := transfer.PendingFTPJob{
 				ID:         helpers.SanitizeFilename(gameName) + "_" + strconv.FormatInt(time.Now().UnixNano(), 36),
 				GameName:   gameName,
 				Type:       "xex",

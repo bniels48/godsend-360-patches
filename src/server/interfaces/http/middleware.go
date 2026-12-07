@@ -7,7 +7,7 @@ import (
 	"runtime"
 
 	"godsend/app"
-	"godsend/infrastructure/ftp"
+	"godsend/infrastructure/transfer"
 	"godsend/services/cache"
 	"godsend/services/local"
 	"godsend/services/pipeline"
@@ -22,8 +22,8 @@ type Deps struct {
 	ROM      *cache.ROMService
 	Local    *local.Service
 	Pipeline *pipeline.Service
-	FTP      *ftp.Service
-	FTPMgr   *ftp.Manager
+	FTP      *transfer.Service
+	FTPMgr   *transfer.Manager
 }
 
 // jsonError writes a JSON error response.

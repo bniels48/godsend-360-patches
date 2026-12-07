@@ -5,7 +5,7 @@ import (
 	"testing"
 
 	"godsend/app"
-	"godsend/infrastructure/ftp"
+	"godsend/infrastructure/transfer"
 	"godsend/infrastructure/xboxfs"
 	"godsend/infrastructure/xboxfs/xboxfstest"
 )
@@ -13,7 +13,7 @@ import (
 func memContentService(t *testing.T, mem *xboxfstest.Mem) *Service {
 	t.Helper()
 	a := &app.App{ToolsDir: t.TempDir()}
-	svc := &ftp.Service{App: a, Broker: xboxfs.NewBroker(xboxfs.Config{
+	svc := &transfer.Service{App: a, Broker: xboxfs.NewBroker(xboxfs.Config{
 		Transport: func() string { return xboxfs.TransportXbdm },
 		DialXbdm:  func(string, int) (xboxfs.FS, error) { return mem.Session("xbdm"), nil },
 	})}

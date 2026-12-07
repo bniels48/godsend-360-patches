@@ -8,11 +8,11 @@ import (
 	"testing"
 
 	"godsend/app"
-	"godsend/infrastructure/ftp"
+	"godsend/infrastructure/transfer"
 )
 
 func TestRetryUploadRejectsBadInput(t *testing.T) {
-	d := &Deps{App: &app.App{ToolsDir: t.TempDir()}, FTP: &ftp.Service{}}
+	d := &Deps{App: &app.App{ToolsDir: t.TempDir()}, FTP: &transfer.Service{}}
 	d.FTP.App = d.App
 	for _, body := range []string{`{}`, `{"game":""}`, `{"game":"G","ip":"nope"}`, `not json`} {
 		rec := httptest.NewRecorder()
@@ -30,13 +30,13 @@ func TestRetryUploadRejectsBadInput(t *testing.T) {
 
 func TestRetainedListsKeptUploadsWithoutPaths(t *testing.T) {
 	t.Setenv("GODSEND_RETAIN_GB", "")
-	d := &Deps{App: &app.App{ToolsDir: t.TempDir()}, FTP: &ftp.Service{}}
+	d := &Deps{App: &app.App{ToolsDir: t.TempDir()}, FTP: &transfer.Service{}}
 	d.FTP.App = d.App
 	src := d.App.ToolsDir + "/Temp/x"
 	if err := mkdirWithFile(src); err != nil {
 		t.Fatal(err)
 	}
-	d.FTP.CompleteTransfer(ftp.PendingFTPJob{GameName: "Halo 3", Type: "god", SourceDir: src, TitleID: "4D5307E6"})
+	d.FTP.CompleteTransfer(transfer.PendingFTPJob{GameName: "Halo 3", Type: "god", SourceDir: src, TitleID: "4D5307E6"})
 
 	rec := httptest.NewRecorder()
 	d.handleWebUIRetained(rec, httptest.NewRequest(stdhttp.MethodGet, "/webui/retained", nil))

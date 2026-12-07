@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"godsend/app"
-	"godsend/infrastructure/ftp"
 	"godsend/infrastructure/helpers"
+	"godsend/infrastructure/transfer"
 	"godsend/models"
 	"godsend/services/local"
 	"godsend/utils"
@@ -668,7 +668,7 @@ func (d *Deps) handleQueueRemove(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 	for _, job := range d.FTP.LoadAllPendingFTPJobs() {
 		if job.GameName == game {
 			d.FTP.DeletePendingFTPJob(job.ID)
-			go func(j ftp.PendingFTPJob) {
+			go func(j transfer.PendingFTPJob) {
 				time.Sleep(3 * time.Second)
 				os.RemoveAll(j.SourceDir)
 				if j.GameDir != "" {
@@ -734,7 +734,7 @@ func (d *Deps) handleDataClear(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 	for _, job := range pendingJobs {
 		d.App.SuppressedJobs.Store(job.GameName, true)
 		d.FTP.DeletePendingFTPJob(job.ID)
-		go func(j ftp.PendingFTPJob) {
+		go func(j transfer.PendingFTPJob) {
 			time.Sleep(2 * time.Second)
 			os.RemoveAll(j.SourceDir)
 			if j.GameDir != "" {

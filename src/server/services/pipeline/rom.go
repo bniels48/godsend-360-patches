@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"godsend/app"
-	ftppkg "godsend/infrastructure/ftp"
 	"godsend/infrastructure/helpers"
+	"godsend/infrastructure/transfer"
 	"godsend/models"
 	"godsend/utils"
 )
@@ -88,7 +88,7 @@ func (s *Service) ProcessROM(gameName, sysid string) {
 		drive := strings.TrimSuffix(xboxConn.Drive, ":")
 		remotePath := "/" + drive + "/" + strings.ReplaceAll(xboxROMPath, "\\", "/")
 
-		err := s.FTP.UploadFiles(xboxConn.IP, []ftppkg.Upload{{Local: romFile, Remote: remotePath + romFileName}}, gameName)
+		err := s.FTP.UploadFiles(xboxConn.IP, []transfer.Upload{{Local: romFile, Remote: remotePath + romFileName}}, gameName)
 		if err != nil {
 			s.App.LogStatus(gameName, "Error", fmt.Sprintf("Transfer: %v", err))
 		} else {

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"godsend/infrastructure/ftp"
+	"godsend/infrastructure/transfer"
 )
 
 // ── Synchronous utility endpoints ─────────────────────────────────────
@@ -205,9 +205,9 @@ func (d *Deps) handleFTPDrives(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 // `ok=false` and the caller serves cached data.
 func (d *Deps) handleFTPBatch(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 	var req struct {
-		IP         string        `json:"ip"`
-		Ops        []ftp.BatchOp `json:"ops"`
-		LockWaitMs int           `json:"lock_wait_ms"`
+		IP         string             `json:"ip"`
+		Ops        []transfer.BatchOp `json:"ops"`
+		LockWaitMs int                `json:"lock_wait_ms"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.IP == "" {
 		jsonError(w, 400, "ip and ops required")

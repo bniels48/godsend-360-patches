@@ -4,8 +4,8 @@ import (
 	"strconv"
 	"time"
 
-	"godsend/infrastructure/ftp"
 	"godsend/infrastructure/helpers"
+	"godsend/infrastructure/transfer"
 	"godsend/models"
 )
 
@@ -19,7 +19,7 @@ func completedJobID(gameName string) string {
 }
 
 func (s *Service) completeGOD(gameName, godDir, gameDir, titleID, mediaID, resolvedName string, xboxConn *models.XboxConnection) {
-	s.FTP.CompleteTransfer(ftp.PendingFTPJob{
+	s.FTP.CompleteTransfer(transfer.PendingFTPJob{
 		ID: completedJobID(gameName), GameName: gameName, Type: "god",
 		SourceDir: godDir, GameDir: gameDir, XboxIP: xboxConn.IP, Drive: xboxConn.Drive,
 		TitleID: titleID, MediaID: mediaID, ResolvedName: resolvedName, CreatedAt: time.Now(),
@@ -27,7 +27,7 @@ func (s *Service) completeGOD(gameName, godDir, gameDir, titleID, mediaID, resol
 }
 
 func (s *Service) completeXEX(gameName, xexDir, gameDir, folderName string, xboxConn *models.XboxConnection) {
-	s.FTP.CompleteTransfer(ftp.PendingFTPJob{
+	s.FTP.CompleteTransfer(transfer.PendingFTPJob{
 		ID: completedJobID(gameName), GameName: gameName, Type: "xex",
 		SourceDir: xexDir, GameDir: gameDir, XboxIP: xboxConn.IP, Drive: xboxConn.Drive,
 		FolderName: folderName, CreatedAt: time.Now(),
@@ -35,7 +35,7 @@ func (s *Service) completeXEX(gameName, xexDir, gameDir, folderName string, xbox
 }
 
 func (s *Service) completeContent(gameName, contentDir, titleID string, xboxConn *models.XboxConnection) {
-	s.FTP.CompleteTransfer(ftp.PendingFTPJob{
+	s.FTP.CompleteTransfer(transfer.PendingFTPJob{
 		ID: completedJobID(gameName), GameName: gameName, Type: "content",
 		SourceDir: contentDir, XboxIP: xboxConn.IP, Drive: xboxConn.Drive,
 		TitleID: titleID, CreatedAt: time.Now(),

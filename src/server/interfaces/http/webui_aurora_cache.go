@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"godsend/infrastructure/ftp"
+	"godsend/infrastructure/transfer"
 )
 
 // Aurora library cache.
@@ -210,7 +210,7 @@ func (d *Deps) loadAuroraCacheBlobs(key string, meta auroraCacheMeta) ([]byte, [
 // unavailable or either read failed.
 func (d *Deps) fetchAuroraDatabases(ip, root string, lockWait time.Duration) ([]byte, []byte, error) {
 	dir := path.Join(normalizeAuroraCacheRoot(root), "Data", "Databases")
-	ops := []ftp.BatchOp{
+	ops := []transfer.BatchOp{
 		{Op: "download_base64", Path: path.Join(dir, "content.db")},
 		{Op: "download_base64", Path: path.Join(dir, "settings.db")},
 	}
@@ -229,7 +229,7 @@ func (d *Deps) fetchAuroraDatabases(ip, root string, lockWait time.Duration) ([]
 	return contentDB, settingsDB, nil
 }
 
-func auroraBlobFromResult(results []ftp.BatchResult, index int, name string) ([]byte, error) {
+func auroraBlobFromResult(results []transfer.BatchResult, index int, name string) ([]byte, error) {
 	if index >= len(results) {
 		return nil, &auroraCacheError{"missing FTP result for " + name}
 	}

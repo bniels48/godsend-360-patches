@@ -11,8 +11,8 @@ import (
 	"time"
 
 	"godsend/app"
-	"godsend/infrastructure/ftp"
 	"godsend/infrastructure/helpers"
+	"godsend/infrastructure/transfer"
 	"godsend/models"
 	"godsend/utils"
 )
@@ -79,7 +79,7 @@ func (s *Service) processContentInstallFromISO(gameName, safeName, isoPath strin
 		if err := s.FTP.TransferContent(contentDir, xboxConn, gameName, titleID, ""); err != nil {
 			s.App.Logf("FTP: initial content transfer failed for %s: %v - scheduling for retry", gameName, err)
 			gameDir := filepath.Join(s.App.ToolsDir, "Ready", safeName)
-			job := ftp.PendingFTPJob{
+			job := transfer.PendingFTPJob{
 				ID:        helpers.SanitizeFilename(gameName) + "_" + strconv.FormatInt(time.Now().UnixNano(), 36),
 				GameName:  gameName,
 				Type:      "content",
@@ -178,7 +178,7 @@ func (s *Service) ProcessGenericGame(gameName string) {
 		if xboxConn != nil && xboxConn.Mode == "ftp" {
 			if err := s.FTP.TransferXEX(xexFolder, folderName, xboxConn, gameName); err != nil {
 				s.App.Logf("FTP: initial XEX transfer failed for %s: %v - scheduling for retry", gameName, err)
-				job := ftp.PendingFTPJob{
+				job := transfer.PendingFTPJob{
 					ID:         helpers.SanitizeFilename(gameName) + "_" + strconv.FormatInt(time.Now().UnixNano(), 36),
 					GameName:   gameName,
 					Type:       "xex",
@@ -318,7 +318,7 @@ func distinctTitleIDs(contentFiles []digitalContentFile) []string {
 func (s *Service) transferDigitalContentFilesFTP(contentFiles []digitalContentFile, xboxConn *models.XboxConnection, gameName string) error {
 	drive := strings.TrimSuffix(xboxConn.Drive, ":")
 	seenRemote := map[string]bool{}
-	var uploads []ftp.Upload
+	var uploads []transfer.Upload
 	for i, cf := range contentFiles {
 		base := fmt.Sprintf("/%s/Content/0000000000000000/%s/%s", drive, cf.titleID, cf.typeDir)
 		remote := base + "/" + filepath.Base(cf.path)
@@ -329,7 +329,7 @@ func (s *Service) transferDigitalContentFilesFTP(contentFiles []digitalContentFi
 		seenRemote[remote] = true
 		s.App.Logf("Digital [%d/%d]: TitleID=%s Type=%s %s (%.1f MB)",
 			i+1, len(contentFiles), cf.titleID, cf.typeDir, filepath.Base(cf.path), float64(cf.size)/1048576)
-		uploads = append(uploads, ftp.Upload{Local: cf.path, Remote: remote})
+		uploads = append(uploads, transfer.Upload{Local: cf.path, Remote: remote})
 	}
 	if err := s.FTP.UploadFiles(xboxConn.IP, uploads, gameName); err != nil {
 		return fmt.Errorf("transfer: %w", err)

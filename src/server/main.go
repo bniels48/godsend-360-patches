@@ -11,8 +11,8 @@ import (
 
 	"godsend/app"
 	"godsend/infrastructure/download"
-	"godsend/infrastructure/ftp"
 	"godsend/infrastructure/torrent"
+	"godsend/infrastructure/transfer"
 	httpintf "godsend/interfaces/http"
 	"godsend/models"
 	"godsend/services/cache"
@@ -38,8 +38,8 @@ func main() {
 
 	// ── Infrastructure services ─────────────────────────────────────
 	dlSvc := &download.Service{App: a}
-	ftpSvc := ftp.NewService(a)
-	ftpMgr := ftp.NewManager(a, ftpSvc)
+	ftpSvc := transfer.NewService(a)
+	ftpMgr := transfer.NewManager(a, ftpSvc)
 	// Lets a retried content install finish the job properly (activating a
 	// new title update) without the FTP layer importing the content service.
 	content.RegisterFTPHooks(a)

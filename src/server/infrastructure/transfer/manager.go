@@ -4,7 +4,7 @@
 // and asynchronous tracked jobs (upload, copy, move-game, upload-scripts)
 // with progress reporting via ManagerJob. Every operation goes through the
 // session broker, so it works over xbdm or Aurora FTP alike.
-package ftp
+package transfer
 
 import (
 	"encoding/base64"

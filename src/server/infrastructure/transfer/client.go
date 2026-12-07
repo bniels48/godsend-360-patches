@@ -1,5 +1,5 @@
-// client.go - FTP connection, upload, GOD/XEX/Content transfer, and pending FTP job queue.
-package ftp
+// client.go - GOD/XEX/content transfers to the console and the pending-job queue.
+package transfer
 
 import (
 	"encoding/json"

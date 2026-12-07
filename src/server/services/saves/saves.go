@@ -12,21 +12,21 @@ import (
 	"strings"
 
 	"godsend/app"
-	"godsend/infrastructure/ftp"
+	"godsend/infrastructure/transfer"
 	"godsend/services"
 )
 
 // Service handles save-game discovery, listing, download, deletion, and resigning.
 type Service struct {
 	App    *app.App
-	FTPMgr *ftp.Manager
+	FTPMgr *transfer.Manager
 }
 
 // ProfileSaves describes save-game presence for a single Xbox profile.
 type ProfileSaves struct {
-	ProfileID   string `json:"profile_id"`
-	ProfileName string `json:"profile_name"`
-	SaveCount   int    `json:"save_count"`
+	ProfileID    string `json:"profile_id"`
+	ProfileName  string `json:"profile_name"`
+	SaveCount    int    `json:"save_count"`
 	LastModified string `json:"last_modified"`
 }
 
@@ -339,11 +339,11 @@ func (s *Service) DeleteSave(ip, drive, titleID, profileID string) error {
 
 // CONHeader holds the parsed header of a CON/STFS save file.
 type CONHeader struct {
-	Magic       [4]byte // "CON " or "PIRS" or "LIVE"
-	ConsoleID   [5]byte // offset 0x06
-	ProfileID   [8]byte // offset 0x371
-	Raw         []byte  // full file bytes
-	HeaderSize  uint32  // offset 0x340
+	Magic      [4]byte // "CON " or "PIRS" or "LIVE"
+	ConsoleID  [5]byte // offset 0x06
+	ProfileID  [8]byte // offset 0x371
+	Raw        []byte  // full file bytes
+	HeaderSize uint32  // offset 0x340
 }
 
 // ParseCONHeader reads the CON/STFS header from a save file.
@@ -663,10 +663,10 @@ func (s *Service) CopySaveToProfile(ip, drive, titleID, srcProfile, dstProfile, 
 	os.MkdirAll(tempDir, 0755)
 
 	result := &CopyResult{
-		SourceProfile:    srcProfile,
-		DestProfile:      dstProfile,
-		FilesCopied:      len(files),
-		Resigned:         kv != nil,
+		SourceProfile: srcProfile,
+		DestProfile:   dstProfile,
+		FilesCopied:   len(files),
+		Resigned:      kv != nil,
 	}
 
 	var newProfID uint64

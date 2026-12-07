@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"time"
 
-	"godsend/infrastructure/ftp"
 	"godsend/infrastructure/helpers"
+	"godsend/infrastructure/transfer"
 	"godsend/models"
 	"godsend/utils"
 )
@@ -117,7 +117,7 @@ func (s *Service) ProcessMinervaGenericGame(gameName string, entry models.Minerv
 	if xboxConn != nil && xboxConn.Mode == "ftp" {
 		if err := s.FTP.TransferXEX(xexFolder, folderName, xboxConn, gameName); err != nil {
 			s.App.Logf("FTP: initial XEX transfer failed for %s: %v - scheduling for retry", gameName, err)
-			job := ftp.PendingFTPJob{
+			job := transfer.PendingFTPJob{
 				ID:         helpers.SanitizeFilename(gameName) + "_" + strconv.FormatInt(time.Now().UnixNano(), 36),
 				GameName:   gameName,
 				Type:       "xex",

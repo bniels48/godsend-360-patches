@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"godsend/app"
-	"godsend/infrastructure/ftp"
+	"godsend/infrastructure/transfer"
 	"godsend/models"
 )
 
@@ -17,7 +17,7 @@ func newCleanupDeps(t *testing.T) *Deps {
 	t.Helper()
 	t.Setenv("GODSEND_RETAIN_GB", "")
 	completedAt.Range(func(k, _ interface{}) bool { completedAt.Delete(k); return true })
-	d := &Deps{App: &app.App{ToolsDir: t.TempDir()}, FTP: &ftp.Service{}}
+	d := &Deps{App: &app.App{ToolsDir: t.TempDir()}, FTP: &transfer.Service{}}
 	d.FTP.App = d.App
 	return d
 }
@@ -91,7 +91,7 @@ func TestCleanupDeletesKeptFiles(t *testing.T) {
 	src := d.App.ToolsDir + "/Temp/x"
 	os.MkdirAll(src, 0755)
 	os.WriteFile(src+"/f", []byte("data"), 0644)
-	d.FTP.CompleteTransfer(ftp.PendingFTPJob{GameName: "Kept", Type: "content", SourceDir: src})
+	d.FTP.CompleteTransfer(transfer.PendingFTPJob{GameName: "Kept", Type: "content", SourceDir: src})
 	if _, ok := d.FTP.LoadCompletedUpload("Kept"); !ok {
 		t.Fatal("precondition: upload should be kept")
 	}

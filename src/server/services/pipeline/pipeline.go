@@ -11,9 +11,9 @@ import (
 
 	"godsend/app"
 	"godsend/infrastructure/download"
-	"godsend/infrastructure/ftp"
 	"godsend/infrastructure/helpers"
 	"godsend/infrastructure/torrent"
+	"godsend/infrastructure/transfer"
 	"godsend/models"
 	"godsend/services"
 	"godsend/services/cache"
@@ -27,7 +27,7 @@ type Service struct {
 	Minerva  *cache.MinervaService
 	ROM      *cache.ROMService
 	Download *download.Service
-	FTP      *ftp.Service
+	FTP      *transfer.Service
 	Torrent  *torrent.Service
 }
 
@@ -65,7 +65,7 @@ func (s *Service) ProcessLocalISO(gameName, isoPath string) {
 		if xboxConn != nil && xboxConn.Mode == "ftp" {
 			if err := s.FTP.TransferXEX(xexDir, folderName, xboxConn, gameName); err != nil {
 				s.App.Logf("FTP: initial XEX transfer failed for %s: %v - scheduling for retry", gameName, err)
-				job := ftp.PendingFTPJob{
+				job := transfer.PendingFTPJob{
 					ID:         helpers.SanitizeFilename(gameName) + "_" + strconv.FormatInt(time.Now().UnixNano(), 36),
 					GameName:   gameName,
 					Type:       "xex",
@@ -200,7 +200,7 @@ func (s *Service) ProcessGame(gameName, platform string) {
 		if xboxConn != nil && xboxConn.Mode == "ftp" {
 			if err := s.FTP.TransferXEX(xexFolder, folderName, xboxConn, gameName); err != nil {
 				s.App.Logf("FTP: initial XEX transfer failed for %s: %v - scheduling for retry", gameName, err)
-				job := ftp.PendingFTPJob{
+				job := transfer.PendingFTPJob{
 					ID:         helpers.SanitizeFilename(gameName) + "_" + strconv.FormatInt(time.Now().UnixNano(), 36),
 					GameName:   gameName,
 					Type:       "xex",
@@ -281,7 +281,7 @@ func (s *Service) finalizeGODNamed(gameName, safeName, gameDir, godDir, titleID,
 		s.App.LogStatus(gameName, "Processing", "FTP Transfer starting...")
 		if err := s.FTP.TransferGame(godDir, xboxConn, gameName, titleID, mediaID, resolvedName); err != nil {
 			s.App.Logf("FTP: initial transfer failed for %s: %v - scheduling for retry", gameName, err)
-			job := ftp.PendingFTPJob{
+			job := transfer.PendingFTPJob{
 				ID:           helpers.SanitizeFilename(gameName) + "_" + strconv.FormatInt(time.Now().UnixNano(), 36),
 				GameName:     gameName,
 				Type:         "god",
