@@ -30,7 +30,7 @@ const (
 	stfsBlockSize = 0x1000
 	// Volume descriptor fields (all relative to file start).
 	vdHeaderSizeOff       = 0x340 // uint32 BE
-	vdBlockSeparationOff  = 0x37B // byte; bit0 set ⇒ R/W (hash blocks doubled)
+	vdBlockSeparationOff  = 0x37B // byte; bit0 set ⇒ read-only, single hash tables
 	vdFileTableBlockCount = 0x37C // uint16 LE
 	vdFileTableBlockNum   = 0x37E // 3 bytes LE
 	vdTotalAllocBlocks    = 0x395 // uint32 BE
@@ -49,7 +49,7 @@ func ExtractGamertagFromProfilePackage(data []byte) string {
 	}
 
 	headerSize := binary.BigEndian.Uint32(data[vdHeaderSizeOff : vdHeaderSizeOff+4])
-	blockSep := data[vdBlockSeparationOff] & 0x01 // 1 ⇒ hash blocks doubled
+	blockSep := data[vdBlockSeparationOff] & 0x01 // 0 ⇒ hash blocks doubled (read-write)
 	ftBlockCount := binary.LittleEndian.Uint16(data[vdFileTableBlockCount : vdFileTableBlockCount+2])
 	ftBlockNum := uint32(data[vdFileTableBlockNum]) |
 		uint32(data[vdFileTableBlockNum+1])<<8 |
@@ -93,27 +93,29 @@ func ExtractGamertagFromProfilePackage(data []byte) string {
 
 // blockToOffset converts an STFS data-block index to a byte offset inside the
 // package. Data blocks start at the next 0x1000-aligned boundary after the
-// header (so a headerSize of 0x971A puts the first hash block at 0xA000).
+// header (so a headerSize of 0x971A puts the first hash table at 0xA000), and
+// hash tables are interleaved with them: an L0 table before every 0xAA data
+// blocks, an L1 table before every 0x70E4, and one L2 table. Read-write
+// packages (block separation bit 0 clear) store each table twice.
+//
+// This is the backing-block computation Velocity and py360 use. totalBlocks is
+// unused but kept so callers need not change.
 func blockToOffset(headerSize, blockNum uint32, blockSep byte, totalBlocks uint32) uint32 {
+	_ = totalBlocks
 	dataStart := (headerSize + 0xFFF) &^ uint32(0xFFF)
-
-	hashMul := uint32(1)
-	if blockSep == 1 {
-		hashMul = 2
+	shift := uint32(1)
+	if blockSep&1 == 1 {
+		shift = 0
 	}
-
-	// Hash-table blocks before `blockNum`:
-	//   - One L0 hash per 0xAA data blocks (the +1 covers the L0 for this block).
-	//   - If totalBlocks > 0xAA, one L1 table sits before all L0 tables.
-	//   - If totalBlocks > 0x70E4, one L2 table sits before all L1 tables.
-	skip := (blockNum/0xAA + 1) * hashMul
-	if totalBlocks > 0xAA {
-		skip += hashMul // L1
+	backing := ((blockNum+0xAA)/0xAA)<<shift + blockNum
+	switch {
+	case blockNum < 0xAA:
+	case blockNum < 0x70E4:
+		backing += ((blockNum + 0x70E4) / 0x70E4) << shift
+	default:
+		backing += 1<<shift + ((blockNum+0x70E4)/0x70E4)<<shift
 	}
-	if totalBlocks > 0x70E4 {
-		skip += hashMul // L2
-	}
-	return dataStart + (blockNum+skip)*stfsBlockSize
+	return dataStart + backing*stfsBlockSize
 }
 
 // decryptAccountGamertag RC4-decrypts an Account file (typically 0x194 bytes)

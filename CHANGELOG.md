@@ -7,6 +7,16 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [2.15.3] - 2026-12-07
+
+### Fixed
+- **Saves showed garbage profile names** (such as `^W1`) instead of gamertags.
+  The STFS reader had the block-separation flag backwards (clear means the
+  read-write layout with paired hash tables, which every profile uses) and
+  counted the level-1 hash table before blocks that come ahead of it, so it
+  never found the Account file and fell back to scraping text. Block offsets
+  now use the standard backing-block formula.
+
 ## [2.15.2] - 2026-12-07
 
 ### Changed
