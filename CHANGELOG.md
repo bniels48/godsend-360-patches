@@ -7,6 +7,13 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [2.16.2] - 2026-12-07
+
+### Changed
+- Code cleanup with no behaviour change: `app/config.go` split into
+  `sources.go` (IA, Minerva and dlxbgame catalogues), `roms.go` and `env.go`;
+  dead code removed from the title update version parser.
+
 ## [2.16.1] - 2026-12-07
 
 ### Fixed

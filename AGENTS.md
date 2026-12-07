@@ -36,6 +36,7 @@ The backend uses a **DDD-style package layout** with an `App` struct for depende
 #### `app/` - central App struct and configuration
   - `app.go`: `App` struct holding all shared state (config/paths, mutex-guarded caches, sync.Maps for job queue / connections / install types), `NewApp()` constructor, logging methods (`Logf`, `LogStatus`, `LogFTPComplete`), `LookupInstallType`, `FmtDuration`.
   - `config.go`: constants, IA/Minerva collection maps, ROM system definitions, `SetupPaths`, `LoadIAAuthFromEnv`, `ApplyArchiveOrgHeaders`, `CleanupEmptyReadyDirs`.
+  - `sources.go` (IA collections incl. the `tu` No-Intro title update set, Minerva URLs, dlxbgame categories), `roms.go` (ROM systems), `env.go` (IA auth, Debrid, MCP, archive.org headers), `transport.go` (console transport setting).
   - `listen.go`: `IsTCPAddrInUse`, `ListenOnAvailablePort` TCP helpers.
 
 #### `infrastructure/` - side-effect adapters (filesystem, network, external processes)
