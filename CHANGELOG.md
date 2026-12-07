@@ -7,6 +7,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [2.16.0] - 2026-12-07
+
+### Added
+- **Title updates from the Internet Archive No-Intro set**
+  (`microsoft_xbox360_title-updates`, new IA platform `tu`), as a fallback
+  to XboxUnity. File names carry no title ID, so the game's name is looked up
+  from the title ID and matched exactly after dropping punctuation and the
+  region/version tags ("Call of Duty: Modern Warfare 3" finds
+  "Call of Duty - Modern Warfare 3 (USA) (v2)", while Halo 3 does not pick up
+  Halo 3: ODST). The set is sign-in gated, so it needs the Internet Archive
+  credentials under Configuration. Installs go through the archive path,
+  which reads each package's header for its real title and type.
+
 ## [2.15.4] - 2026-12-07
 
 ### Changed

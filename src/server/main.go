@@ -73,7 +73,7 @@ func main() {
 
 	// ── Banner ──────────────────────────────────────────────────────
 	fmt.Println("╔══════════════════════════════════════════╗")
-	fmt.Println("║    GODSend Backend Server v2.15.4        ║")
+	fmt.Println("║    GODSend Backend Server v2.16.0        ║")
 	fmt.Println("║  ISO + XEX + XBLA + DLC + ROMs (EdgeEmu) ║")
 	fmt.Println("╚══════════════════════════════════════════╝")
 	fmt.Printf("[INFO] Copy Buffer: %d MB | Serve Buffer: %d KB | FTP Buffer: %d MB\n",
@@ -89,7 +89,7 @@ func main() {
 	a.BuildStatesMu.Unlock()
 
 	// ── Load persisted caches from disk ─────────────────────────────
-	platformOrder := []string{"xbox360", "digital", "xbla", "dlc", "xblig", "games", "xbox"}
+	platformOrder := []string{"xbox360", "digital", "xbla", "dlc", "xblig", "games", "xbox", "tu"}
 	var delay time.Duration
 	for _, platform := range platformOrder {
 		loaded := iaSvc.LoadCacheFromDisk(platform)

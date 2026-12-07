@@ -66,7 +66,7 @@ The backend uses a **DDD-style package layout** with an `App` struct for depende
   - `pipeline/rom.go`: `ProcessROM`, `FindROMFiles`, `UpdateGameINI_ROM`.
   - `pipeline/dlxb.go`: dlxbgame download pipeline (`ProcessDlxbGame`, edition selection, multi-disc download/install, link resolution, aria2c download) ; `pipeline/archive.go` holds the shared archive-to-install helpers (`processDownloadedArchive`, extraction with passwords, XEX folder transfer) used by both Minerva and dlxb.
   - `pipeline/ini.go`: `UpdateGameINI_Parts`, `UpdateGameINI_Raw`, `UpdateGameINI_XEX`, `Iso2GodResolveDisplayTitle`, `GodFolderName`.
-  - `content/`: DLC / title update `Service` - `scan.go` (installed content), `activate.go` (one active TU, transfer hook), `discover.go` (Minerva, IA, XboxUnity), `queue.go` (download + `installPackage`), `markers.go`, `packages.go` (package headers).
+  - `content/`: DLC / title update `Service` - `scan.go` (installed content), `activate.go` (one active TU, transfer hook), `discover.go` (Minerva, IA, XboxUnity, and title updates from the IA No-Intro TU set by name), `queue.go` (download + `installPackage`), `markers.go`, `packages.go` (package headers).
   - `title_lookup.go`: `LookupTitleName` (XboxUnity → XboxDB → embedded iso2god-rs list).
   - `game_service.go`: `GameService` interface.
   - `saves/saves.go`, `saves/account.go`, `saves/session.go`: save-game `Service` (public methods open one console session and pass it to unexported workers) - FTP-walk profiles + per-title saves, profile-package STFS parsing, `Account` blob RC4 decrypt, gamertag extraction (retail + devkit keys), `BackupAllProfiles` bulk pull. Backup folder layout `Saves/<gamertag> (<XUID>)/<gameName> - <titleID>/<files>`.

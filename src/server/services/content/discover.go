@@ -14,6 +14,7 @@ import (
 
 	"godsend/app"
 	"godsend/models"
+	"godsend/services"
 )
 
 // DiscoverDLC fetches available DLC for a TitleID from Minerva and IA,
@@ -101,6 +102,7 @@ func (s *Service) DiscoverTitleUpdates(titleID string) []models.ContentItem {
 	// (some games have TUs in the dlc/digital collections)
 	tus = append(tus, s.discoverFromMinerva("", titleID)...)
 	tus = append(tus, s.discoverFromIA("", titleID)...)
+	tus = append(tus, s.discoverTUsFromIA(titleID, services.LookupTitleName(titleID))...)
 
 	// Deduplicate
 	deduped := make([]models.ContentItem, 0)
@@ -209,22 +211,9 @@ func (s *Service) normalizeTUVersions(tus []models.ContentItem) {
 
 func extractTUVersion(name string) int {
 	lower := strings.ToLower(name)
-	// "Title Update v1", "TU 2", "(v3)", "v1.4", etc.
-	patterns := []string{
-		`\(v(\d+)\)`,
-		`\bv(\d+)\b`,
-		` \(v(\d+)\)`,
-		`tu\s+(\d+)`,
-		`title\s+update\s+(\d+)`,
-		`title\s+update\s+v(\d+)`,
-	}
+	// "Title Update v1", "TU 2", "(v3)" and similar, by a plain string scan.
 	best := math.MaxInt
 	bestVer := 0
-	for _, pat := range patterns {
-		// naive manual extraction without regex for speed
-		_ = pat
-	}
-	// Simple string scan for patterns that actually appear in filenames
 	if idx := strings.Index(lower, "title update v"); idx >= 0 {
 		start := idx + len("title update v")
 		numStr := ""
@@ -398,6 +387,54 @@ func (s *Service) discoverFromIA(gameName, titleID string) []models.ContentItem 
 				Installed:   false,
 			})
 		}
+	}
+	return items
+}
+
+// tuNameNormalizer reduces a title to lowercase words so "Call of Duty:
+// Modern Warfare 3" and "Call of Duty - Modern Warfare 3 (USA) (v2)" compare
+// equal: the part before the first " (" with punctuation dropped.
+var tuNameNonWord = regexp.MustCompile(`[^a-z0-9]+`)
+
+func tuNameKey(name string) string {
+	base := strings.ToLower(strings.SplitN(name, " (", 2)[0])
+	base = strings.ReplaceAll(base, "&", " and ")
+	return strings.TrimSpace(tuNameNonWord.ReplaceAllString(base, " "))
+}
+
+// discoverTUsFromIA lists title updates from the Internet Archive No-Intro
+// set (IA platform "tu"). Its file names carry no title ID, so it matches the
+// game's name, exactly after normalising, so Halo 3 does not pick up Halo 3:
+// ODST's updates. The archive install path reads each package's header, so
+// the folder it lands in comes from the file, not from this match.
+func (s *Service) discoverTUsFromIA(titleID, gameName string) []models.ContentItem {
+	want := tuNameKey(gameName)
+	if want == "" {
+		return nil
+	}
+	s.App.IAGameCacheMu.RLock()
+	names := append([]string(nil), s.App.IAGameCache["tu"]...)
+	s.App.IAGameCacheMu.RUnlock()
+
+	var items []models.ContentItem
+	for _, name := range names {
+		if tuNameKey(name) != want {
+			continue
+		}
+		s.App.GameEntryMapMu.RLock()
+		entry, ok := s.App.GameEntryMap[strings.ToLower(name)]
+		s.App.GameEntryMapMu.RUnlock()
+		if !ok {
+			continue
+		}
+		items = append(items, models.ContentItem{
+			TitleID:     strings.ToUpper(titleID),
+			ContentType: "000B0000",
+			DisplayName: name,
+			FileName:    entry.FileName,
+			Source:      "ia",
+			SourceURL:   app.IADownloadBase + entry.CollectionID + "/" + entry.FileName,
+		})
 	}
 	return items
 }

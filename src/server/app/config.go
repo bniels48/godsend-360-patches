@@ -127,6 +127,12 @@ var IACollections = map[string][]string{
 		// Game Collection [DLC]). Needs an Internet Archive sign-in.
 		"msx360gcdlc",
 	},
+	// Title updates (No-Intro set, "Game (Region) (vN).zip"). Login-gated:
+	// needs an Internet Archive sign-in. Used by title update discovery as a
+	// fallback to XboxUnity, matched by game name.
+	"tu": {
+		"microsoft_xbox360_title-updates",
+	},
 	"xblig": {
 		"XBOX_360_XBLIG_1", "XBOX_360_XBLIG_2",
 		"XBOX_360_XBLIG_3", "XBOX_360_XBLIG_4",
