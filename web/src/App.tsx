@@ -456,7 +456,7 @@ export default function App() {
       {page === 'library' && <XboxLibrary xboxIp={xboxIp} onOpenContent={game => { setLibrarySelection(game); setPage('content') }} onOpenSaves={game => { setLibrarySelection(game); setPage('saves') }} />}
       {page === 'ftp' && <FtpManager xboxIp={xboxIp} />}
       {page === 'content' && <ContentManager key={librarySelection?.contentId || 'manual'} xboxIp={xboxIp} drive={librarySelection?.sourceDrive || config?.default_drive || 'Hdd1:'} initialTitleId={librarySelection?.titleId} initialGameName={librarySelection?.name} />}
-      {page === 'saves' && <SaveManager key={librarySelection?.contentId || 'manual'} xboxIp={xboxIp} drive={librarySelection?.sourceDrive || config?.default_drive || 'auto'} initialTitleId={librarySelection?.titleId} />}
+      {page === 'saves' && <SaveManager key={librarySelection?.contentId || 'manual'} xboxIp={xboxIp} drive={librarySelection?.sourceDrive || config?.default_drive || 'auto'} initialTitleId={librarySelection?.titleId} initialGameName={librarySelection?.name} />}
       {page === 'iso' && <IsoTools xboxIp={xboxIp} serverConfig={config || { default_drive: 'Hdd1:' }} />}
       {page === 'logs' && <ServerLogs serverUrl={serverUrl} />}
 

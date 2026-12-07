@@ -7,6 +7,14 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [2.15.1] - 2026-12-07
+
+### Added
+- **Saves: game name search.** The Saves page has the same game-name field as
+  DLC and title updates: type part of a name, pick it from the console's
+  Aurora library, and the Title ID fills in and profiles load. Opening Saves
+  from the Xbox Library now carries the game name over too.
+
 ## [2.15.0] - 2026-12-07
 
 ### Added
