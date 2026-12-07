@@ -7,6 +7,15 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [2.16.4] - 2026-12-07
+
+### Removed
+- The web console's standalone release machinery (its GitHub workflows,
+  release-please config, Docker release image, packaging and binary scripts)
+  and its separate contributing guide. The console ships inside the server
+  now; its README and AGENTS describe the merged layout, and the "rebuild with
+  npm run integrate" message reads "update the server".
+
 ## [2.16.3] - 2026-12-07
 
 ### Fixed

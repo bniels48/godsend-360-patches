@@ -1,33 +1,35 @@
-# Repository Guidelines
+# Web console guidelines
 
-## Project Structure & Module Organization
+The React/Vite web console served by the GODsend backend at `/ui/`. Repository
+rules, versioning and the changelog live in the root [`AGENTS.md`](../AGENTS.md).
 
-The React/Vite application lives in `src/`. `App.tsx` composes the UI; feature modules such as `queue.tsx`, `management.tsx`, and `artwork.tsx` hold domain-specific screens and controls. Shared HTTP calls are in `src/api.ts`, translations in `src/i18n.tsx`, and global styling in `src/styles.css`.
+## Layout
 
-The `integration/` directory contains Go handlers and Go tests that the integration script copies into a GODsend 360 checkout. `scripts/` contains packaging and integration tooling. Aurora Lua scripts are in `aurora-scripts/`. Keep technical decisions in `docs/adrs/`; repository conventions belong directly in `docs/`.
+`src/App.tsx` composes the UI; feature modules (`queue.tsx`, `management.tsx`,
+`artwork.tsx`, `settings-tools.tsx`, `vpn-panel.tsx`) hold the screens. HTTP
+calls are in `src/api.ts`, translations in `src/i18n.tsx` (English and
+Brazilian Portuguese, both required), accent colours in `src/theme.ts`, and
+styling in `src/styles.css`, where accent tints derive from `--lime`.
 
-## Build, Test, and Development Commands
+The Go side of every `/webui/...` route lives in
+`src/server/interfaces/http/webui_*.go`. `aurora-scripts-archive-fallback/` at
+the repository root is the Aurora script the archive fallback installs.
 
-Use Node.js 20 or newer.
+## Commands
+
+Node.js 20 or newer.
 
 ```sh
-npm ci                                      # install locked dependencies
-GODSEND_DEV_BACKEND=http://host:8080 npm run dev  # run Vite at /ui/
-npm run build                               # type-check and build dist/
-npm run package                             # create the release integration kit
-npm run integrate -- /path/to/GODSend-360  # patch an upstream checkout
+npm ci                                            # install locked dependencies
+GODSEND_DEV_BACKEND=http://host:8080 npm run dev  # Vite dev server at /ui/
+npm run build                                     # type-check, then build into the server's embed folder
 ```
 
-After integrating into GODsend 360, run `go test ./interfaces/http` from its `src/server` directory to test the Go handlers. There is no standalone frontend test command currently; at minimum, run the build before opening a pull request.
+`npm run build` writes to `src/server/interfaces/http/webui/`, which the Go
+binary embeds, so build the UI before building the server.
+`scripts/godsend-deploy.sh` does both.
 
-## Coding Style & Naming Conventions
+## Style
 
-Follow the existing TypeScript style: two-space indentation, single quotes, no semicolons, and concise functional React components. Use `PascalCase` for components, `camelCase` for functions and variables, and descriptive kebab-case filenames for non-component assets. Extend the existing i18n structure for visible UI copy instead of hard-coding new strings. Keep Go integration changes isolated to `integration/` and preserve its existing package and test conventions.
-
-## Commit & Pull Request Guidelines
-
-Every commit must follow [Conventional Commits](docs/conventional-commits.md), for example `feat(queue): add retry action` or `fix(ftp): preserve nested paths`. Keep pull requests focused; explain the user-facing change, validation performed, and the GODsend 360 version or commit tested. Update relevant documentation when setup, compatibility, or release output changes.
-
-## Security & Configuration
-
-Set `GODSEND_DEV_BACKEND` explicitly for local development and do not commit private server addresses, Xbox credentials, logs, or copyrighted game content. The backend API has no built-in authentication: deployments must stay on a trusted network or use an authenticated reverse proxy.
+Two-space indentation, single quotes, no semicolons, small functional
+components. Put visible text in `i18n.tsx` rather than hard-coding it.
