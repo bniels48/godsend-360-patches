@@ -65,3 +65,7 @@ vendor/flaresolverr/*
 .release-run.log
 .release-*/
 scripts/__pycache__/
+
+# Web UI build output, embedded into the Go binary (see web/vite.config.ts)
+src/server/interfaces/http/webui/*
+!src/server/interfaces/http/webui/README.txt

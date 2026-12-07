@@ -112,7 +112,7 @@ func TestMCPCoversEveryRoute(t *testing.T) {
 			continue
 		}
 		path := strings.SplitN(line[i+len(`mux.HandleFunc("`):], `"`, 2)[0]
-		if !tooled[path] && !excluded[path] {
+		if !tooled[path] && !excluded[path] && !strings.HasPrefix(path, "/webui/") {
 			t.Errorf("route %s has no MCP tool; add one to mcpTools or exclude it", path)
 		}
 	}

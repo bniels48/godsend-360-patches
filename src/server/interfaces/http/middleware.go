@@ -42,6 +42,11 @@ func jsonSuccess(w stdhttp.ResponseWriter, data map[string]string) {
 // RecoverMiddleware wraps a handler with panic recovery.
 func RecoverMiddleware(a *app.App, next stdhttp.HandlerFunc) stdhttp.HandlerFunc {
 	return func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		webCORS(w, r)
+		if r.Method == stdhttp.MethodOptions {
+			w.WriteHeader(stdhttp.StatusNoContent)
+			return
+		}
 		defer func() {
 			if err := recover(); err != nil {
 				a.Logf("PANIC: %s %s: %v", r.Method, r.URL.Path, err)

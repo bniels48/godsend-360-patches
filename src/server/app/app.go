@@ -128,7 +128,9 @@ func NewApp() *App {
 
 // Logf prints a timestamped log line to stdout (feeds Electron terminal).
 func (a *App) Logf(format string, args ...interface{}) {
-	fmt.Printf("[%s] "+format+"\n", append([]interface{}{time.Now().Format("15:04:05")}, args...)...)
+	line := fmt.Sprintf("[%s] "+format, append([]interface{}{time.Now().Format("15:04:05")}, args...)...)
+	fmt.Println(line)
+	AppendWebUILog(line)
 }
 
 // LogStatus updates the job queue entry for a game (feeds Lua progress polling).
@@ -150,6 +152,7 @@ func (a *App) LogFTPComplete(gameName, titleID, xboxIP string) {
 		"xbox_ip":   xboxIP,
 	})
 	fmt.Printf("GODSEND_FTP_COMPLETE:%s\n", data)
+	NotifyWebUIFTPComplete(gameName, titleID, xboxIP)
 }
 
 // LookupInstallType returns the install type for a game: "god", "content", or "xex".
