@@ -64,7 +64,7 @@ The backend uses a **DDD-style package layout** with an `App` struct for depende
   - `pipeline/digital.go`: `ProcessContentInstallFromISO`, `ProcessGenericGame`, `ProcessDigital`, XEX/DLC transfer helpers.
   - `pipeline/minerva.go`: `ProcessMinervaGame`, `ProcessMinervaGenericGame`, `ProcessMinervaDigital`.
   - `pipeline/rom.go`: `ProcessROM`, `FindROMFiles`, `UpdateGameINI_ROM`.
-  - `pipeline/dlxb.go`: dlxbgame download pipeline (`ProcessDlxbGame`, edition selection, multi-disc download/install, link resolution, aria2c download) and the shared `processDownloadedArchive` helper used by both Minerva and dlxb.
+  - `pipeline/dlxb.go`: dlxbgame download pipeline (`ProcessDlxbGame`, edition selection, multi-disc download/install, link resolution, aria2c download) ; `pipeline/archive.go` holds the shared archive-to-install helpers (`processDownloadedArchive`, extraction with passwords, XEX folder transfer) used by both Minerva and dlxb.
   - `pipeline/ini.go`: `UpdateGameINI_Parts`, `UpdateGameINI_Raw`, `UpdateGameINI_XEX`, `Iso2GodResolveDisplayTitle`, `GodFolderName`.
   - `content/`: DLC / title update `Service` - `scan.go` (installed content), `activate.go` (one active TU, transfer hook), `discover.go` (Minerva, IA, XboxUnity), `queue.go` (download + `installPackage`), `markers.go`, `packages.go` (package headers).
   - `title_lookup.go`: `LookupTitleName` (XboxUnity → XboxDB → embedded iso2god-rs list).
@@ -73,7 +73,7 @@ The backend uses a **DDD-style package layout** with an `App` struct for depende
 
 #### `interfaces/http/` - HTTP delivery layer
   - `middleware.go`: `Deps` struct (holds `*app.App` + service references), `jsonError`, `jsonSuccess`, `RecoverMiddleware`.
-  - `handlers.go`: all main HTTP handlers as methods on `*Deps` (browse, cache, trigger, status, queue, register, debug, file serving, range parsing, `/disc-info`, etc.).
+  - `handlers.go` (data status/clear, config, debug), `handlers_catalog.go` (browse, cache status/refresh), `handlers_jobs.go` (register, trigger, status, queue, disc info), `handlers_files.go` (file serving and range parsing): the main HTTP handlers as methods on `*Deps`.
   - `handlers_rxea.go`: `/rxea/decode`, `/rxea/encode`, `/rxea/encode-multi` handlers.
   - `handlers_tools.go`: `/tools/probe-iso`, `/tools/iso2god`, `/tools/iso2xex` handlers.
   - `mcp.go`: MCP endpoint (`/mcp`, on by default, `GODSEND_MCP_ENABLED=0` disables, loopback-only). `mcpTools` maps one tool per route and replays calls in-process against the mux; `mcp_test.go` fails if a route is added without a tool (or an explicit exclusion). Add a tool whenever you add a route.

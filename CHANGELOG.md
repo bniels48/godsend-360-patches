@@ -7,6 +7,14 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [2.15.4] - 2026-12-07
+
+### Changed
+- Code cleanup with no behaviour change: `interfaces/http/handlers.go` split
+  into catalog, jobs and file-serving handlers; the archive-to-install helpers
+  shared by the Minerva and dlxbgame pipelines moved to
+  `services/pipeline/archive.go`.
+
 ## [2.15.3] - 2026-12-07
 
 ### Fixed
