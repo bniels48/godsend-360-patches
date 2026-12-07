@@ -277,6 +277,10 @@ func (d *Deps) handleWebUISettings(w stdhttp.ResponseWriter, r *stdhttp.Request)
 		jsonError(w, stdhttp.StatusBadRequest, "accent must be one of xbox, cyan, magenta, yellow, red, blue, violet, orange, or empty")
 		return
 	}
+	if patch.XboxTransport != nil {
+		v := strings.ToLower(strings.TrimSpace(*patch.XboxTransport))
+		patch.XboxTransport = &v
+	}
 	if patch.XboxTransport != nil && !validXboxTransport(*patch.XboxTransport) {
 		jsonError(w, stdhttp.StatusBadRequest, "xbox_transport must be auto, ftp, xbdm, or empty")
 		return
@@ -337,7 +341,7 @@ func (d *Deps) handleWebUISettings(w stdhttp.ResponseWriter, r *stdhttp.Request)
 	if patch.CFSolverURL != nil {
 		applyCFSolver(settings.CFSolverURL)
 	}
-	if patch.XboxTransport != nil {
+	if patch.XboxTransport != nil && d.App != nil {
 		d.App.SetXboxTransport(settings.XboxTransport)
 		d.App.Logf("WEBUI: console transport set to %s", xboxfs.NormalizeTransport(settings.XboxTransport))
 	}

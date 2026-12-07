@@ -49,6 +49,11 @@ func NormalizeTransport(s string) string {
 // left open on a PC) costs the full handshake timeout per attempt.
 const xbdmRetryAfter = 60 * time.Second
 
+// ftpRetryAfter is the same for FTP, which is down whenever Aurora is not
+// the running title. A refused connection is instant, so this is short: it
+// only spares a burst of reads one failed dial each.
+const ftpRetryAfter = 15 * time.Second
+
 // Config is how the Broker reads settings. Functions are called on every
 // Open so changes in the web UI apply without a restart.
 type Config struct {
@@ -80,6 +85,7 @@ type console struct {
 
 	mu        sync.Mutex
 	xbdmRetry time.Time // xbdm is skipped until then
+	ftpRetry  time.Time // FTP is skipped until then
 }
 
 // NewBroker builds a Broker. Missing hooks get the real dialers.
@@ -130,6 +136,22 @@ func (c *console) markXbdm(ok bool) {
 	}
 }
 
+func (c *console) ftpUsable() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return time.Now().After(c.ftpRetry)
+}
+
+func (c *console) markFTP(ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ok {
+		c.ftpRetry = time.Time{}
+	} else {
+		c.ftpRetry = time.Now().Add(ftpRetryAfter)
+	}
+}
+
 // ErrBusy is returned when no slot freed up within the allowed wait.
 var ErrBusy = errors.New("console busy")
 
@@ -138,89 +160,83 @@ var ErrBusy = errors.New("console busy")
 // not at all. Close the session to release the slot.
 //
 // Routing (transport "auto"):
-//   - Transfer: xbdm, waiting behind any other transfer; FTP if xbdm is down.
-//   - Read/Background: whichever of xbdm and FTP is free first, so reads keep
-//     flowing over FTP while an xbdm transfer runs; the other if the first
-//     cannot connect.
+//   - Transfer prefers xbdm, which works on any dash; FTP if xbdm is busy
+//     and FTP is free, or if xbdm cannot connect.
+//   - Read/Background prefer FTP while Aurora serves it, keeping xbdm free
+//     for transfers, and use xbdm when FTP is busy or down.
+//
+// Either way, when nothing is free right now Open waits for whichever slot
+// frees first. A protocol that fails to connect is skipped for a while
+// (xbdmRetryAfter, ftpRetryAfter) so a dead one does not slow every call.
 func (b *Broker) Open(ip string, p Purpose, wait time.Duration) (FS, error) {
 	c := b.console(ip)
 	transport := NormalizeTransport(b.cfg.Transport())
-	xbdmOK := transport != TransportFTP && (transport == TransportXbdm || c.xbdmUsable())
-	ftpOK := transport != TransportXbdm
+	pinned := transport != TransportAuto
+	xbdmOK := transport != TransportFTP && (pinned || c.xbdmUsable())
+	ftpOK := transport != TransportXbdm && (pinned || c.ftpUsable())
 	w := waitFor(p, wait)
 
+	first, second := "ftp", "xbdm"
+	if p == Transfer {
+		first, second = "xbdm", "ftp"
+	}
+	usable := map[string]bool{"xbdm": xbdmOK, "ftp": ftpOK}
+	slots := map[string]chan struct{}{"xbdm": c.xbdm, "ftp": c.ftp}
+
 	var errs []string
-	try := func(name string, slot chan struct{}) FS {
+	tried := map[string]bool{}
+	try := func(name string) FS {
+		tried[name] = true
 		fs, err := b.dial(name, ip)
 		if name == "xbdm" {
 			c.markXbdm(err == nil)
+		} else {
+			c.markFTP(err == nil)
 		}
 		if err == nil {
-			return &session{FS: fs, slot: slot}
+			return &session{FS: fs, slot: slots[name]}
 		}
-		release(slot)
+		release(slots[name])
 		errs = append(errs, fmt.Sprintf("%s: %v", name, err))
 		return nil
 	}
-	busy := func(what string) error { return fmt.Errorf("%w: %s on %s", ErrBusy, what, ip) }
 
-	switch {
-	case p == Transfer && xbdmOK:
-		if acquire(c.xbdm, w) {
-			if fs := try("xbdm", c.xbdm); fs != nil {
-				return fs, nil
-			}
-		} else if !ftpOK {
-			return nil, busy("xbdm")
-		}
-		if ftpOK {
-			if !acquire(c.ftp, w) {
-				return nil, busy("ftp")
-			}
-			if fs := try("ftp", c.ftp); fs != nil {
+	// Free right now, in order of preference.
+	for _, name := range []string{first, second} {
+		if usable[name] && tryAcquire(slots[name]) {
+			if fs := try(name); fs != nil {
 				return fs, nil
 			}
 		}
-
-	case xbdmOK && ftpOK:
-		name, slot, ok := acquireEither(c.xbdm, c.ftp, w)
+	}
+	// Otherwise wait for whatever is left untried.
+	for {
+		var candidates []string
+		for _, name := range []string{first, second} {
+			if usable[name] && !tried[name] {
+				candidates = append(candidates, name)
+			}
+		}
+		if len(candidates) == 0 {
+			break
+		}
+		var name string
+		var ok bool
+		if len(candidates) == 2 {
+			name, _, ok = acquireEither(slots[candidates[0]], slots[candidates[1]], candidates[0], candidates[1], w)
+		} else {
+			name, ok = candidates[0], acquire(slots[candidates[0]], w)
+		}
 		if !ok {
-			return nil, busy("xbdm and ftp")
+			return nil, fmt.Errorf("%w: no free session on %s", ErrBusy, ip)
 		}
-		if fs := try(name, slot); fs != nil {
-			return fs, nil
-		}
-		other, otherSlot := "ftp", c.ftp
-		if name == "ftp" {
-			other, otherSlot = "xbdm", c.xbdm
-		}
-		if other == "ftp" || c.xbdmUsable() {
-			if acquire(otherSlot, w) {
-				if fs := try(other, otherSlot); fs != nil {
-					return fs, nil
-				}
-			}
-		}
-
-	case xbdmOK:
-		if !acquire(c.xbdm, w) {
-			return nil, busy("xbdm")
-		}
-		if fs := try("xbdm", c.xbdm); fs != nil {
-			return fs, nil
-		}
-
-	case ftpOK:
-		if !acquire(c.ftp, w) {
-			return nil, busy("ftp")
-		}
-		if fs := try("ftp", c.ftp); fs != nil {
+		if fs := try(name); fs != nil {
 			return fs, nil
 		}
 	}
 
 	if len(errs) == 0 {
-		return nil, fmt.Errorf("cannot reach %s: xbdm skipped after a recent failure and FTP is disabled (transport=%s)", ip, transport)
+		return nil, fmt.Errorf("cannot reach %s: every transport failed recently, retrying shortly (transport=%s)", ip, transport)
 	}
 	return nil, fmt.Errorf("cannot reach %s: %s", ip, strings.Join(errs, "; "))
 }
@@ -286,12 +302,14 @@ func acquire(slot chan struct{}, wait time.Duration) bool {
 	}
 }
 
-func acquireEither(xbdmSlot, ftpSlot chan struct{}, wait time.Duration) (string, chan struct{}, bool) {
-	if tryAcquire(xbdmSlot) {
-		return "xbdm", xbdmSlot, true
+// acquireEither takes whichever of two slots frees first (a, then b, if
+// both are free). wait: 0 forever, <0 not at all.
+func acquireEither(a, b chan struct{}, aName, bName string, wait time.Duration) (string, chan struct{}, bool) {
+	if tryAcquire(a) {
+		return aName, a, true
 	}
-	if tryAcquire(ftpSlot) {
-		return "ftp", ftpSlot, true
+	if tryAcquire(b) {
+		return bName, b, true
 	}
 	if wait < 0 {
 		return "", nil, false
@@ -303,10 +321,10 @@ func acquireEither(xbdmSlot, ftpSlot chan struct{}, wait time.Duration) (string,
 		timeout = t.C
 	}
 	select {
-	case xbdmSlot <- struct{}{}:
-		return "xbdm", xbdmSlot, true
-	case ftpSlot <- struct{}{}:
-		return "ftp", ftpSlot, true
+	case a <- struct{}{}:
+		return aName, a, true
+	case b <- struct{}{}:
+		return bName, b, true
 	case <-timeout:
 		return "", nil, false
 	}
@@ -325,6 +343,9 @@ type session struct {
 	slot chan struct{}
 	once sync.Once
 }
+
+// Unwrap returns the backend session, for optional capabilities.
+func (s *session) Unwrap() FS { return s.FS }
 
 func (s *session) Close() error {
 	var err error

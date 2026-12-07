@@ -66,7 +66,23 @@ func notExist(p string, err error) error {
 	if errors.Is(err, xbdm.ErrNotFound) {
 		return fmt.Errorf("%s: %w", p, ErrNotExist)
 	}
+	if errors.Is(err, xbdm.ErrAccessDenied) {
+		return fmt.Errorf("%s: %w", p, err)
+	}
 	return err
+}
+
+// resolve414 turns getfile/dirlist's ambiguous "access denied" into
+// not-exist when the path really is missing (getfileattributes says 402),
+// and leaves it as access denied (a file the title holds open) otherwise.
+func (f *xbdmFS) resolve414(p, x string, err error) error {
+	if !errors.Is(err, xbdm.ErrAccessDenied) || f.c == nil {
+		return notExist(p, err)
+	}
+	if _, serr := f.c.Size(x); errors.Is(serr, xbdm.ErrNotFound) {
+		return fmt.Errorf("%s: %w", p, ErrNotExist)
+	}
+	return fmt.Errorf("%s: %w", p, err)
 }
 
 func (f *xbdmFS) Drives() ([]string, error) {
@@ -107,7 +123,7 @@ func (f *xbdmFS) List(dir string) ([]Entry, error) {
 	}
 	list, err := c.List(x)
 	if err != nil {
-		return nil, notExist(dir, err)
+		return nil, f.resolve414(dir, x, err)
 	}
 	out := make([]Entry, 0, len(list))
 	for _, e := range list {
@@ -160,7 +176,7 @@ func (f *xbdmFS) Open(p string) (io.ReadCloser, error) {
 	}
 	r, n, err := c.Get(x)
 	if err != nil {
-		return nil, notExist(p, err)
+		return nil, f.resolve414(p, x, err)
 	}
 	return &download{f: f, r: r, left: n}, nil
 }
@@ -173,7 +189,7 @@ func (f *xbdmFS) ReadHead(p string, n int) ([]byte, error) {
 	defer r.Close()
 	buf := make([]byte, n)
 	got, err := io.ReadFull(r, buf)
-	if err != nil && err != io.ErrUnexpectedEOF {
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
 		return nil, err
 	}
 	return buf[:got], nil

@@ -1,9 +1,11 @@
 package xboxfs
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/textproto"
 	"time"
 
 	goftp "github.com/jlaffaye/ftp"
@@ -53,6 +55,31 @@ type ftpFS struct {
 	c *goftp.ServerConn
 }
 
+// ftpErr marks a 550 reply as not-exist. Anything else (a dead control
+// connection, a timeout) stays a plain error, so callers do not mistake a
+// broken session for a missing file.
+func ftpErr(op, p string, err error) error {
+	var te *textproto.Error
+	if errors.As(err, &te) && te.Code == 550 {
+		return fmt.Errorf("%s %s: %w (%v)", op, p, ErrNotExist, err)
+	}
+	return fmt.Errorf("%s %s: %v", op, p, err)
+}
+
+// Chdir changes the working directory and returns the server's spelling of
+// it. Callers emulating an FTP session (the batch API) use it to avoid
+// listing every ancestor.
+func (f *ftpFS) Chdir(p string) (string, error) {
+	if err := f.c.ChangeDir(Clean(p)); err != nil {
+		return "", ftpErr("CWD", p, err)
+	}
+	dir, err := f.c.CurrentDir()
+	if err != nil {
+		return Clean(p), nil
+	}
+	return Clean(dir), nil
+}
+
 // DialFTP opens and logs into Aurora's FTP server.
 func DialFTP(ip, user, pass string) (FS, error) {
 	c, err := goftp.Dial(net.JoinHostPort(ip, fmt.Sprint(FTPPort)),
@@ -92,7 +119,7 @@ func (f *ftpFS) Drives() ([]string, error) {
 func (f *ftpFS) List(dir string) ([]Entry, error) {
 	dir = Clean(dir)
 	if err := f.c.ChangeDir(dir); err != nil {
-		return nil, fmt.Errorf("CWD %s: %w (%v)", dir, ErrNotExist, err)
+		return nil, ftpErr("CWD", dir, err)
 	}
 	return f.listRaw("")
 }
@@ -137,7 +164,7 @@ func (f *ftpFS) listRaw(arg string) ([]Entry, error) {
 func (f *ftpFS) Size(p string) (int64, error) {
 	n, err := f.c.FileSize(Clean(p))
 	if err != nil {
-		return 0, fmt.Errorf("%s: %w (%v)", p, ErrNotExist, err)
+		return 0, ftpErr("SIZE", p, err)
 	}
 	return n, nil
 }
@@ -171,7 +198,7 @@ func (f *ftpFS) ReadHead(p string, n int) ([]byte, error) {
 	defer r.Close()
 	buf := make([]byte, n)
 	got, err := io.ReadFull(r, buf)
-	if err != nil && err != io.ErrUnexpectedEOF {
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
 		return nil, err
 	}
 	return buf[:got], nil
@@ -212,7 +239,7 @@ func (f *ftpFS) Remove(p string) error {
 		return f.c.Delete(Clean(p))
 	}
 	if err := f.c.Delete(leaf); err != nil {
-		return fmt.Errorf("DELE %s: %v", p, err)
+		return ftpErr("DELE", p, err)
 	}
 	return nil
 }

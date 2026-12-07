@@ -62,12 +62,30 @@ func TestTransferUsesXbdmAndReadsFlowOverFTP(t *testing.T) {
 	r.Close()
 	xfer.Close()
 
-	// Idle console: reads take whichever is free (xbdm is tried first).
+	// Idle console: reads prefer FTP so xbdm stays free for installs.
 	r = open(t, b, xboxfs.Read)
-	if r.Backend() != "xbdm" {
+	if r.Backend() != "ftp" {
 		t.Fatalf("idle read went over %s", r.Backend())
 	}
+	// ...and a transfer started meanwhile still gets xbdm.
+	x := open(t, b, xboxfs.Transfer)
+	if x.Backend() != "xbdm" {
+		t.Fatalf("transfer during a read went over %s", x.Backend())
+	}
+	x.Close()
 	r.Close()
+}
+
+func TestTransferUsesIdleFTPWhenXbdmIsBusy(t *testing.T) {
+	d := &dialer{mem: xboxfstest.New("Hdd1")}
+	b := d.broker(xboxfs.TransportAuto)
+	first := open(t, b, xboxfs.Transfer)
+	second := open(t, b, xboxfs.Transfer)
+	defer first.Close()
+	defer second.Close()
+	if first.Backend() != "xbdm" || second.Backend() != "ftp" {
+		t.Fatalf("got %s and %s, want xbdm then ftp", first.Backend(), second.Backend())
+	}
 }
 
 func TestBackgroundSkipsWhenBothBusy(t *testing.T) {
@@ -101,8 +119,17 @@ func TestXbdmDownFallsBackAndIsSkippedAfterwards(t *testing.T) {
 func TestAuroraClosedReadsUseXbdm(t *testing.T) {
 	d := &dialer{mem: xboxfstest.New("Hdd1"), ftpDown: true}
 	b := d.broker(xboxfs.TransportAuto)
-	// Hold xbdm so the read is routed to FTP first, then let it go: the read
-	// must end up on xbdm once FTP refuses.
+	r := open(t, b, xboxfs.Read)
+	if r.Backend() != "xbdm" {
+		t.Fatalf("read with Aurora closed went over %s", r.Backend())
+	}
+	r.Close()
+	// FTP's failure is remembered: the next read does not dial it again.
+	open(t, b, xboxfs.Read).Close()
+	if d.ftpDials != 1 {
+		t.Fatalf("ftp dialled %d times, want 1", d.ftpDials)
+	}
+	// While xbdm is held, a read waits for it rather than failing.
 	x := open(t, b, xboxfs.Transfer)
 	done := make(chan xboxfs.FS)
 	go func() {

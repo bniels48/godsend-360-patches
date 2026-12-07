@@ -25,12 +25,21 @@ const (
 	// WriteDeadline bounds one socket write so a console that stops reading
 	// cannot park a transfer forever.
 	WriteDeadline = 60 * time.Second
+	// SendReplyTimeout bounds the wait for sendfile's final reply, which
+	// comes after the console has flushed and closed the file; slow USB
+	// flash can take a while for a large one.
+	SendReplyTimeout = 5 * time.Minute
 	// MaxFileSize is the largest file sendfile can describe (32-bit length).
 	MaxFileSize = int64(1<<32 - 1)
 )
 
 // ErrNotFound is returned for a path that does not exist.
 var ErrNotFound = errors.New("xbdm: file not found")
+
+// ErrAccessDenied is xbdm's 414. getfile and dirlist also answer it for a
+// missing path, so callers that need to tell the two apart ask Size, which
+// answers 402 for a missing path.
+var ErrAccessDenied = errors.New("xbdm: access denied")
 
 // Reply codes this client acts on.
 const (
@@ -46,6 +55,7 @@ const (
 
 // Client is one xbdm session.
 type Client struct {
+	raw  net.Conn // for writes that must not get WriteDeadline (Close)
 	conn net.Conn
 	r    *bufio.Reader
 }
@@ -69,7 +79,7 @@ func Dial(ip string, port int) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{conn: deadlineConn{nc}, r: bufio.NewReader(nc)}
+	c := &Client{raw: nc, conn: deadlineConn{nc}, r: bufio.NewReader(nc)}
 	nc.SetReadDeadline(time.Now().Add(HandshakeTimeout))
 	line, err := c.readLine()
 	if err != nil {
@@ -88,8 +98,8 @@ func (c *Client) Close() {
 	if c == nil || c.conn == nil {
 		return
 	}
-	c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-	io.WriteString(c.conn, "bye\r\n")
+	c.raw.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	io.WriteString(c.raw, "bye\r\n")
 	c.conn.Close()
 	c.conn = nil
 }
@@ -104,14 +114,18 @@ func (c *Client) Abort() {
 
 func (c *Client) readLine() (string, error) {
 	l, err := c.r.ReadString('\n')
-	if err != nil && l == "" {
+	if err != nil {
 		return "", err
 	}
 	return strings.TrimRight(l, "\r\n"), nil
 }
 
 func (c *Client) reply() (int, string, error) {
-	c.conn.SetReadDeadline(time.Now().Add(ReplyTimeout))
+	return c.replyWithin(ReplyTimeout)
+}
+
+func (c *Client) replyWithin(d time.Duration) (int, string, error) {
+	c.conn.SetReadDeadline(time.Now().Add(d))
 	line, err := c.readLine()
 	if err != nil {
 		return 0, "", err
@@ -192,8 +206,11 @@ func (c *Client) Size(path string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if code == codeNotFound || code == codeAccessDenied {
+	if code == codeNotFound {
 		return 0, ErrNotFound
+	}
+	if code == codeAccessDenied {
+		return 0, ErrAccessDenied
 	}
 	if code != codeMultiline {
 		return 0, fmt.Errorf("xbdm getfileattributes: %s", body)
@@ -258,8 +275,11 @@ func (c *Client) List(dir string) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	if code == codeNotFound || code == codeAccessDenied {
+	if code == codeNotFound {
 		return nil, ErrNotFound
+	}
+	if code == codeAccessDenied {
+		return nil, ErrAccessDenied
 	}
 	if code != codeMultiline {
 		return nil, fmt.Errorf("xbdm dirlist %s: %s", dir, body)
@@ -305,8 +325,11 @@ func (c *Client) Get(path string) (io.Reader, int64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	if code == codeNotFound || code == codeAccessDenied {
+	if code == codeNotFound {
 		return nil, 0, ErrNotFound
+	}
+	if code == codeAccessDenied {
+		return nil, 0, ErrAccessDenied
 	}
 	if code != codeBinary {
 		return nil, 0, fmt.Errorf("xbdm getfile %s: %s", path, body)
@@ -377,8 +400,11 @@ func (c *Client) Delete(path string) error {
 	if err != nil {
 		return err
 	}
-	if code == codeNotFound || code == codeAccessDenied {
+	if code == codeNotFound {
 		return ErrNotFound
+	}
+	if code == codeAccessDenied {
+		return ErrAccessDenied
 	}
 	if code != codeOK {
 		return fmt.Errorf("xbdm delete %s: %s", path, body)
@@ -415,7 +441,7 @@ func (c *Client) Send(path string, r io.Reader, size int64) error {
 	if err != nil {
 		return fmt.Errorf("xbdm sendfile after %d/%d bytes: %v", n, size, err)
 	}
-	code, body, err = c.reply()
+	code, body, err = c.replyWithin(SendReplyTimeout)
 	if err != nil {
 		return err
 	}

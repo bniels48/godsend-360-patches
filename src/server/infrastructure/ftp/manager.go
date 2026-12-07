@@ -386,10 +386,31 @@ func (b *batchCwd) resolve(p string) string {
 	return xboxfs.Join(b.cwd, p)
 }
 
+// chdirer is implemented by backends with a real working directory (FTP).
+type chdirer interface {
+	Chdir(p string) (string, error)
+}
+
 func (b *batchCwd) cd(p string) error {
 	target := b.resolve(p)
-	cur := "/"
-	for _, seg := range strings.Split(strings.Trim(target, "/"), "/") {
+	if c, ok := b.fs.(interface{ Unwrap() xboxfs.FS }); ok {
+		if ch, ok := c.Unwrap().(chdirer); ok {
+			dir, err := ch.Chdir(target)
+			if err != nil {
+				return err
+			}
+			b.cwd = dir
+			return nil
+		}
+	}
+	// Emulate: resolve only the segments below the current directory, which
+	// is already in the console's spelling, so a chain of single-segment cds
+	// costs one listing each.
+	cur, rest := "/", strings.Trim(target, "/")
+	if base := strings.TrimSuffix(b.cwd, "/") + "/"; b.cwd != "/" && strings.HasPrefix(strings.ToLower(target+"/"), strings.ToLower(base)) {
+		cur, rest = b.cwd, strings.Trim(target[len(base)-1:], "/")
+	}
+	for _, seg := range strings.Split(rest, "/") {
 		if seg == "" {
 			continue
 		}
@@ -882,9 +903,7 @@ func downloadFile(fs xboxfs.FS, remotePath, localPath string, p *progress) error
 
 // uploadTree uploads a local directory tree into remoteDir.
 func uploadTree(fs xboxfs.FS, localDir, remoteDir string, p *progress) error {
-	if err := xboxfs.MkdirAll(fs, remoteDir); err != nil {
-		return err
-	}
+	_ = xboxfs.MkdirAll(fs, remoteDir)
 	if p != nil && p.total == 0 {
 		_, p.total = localTreeSize(localDir)
 	}
@@ -898,7 +917,11 @@ func uploadTree(fs xboxfs.FS, localDir, remoteDir string, p *progress) error {
 		}
 		remote := remoteDir + "/" + filepath.ToSlash(rel)
 		if info.IsDir() {
-			return fs.Mkdir(remote)
+			// Best effort, as before: Aurora sometimes refuses MKD for a
+			// folder it then accepts files in. A truly missing folder
+			// surfaces as the upload error that follows.
+			_ = fs.Mkdir(remote)
+			return nil
 		}
 		return uploadFile(fs, path, remote, p)
 	})
