@@ -16,6 +16,11 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   console projects and their authors.
 - `scripts/refresh-release-links.sh` no longer patches the readme.
 
+### Removed
+- The original project's screenshots and screen recording (`docs/site/screens/`,
+  `docs/site/assets/`), the website sections that showed them, and the Playwright
+  specs that generated them. This project has no screenshots of its own yet.
+
 ---
 
 ## [2.16.4] - 2026-12-07

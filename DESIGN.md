@@ -122,10 +122,8 @@ and 1000 x 760 for the compact one.
 Before shipping a UI change:
 
 1. `npx vite build` (production bundle).
-2. `npx playwright test tests/mock-screenshots.spec.ts` to recapture the site
-   screenshots and prove the fixture still renders covers.
-3. Check keyboard order, focus rings and the reduced-motion pass.
-4. Keep copy short and specific. No dashes used as punctuation, no promises the
+2. Check keyboard order, focus rings and the reduced-motion pass.
+3. Keep copy short and specific. No dashes used as punctuation, no promises the
    code does not keep.
 
 ## Review passes
