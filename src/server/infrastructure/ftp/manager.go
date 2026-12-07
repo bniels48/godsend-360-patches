@@ -543,6 +543,7 @@ func (m *Manager) openTransfer(ip string, j *ManagerJob) (xboxfs.FS, bool) {
 		j.fail(err)
 		return nil, false
 	}
+	m.App.Logf("XBOX JOB %d (%s): over %s", j.ID, j.Name, fs.Backend())
 	return fs, true
 }
 

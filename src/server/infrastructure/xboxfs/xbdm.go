@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 
 	"godsend/infrastructure/xbdm"
@@ -94,9 +95,16 @@ func (f *xbdmFS) Drives() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]string, len(names))
-	for i, n := range names {
-		out[i] = xbdm.FTPDriveName(n)
+	// xbdm can list one drive under two names (HDD and Hdd1, say); report
+	// each Aurora name once.
+	var out []string
+	seen := map[string]bool{}
+	for _, n := range names {
+		name := xbdm.FTPDriveName(n)
+		if !seen[strings.ToLower(name)] {
+			seen[strings.ToLower(name)] = true
+			out = append(out, name)
+		}
 	}
 	return out, nil
 }
