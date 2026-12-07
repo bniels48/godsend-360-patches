@@ -311,51 +311,28 @@ func distinctTitleIDs(contentFiles []digitalContentFile) []string {
 }
 
 // transferDigitalContentFilesFTP uploads every discovered content package
-// over one connection to its own
+// over one session to its own
 // /<drive>/Content/0000000000000000/<titleID>/<typeDir> folder, derived
 // per-file from that file's own header since a bundle can mix content types.
 // Progress is aggregated across all files.
 func (s *Service) transferDigitalContentFilesFTP(contentFiles []digitalContentFile, xboxConn *models.XboxConnection, gameName string) error {
 	drive := strings.TrimSuffix(xboxConn.Drive, ":")
-	fc, err := s.FTP.ConnectWithRetry(xboxConn.IP)
-	if err != nil {
-		return fmt.Errorf("FTP: %w", err)
-	}
-	defer s.FTP.QuitConn(fc)
-
-	// Create every destination folder up front, while fc is known good.
-	// UploadWithRetry transparently reconnects on a mid-loop failure, and a
-	// MkdirAll issued after that point would silently no-op against the dead
-	// connection - MakeDir errors are intentionally ignored (folder may
-	// already exist), so a missing folder would only surface later as a
-	// confusing STOR failure.
-	made := map[string]bool{}
-	var totalSize int64
-	for _, cf := range contentFiles {
-		base := fmt.Sprintf("/%s/Content/0000000000000000/%s/%s", drive, cf.titleID, cf.typeDir)
-		if !made[base] {
-			ftp.MkdirAll(fc, base)
-			made[base] = true
-		}
-		totalSize += cf.size
-	}
-
 	seenRemote := map[string]bool{}
-	var xfer int64
-	xferStart := time.Now()
+	var uploads []ftp.Upload
 	for i, cf := range contentFiles {
 		base := fmt.Sprintf("/%s/Content/0000000000000000/%s/%s", drive, cf.titleID, cf.typeDir)
 		remote := base + "/" + filepath.Base(cf.path)
 		if seenRemote[remote] {
-			s.App.Logf("Digital FTP: skipping %s - remote path %s already used by another package in this archive", cf.path, remote)
+			s.App.Logf("Digital: skipping %s - remote path %s already used by another package in this archive", cf.path, remote)
 			continue
 		}
 		seenRemote[remote] = true
-		s.App.Logf("Digital FTP [%d/%d]: TitleID=%s Type=%s %s (%.1f MB)",
+		s.App.Logf("Digital [%d/%d]: TitleID=%s Type=%s %s (%.1f MB)",
 			i+1, len(contentFiles), cf.titleID, cf.typeDir, filepath.Base(cf.path), float64(cf.size)/1048576)
-		if err := s.FTP.UploadWithRetry(fc, xboxConn.IP, cf.path, remote, gameName, &xfer, totalSize, i+1, len(contentFiles), xferStart); err != nil {
-			return err
-		}
+		uploads = append(uploads, ftp.Upload{Local: cf.path, Remote: remote})
+	}
+	if err := s.FTP.UploadFiles(xboxConn.IP, uploads, gameName); err != nil {
+		return fmt.Errorf("transfer: %w", err)
 	}
 	return nil
 }

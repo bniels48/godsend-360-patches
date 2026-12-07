@@ -38,7 +38,7 @@ func main() {
 
 	// ── Infrastructure services ─────────────────────────────────────
 	dlSvc := &download.Service{App: a}
-	ftpSvc := &ftp.Service{App: a}
+	ftpSvc := ftp.NewService(a)
 	ftpMgr := ftp.NewManager(a, ftpSvc)
 	// Lets a retried content install finish the job properly (activating a
 	// new title update) without the FTP layer importing the content service.

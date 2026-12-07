@@ -1,8 +1,9 @@
-// manager.go - FTP Manager: centralised FTP operations for Electron-side tools.
+// manager.go - console file manager: browse, batch and tracked jobs.
 //
-// Provides both synchronous utility operations (list, mkdir, delete, rename, ping,
-// drives, batch) and asynchronous trackable jobs (upload, copy, move-game,
-// upload-scripts) with progress reporting via ManagerJob.
+// Synchronous operations (list, mkdir, delete, rename, ping, drives, batch)
+// and asynchronous tracked jobs (upload, copy, move-game, upload-scripts)
+// with progress reporting via ManagerJob. Every operation goes through the
+// session broker, so it works over xbdm or Aurora FTP alike.
 package ftp
 
 import (
@@ -18,23 +19,23 @@ import (
 	"time"
 
 	"godsend/app"
-
-	goftp "github.com/jlaffaye/ftp"
+	"godsend/infrastructure/xbdm"
+	"godsend/infrastructure/xboxfs"
 )
 
-// ── Manager tracks async FTP jobs ─────────────────────────────────────
+// ── Manager tracks async jobs ─────────────────────────────────────────
 
-// Manager provides FTP Manager operations (synchronous + async/tracked).
+// Manager provides console file-manager operations (synchronous + tracked).
 type Manager struct {
 	App    *app.App
-	FTP    *Service // underlying game-transfer FTP service (reuse connect helpers)
+	FTP    *Service // transfer service; owns the session broker
 	nextID int64
 
 	mu   sync.RWMutex
 	jobs map[int64]*ManagerJob
 }
 
-// ManagerJobState is the state of an async FTP job.
+// ManagerJobState is the state of an async job.
 type ManagerJobState string
 
 const (
@@ -44,8 +45,12 @@ const (
 	JobError      ManagerJobState = "Error"
 )
 
-// ManagerJob represents an async FTP job tracked by the Manager.
+// ManagerJob represents an async job tracked by the Manager. ID, Name,
+// RemotePath and CreatedAt never change; the rest is written by the job's
+// goroutine under mu and read through snapshots.
 type ManagerJob struct {
+	mu sync.Mutex
+
 	ID         int64           `json:"id"`
 	Name       string          `json:"name"`
 	RemotePath string          `json:"remotePath"`
@@ -57,11 +62,45 @@ type ManagerJob struct {
 	CreatedAt  time.Time       `json:"createdAt"`
 }
 
+// set applies a change to the job's mutable fields.
+func (j *ManagerJob) set(fn func(j *ManagerJob)) {
+	j.mu.Lock()
+	fn(j)
+	j.mu.Unlock()
+}
+
+// Snapshot returns a consistent copy, safe to encode while the job runs.
+func (j *ManagerJob) Snapshot() *ManagerJob {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return &ManagerJob{
+		ID: j.ID, Name: j.Name, RemotePath: j.RemotePath, State: j.State,
+		Progress: j.Progress, Detail: j.Detail, Speed: j.Speed, Error: j.Error,
+		CreatedAt: j.CreatedAt,
+	}
+}
+
+func (j *ManagerJob) fail(err error) {
+	j.set(func(j *ManagerJob) {
+		j.State = JobError
+		j.Error = err.Error()
+	})
+}
+
+func (j *ManagerJob) done() {
+	j.set(func(j *ManagerJob) {
+		j.State = JobReady
+		j.Progress = 100
+		j.Detail = "Done"
+		j.Speed = ""
+	})
+}
+
 // NewManager creates a Manager.
-func NewManager(a *app.App, ftpSvc *Service) *Manager {
+func NewManager(a *app.App, svc *Service) *Manager {
 	return &Manager{
 		App:  a,
-		FTP:  ftpSvc,
+		FTP:  svc,
 		jobs: make(map[int64]*ManagerJob),
 	}
 }
@@ -70,19 +109,27 @@ func (m *Manager) nextJobID() int64 {
 	return atomic.AddInt64(&m.nextID, 1)
 }
 
-func (m *Manager) storeJob(j *ManagerJob) {
+func (m *Manager) newJob(name, remotePath string) *ManagerJob {
+	j := &ManagerJob{
+		ID:         m.nextJobID(),
+		Name:       name,
+		RemotePath: remotePath,
+		State:      JobQueued,
+		CreatedAt:  time.Now(),
+	}
 	m.mu.Lock()
 	m.jobs[j.ID] = j
 	m.mu.Unlock()
+	return j
 }
 
-// ListJobs returns all tracked async jobs.
+// ListJobs returns snapshots of all tracked async jobs.
 func (m *Manager) ListJobs() []*ManagerJob {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]*ManagerJob, 0, len(m.jobs))
 	for _, j := range m.jobs {
-		out = append(out, j)
+		out = append(out, j.Snapshot())
 	}
 	sort.Slice(out, func(i, k int) bool { return out[i].ID < out[k].ID })
 	return out
@@ -99,264 +146,135 @@ func (m *Manager) RemoveJob(id int64) bool {
 	return false
 }
 
-// ── FTP connection helper (short-lived for utility ops) ───────────────
+// ── Sessions ──────────────────────────────────────────────────────────
 
-func (m *Manager) connect(ip string) (*goftp.ServerConn, error) {
-	return m.FTP.ConnectToXboxFTP(ip)
+func (m *Manager) open(ip string) (xboxfs.FS, error) {
+	return m.FTP.Broker.Open(ip, xboxfs.Read, 0)
+}
+
+// with runs fn on a short-lived read session.
+func (m *Manager) with(ip string, fn func(fs xboxfs.FS) error) error {
+	fs, err := m.open(ip)
+	if err != nil {
+		return err
+	}
+	defer fs.Close()
+	return fn(fs)
 }
 
 // ── Synchronous utility operations ────────────────────────────────────
 
-// DirEntry describes one entry in an FTP directory listing.
+// DirEntry describes one entry in a directory listing.
 type DirEntry struct {
 	Name string `json:"name"`
 	Type string `json:"type"` // "dir" or "file"
 	Size int64  `json:"size"`
 }
 
-// List returns the contents of a remote directory.
-func (m *Manager) List(ip, remotePath string) ([]DirEntry, error) {
-	c, err := m.connect(ip)
-	if err != nil {
-		return nil, err
-	}
-	defer m.FTP.QuitConn(c)
-
-	if remotePath != "" {
-		if err := c.ChangeDir(remotePath); err != nil {
-			return nil, fmt.Errorf("CWD %s: %v", remotePath, err)
-		}
-	}
-	entries, err := c.List("")
-	if err != nil {
-		return nil, fmt.Errorf("LIST %s: %v", remotePath, err)
-	}
+func dirEntries(entries []xboxfs.Entry) []DirEntry {
 	out := make([]DirEntry, 0, len(entries))
 	for _, e := range entries {
 		t := "file"
-		if e.Type == goftp.EntryTypeFolder {
+		if e.Dir {
 			t = "dir"
 		}
-		out = append(out, DirEntry{Name: e.Name, Type: t, Size: int64(e.Size)})
+		out = append(out, DirEntry{Name: e.Name, Type: t, Size: e.Size})
 	}
-	return out, nil
+	return out
 }
 
-// Ping tests FTP connectivity to an Xbox.
+// List returns the contents of a remote directory.
+func (m *Manager) List(ip, remotePath string) ([]DirEntry, error) {
+	var out []DirEntry
+	err := m.with(ip, func(fs xboxfs.FS) error {
+		if remotePath == "" {
+			remotePath = "/"
+		}
+		entries, err := fs.List(remotePath)
+		out = dirEntries(entries)
+		return err
+	})
+	return out, err
+}
+
+// Ping tests connectivity to an Xbox.
 func (m *Manager) Ping(ip string) error {
-	c, err := m.connect(ip)
-	if err != nil {
-		return err
-	}
-	m.FTP.QuitConn(c)
-	return nil
+	return m.with(ip, func(xboxfs.FS) error { return nil })
 }
 
-// Mkdir creates a directory (including parents) on the Xbox via FTP.
+// Mkdir creates a directory (including parents) on the Xbox.
 func (m *Manager) Mkdir(ip, remotePath string) error {
-	c, err := m.connect(ip)
-	if err != nil {
-		return err
-	}
-	defer m.FTP.QuitConn(c)
-	MkdirAll(c, remotePath)
-	return nil
+	return m.with(ip, func(fs xboxfs.FS) error { return xboxfs.MkdirAll(fs, remotePath) })
 }
 
-// Delete removes a remote file or directory (tries file first, then dir).
-//
-// Aurora's FTP server replies "550 No such directory" to absolute-path
-// DELE / RMD, so we CWD to the parent first and delete the leaf relatively
-// - same workaround the LIST / RETR paths in ScanInstalledContent use.
+// Delete removes a remote file or directory tree.
 func (m *Manager) Delete(ip, remotePath string) error {
-	c, err := m.connect(ip)
-	if err != nil {
-		return err
-	}
-	defer m.FTP.QuitConn(c)
-
-	parent, leaf := splitFTPPath(remotePath)
-	if parent != "" {
-		if err := c.ChangeDir(parent); err != nil {
-			m.App.Logf("FTP DELETE: CWD %s failed: %v - falling back to absolute DELE", parent, err)
-		}
-	}
-	target := leaf
-	if target == "" {
-		target = remotePath
-	}
-	if err := c.Delete(target); err != nil {
-		m.App.Logf("FTP DELETE: DELE %s failed (%v) - trying as directory", target, err)
-		// Maybe it's a directory; recursion still uses absolute path for safety.
-		return m.removeDirRecursive(c, remotePath)
-	}
-	return nil
-}
-
-// splitFTPPath splits an absolute FTP path "/a/b/c" into ("/a/b", "c").
-// Returns ("", path) when the path has no slash separator.
-func splitFTPPath(p string) (parent, leaf string) {
-	idx := strings.LastIndex(p, "/")
-	if idx < 0 {
-		return "", p
-	}
-	parent = p[:idx]
-	if parent == "" {
-		parent = "/"
-	}
-	leaf = p[idx+1:]
-	return parent, leaf
-}
-
-// removeDirRecursive removes a directory and all its contents recursively.
-func (m *Manager) removeDirRecursive(c *goftp.ServerConn, remotePath string) error {
-	if err := c.ChangeDir(remotePath); err != nil {
-		return c.RemoveDirRecur(remotePath)
-	}
-	entries, err := c.List("")
-	if err != nil {
-		return c.RemoveDirRecur(remotePath)
-	}
-	for _, e := range entries {
-		if e.Name == "." || e.Name == ".." {
-			continue
-		}
-		child := remotePath + "/" + e.Name
-		if e.Type == goftp.EntryTypeFolder {
-			if err := m.removeDirRecursive(c, child); err != nil {
-				return err
-			}
-		} else {
-			if err := c.Delete(child); err != nil {
-				return err
-			}
-		}
-	}
-	return c.RemoveDir(remotePath)
+	return m.with(ip, func(fs xboxfs.FS) error { return xboxfs.RemoveAll(fs, remotePath) })
 }
 
 // Rename renames (or moves) a remote file or directory.
-// Same Aurora-FTP absolute-path quirk as Delete - CWD to the source's parent
-// then rename leaf → (relative or absolute) target.
 func (m *Manager) Rename(ip, from, to string) error {
-	c, err := m.connect(ip)
-	if err != nil {
-		return err
-	}
-	defer m.FTP.QuitConn(c)
-	fromParent, fromLeaf := splitFTPPath(from)
-	if fromParent != "" {
-		if err := c.ChangeDir(fromParent); err != nil {
-			m.App.Logf("FTP RENAME: CWD %s failed: %v - falling back to absolute RNFR", fromParent, err)
-			return c.Rename(from, to)
-		}
-	}
-	// If src and dst share a parent, rename to bare leaf; otherwise pass
-	// absolute target (Aurora handles RNTO with an absolute path).
-	toParent, toLeaf := splitFTPPath(to)
-	target := to
-	if fromParent == toParent && toLeaf != "" {
-		target = toLeaf
-	}
-	src := fromLeaf
-	if src == "" {
-		src = from
-	}
-	return c.Rename(src, target)
+	return m.with(ip, func(fs xboxfs.FS) error { return fs.Rename(from, to) })
 }
 
 // Size returns the size of a remote file.
 func (m *Manager) Size(ip, remotePath string) (int64, error) {
-	c, err := m.connect(ip)
-	if err != nil {
-		return 0, err
-	}
-	defer m.FTP.QuitConn(c)
-	return c.FileSize(remotePath)
+	var n int64
+	err := m.with(ip, func(fs xboxfs.FS) error {
+		var err error
+		n, err = fs.Size(remotePath)
+		return err
+	})
+	return n, err
 }
 
 // DownloadFile downloads a remote file to a local path.
 func (m *Manager) DownloadFile(ip, remotePath, localPath string) error {
-	c, err := m.connect(ip)
-	if err != nil {
-		return err
-	}
-	defer m.FTP.QuitConn(c)
-
-	dir := filepath.Dir(localPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("create local dir: %v", err)
-	}
-	f, err := os.Create(localPath)
-	if err != nil {
-		return fmt.Errorf("create local file: %v", err)
-	}
-	defer f.Close()
-	resp, err := RetrExisting(c, remotePath)
-	if err != nil {
-		return fmt.Errorf("RETR %s: %v", remotePath, err)
-	}
-	defer resp.Close()
-	_, err = io.Copy(f, resp)
-	return err
+	return m.with(ip, func(fs xboxfs.FS) error {
+		return downloadFile(fs, remotePath, localPath, nil)
+	})
 }
 
 // UploadSingleFile uploads a local file to a remote path.
 func (m *Manager) UploadSingleFile(ip, localPath, remotePath string) error {
-	c, err := m.connect(ip)
-	if err != nil {
-		return err
-	}
-	defer m.FTP.QuitConn(c)
-
-	f, err := os.Open(localPath)
-	if err != nil {
-		return fmt.Errorf("open %s: %v", localPath, err)
-	}
-	defer f.Close()
-	return c.Stor(remotePath, f)
+	return m.with(ip, func(fs xboxfs.FS) error {
+		return uploadFile(fs, localPath, remotePath, nil)
+	})
 }
 
-// ListDrives returns Xbox storage drives visible via FTP.
+// ListDrives returns Xbox storage drives (Hdd<N>, Usb<N>) as "Name:".
 func (m *Manager) ListDrives(ip string) ([]string, error) {
-	c, err := m.connect(ip)
-	if err != nil {
-		return nil, err
-	}
-	defer m.FTP.QuitConn(c)
-
-	entries, err := c.List("/")
-	if err != nil {
-		return nil, fmt.Errorf("LIST /: %v", err)
-	}
 	var drives []string
-	for _, e := range entries {
-		if e.Type != goftp.EntryTypeFolder {
-			continue
+	err := m.with(ip, func(fs xboxfs.FS) error {
+		names, err := fs.Drives()
+		if err != nil {
+			return err
 		}
-		d := e.Name + ":"
-		// Only include drives matching Hdd<N> or Usb<N> (e.g. Hdd1, Usb0).
-		lower := strings.ToLower(e.Name)
-		if len(lower) >= 4 && lower[len(lower)-1] >= '0' && lower[len(lower)-1] <= '9' &&
-			(strings.HasPrefix(lower, "hdd") || strings.HasPrefix(lower, "usb")) {
-			drives = append(drives, d)
+		for _, n := range names {
+			lower := strings.ToLower(n)
+			if len(lower) >= 4 && lower[len(lower)-1] >= '0' && lower[len(lower)-1] <= '9' &&
+				(strings.HasPrefix(lower, "hdd") || strings.HasPrefix(lower, "usb")) {
+				drives = append(drives, n+":")
+			}
 		}
-	}
-	return drives, nil
+		return nil
+	})
+	return drives, err
 }
 
-// ── FTP Test (verbose diagnostics) ────────────────────────────────────
+// ── Connectivity test (verbose diagnostics) ───────────────────────────
 
-// TestResult holds the outcome of a verbose FTP connectivity test.
+// TestResult holds the outcome of a verbose connectivity test.
 type TestResult struct {
 	OK  bool     `json:"ok"`
 	Log []string `json:"log"`
 }
 
-// Test performs a verbose FTP connectivity test and returns a log of steps.
+// Test checks both ways into the console and returns a log of steps. OK
+// means at least one of them works; the log says which.
 func (m *Manager) Test(ip, user, password string) *TestResult {
 	r := &TestResult{Log: []string{}}
-	logLine := func(s string) { r.Log = append(r.Log, s) }
+	logLine := func(f string, a ...interface{}) { r.Log = append(r.Log, fmt.Sprintf(f, a...)) }
 
 	if user == "" {
 		user = m.App.FTPUsername
@@ -364,45 +282,40 @@ func (m *Manager) Test(ip, user, password string) *TestResult {
 	if password == "" {
 		password = m.App.FTPPassword
 	}
+	logLine("[TEST] Transport setting: %s", xboxfs.NormalizeTransport(m.App.XboxTransport()))
 
-	logLine(fmt.Sprintf("[TEST] Connecting to %s:21 as %s...", ip, user))
-	c, err := goftp.Dial(fmt.Sprintf("%s:%d", ip, app.FTPPort),
-		goftp.DialWithTimeout(15*time.Second), goftp.DialWithDisabledEPSV(true), goftp.DialWithDisabledUTF8(true))
-	if err != nil {
-		logLine(fmt.Sprintf("[TEST] FAILED: %v", err))
-		return r
-	}
-	defer m.FTP.QuitConn(c)
-
-	if err := c.Login(user, password); err != nil {
-		logLine(fmt.Sprintf("[TEST] Login FAILED: %v", err))
-		return r
-	}
-	logLine("[TEST] Login successful.")
-
-	logLine("[TEST] Sending PWD...")
-	pwd, err := c.CurrentDir()
-	if err != nil {
-		logLine(fmt.Sprintf("[TEST] PWD failed: %v", err))
-	} else {
-		logLine(fmt.Sprintf("[TEST] Working directory: %s", pwd))
-	}
-
-	logLine("[TEST] Listing root directory...")
-	entries, err := c.List("/")
-	if err != nil {
-		logLine(fmt.Sprintf("[TEST] LIST failed: %v", err))
-	} else {
-		for _, e := range entries {
-			kind := "FILE"
-			if e.Type == goftp.EntryTypeFolder {
-				kind = "DIR "
-			}
-			logLine(fmt.Sprintf("  %s %s  (%d bytes)", kind, e.Name, e.Size))
+	probe := func(name string, fs xboxfs.FS, err error) {
+		if err != nil {
+			logLine("[TEST] %s: FAILED: %v", name, err)
+			return
 		}
+		defer fs.Close()
+		entries, err := fs.List("/")
+		if err != nil {
+			logLine("[TEST] %s: connected, but listing / failed: %v", name, err)
+			return
+		}
+		logLine("[TEST] %s: connected. Drives:", name)
+		for _, e := range entries {
+			logLine("  DIR  %s", e.Name)
+		}
+		r.OK = true
 	}
-	logLine("[TEST] Connection test PASSED.")
-	r.OK = true
+
+	logLine("[TEST] FTP (Aurora) on %s:%d as %s...", ip, xboxfs.FTPPort, user)
+	fs, err := xboxfs.DialFTP(ip, user, password)
+	probe("FTP", fs, err)
+
+	// Bypass the broker on purpose: this is a diagnostic of each protocol,
+	// not a routed session. xbdm only allows one client, so a transfer in
+	// progress shows up here as "no banner".
+	logLine("[TEST] xbdm (debug monitor) on %s:%d...", ip, xbdm.Port)
+	fs, err = xboxfs.DialXbdm(ip, 0)
+	probe("xbdm", fs, err)
+
+	if r.OK {
+		logLine("[TEST] Connection test PASSED.")
+	}
 	return r
 }
 
@@ -410,8 +323,8 @@ func (m *Manager) Test(ip, user, password string) *TestResult {
 
 // BatchOp describes one operation in a batch request.
 type BatchOp struct {
-	Op         string `json:"op"`                    // "list", "size", "download_base64", "upload_base64", "ensure_dir", "remove", "remove_dir", "cd", "pwd"
-	Path       string `json:"path,omitempty"`        // remote path
+	Op         string `json:"op"`                    // "list", "size", "download", "download_base64", "upload", "upload_base64", "ensure_dir", "remove", "remove_dir", "cd", "pwd"
+	Path       string `json:"path,omitempty"`        // remote path (relative paths resolve against "cd")
 	LocalPath  string `json:"local_path,omitempty"`  // for download/upload to local filesystem
 	Data       string `json:"data,omitempty"`        // base64 payload for upload_base64
 	RemotePath string `json:"remote_path,omitempty"` // alias for path in some ops
@@ -424,176 +337,177 @@ type BatchResult struct {
 	Data  interface{} `json:"data,omitempty"`
 }
 
-// BatchTry is like Batch but gives up if the per-IP FTP semaphore isn't
-// available within lockWait. Used for background polls (Aurora library
-// fingerprint check, prefetch) so they don't queue forever behind a
-// long-running upload.
+// BatchTry is like Batch but gives up if no session frees up within
+// lockWait. Used for background polls (Aurora library fingerprint check,
+// prefetch) so they skip a tick instead of queueing behind an upload.
 func (m *Manager) BatchTry(ip string, ops []BatchOp, lockWait time.Duration) ([]BatchResult, error) {
-	c, err := m.FTP.TryConnectToXboxFTP(ip, lockWait)
+	wait := lockWait
+	if wait <= 0 {
+		wait = -1
+	}
+	fs, err := m.FTP.Broker.Open(ip, xboxfs.Background, wait)
 	if err != nil {
 		return nil, err
 	}
-	defer m.FTP.QuitConn(c)
-	return m.runBatchOps(c, ops), nil
+	defer fs.Close()
+	return m.runBatchOps(fs, ops), nil
 }
 
-// Batch executes multiple FTP operations over a single connection.
+// Batch executes multiple operations over a single session.
 func (m *Manager) Batch(ip string, ops []BatchOp) []BatchResult {
-	results := make([]BatchResult, len(ops))
-
-	c, err := m.connect(ip)
+	fs, err := m.open(ip)
 	if err != nil {
+		results := make([]BatchResult, len(ops))
 		for i := range results {
 			results[i] = BatchResult{OK: false, Error: err.Error()}
 		}
 		return results
 	}
-	defer m.FTP.QuitConn(c)
-	return m.runBatchOps(c, ops)
+	defer fs.Close()
+	return m.runBatchOps(fs, ops)
 }
 
-// runBatchOps executes ops on an already-acquired FTP connection.
-func (m *Manager) runBatchOps(c *goftp.ServerConn, ops []BatchOp) []BatchResult {
-	results := make([]BatchResult, len(ops))
-	for i, op := range ops {
-		p := op.Path
-		if p == "" {
-			p = op.RemotePath
+// batchCwd emulates an FTP working directory so "cd"/"pwd" batches work over
+// any backend. A cd resolves each segment against the real listing,
+// case-insensitively, so pwd reports the console's own spelling the way
+// Aurora's PWD did.
+type batchCwd struct {
+	fs  xboxfs.FS
+	cwd string
+}
+
+func (b *batchCwd) resolve(p string) string {
+	if p == "" {
+		return b.cwd
+	}
+	if strings.HasPrefix(strings.ReplaceAll(p, "\\", "/"), "/") {
+		return xboxfs.Clean(p)
+	}
+	return xboxfs.Join(b.cwd, p)
+}
+
+func (b *batchCwd) cd(p string) error {
+	target := b.resolve(p)
+	cur := "/"
+	for _, seg := range strings.Split(strings.Trim(target, "/"), "/") {
+		if seg == "" {
+			continue
 		}
+		entries, err := b.fs.List(cur)
+		if err != nil {
+			return err
+		}
+		found := ""
+		for _, e := range entries {
+			if e.Dir && strings.EqualFold(e.Name, seg) {
+				found = e.Name
+				break
+			}
+		}
+		if found == "" {
+			return fmt.Errorf("CWD %s: %w", target, xboxfs.ErrNotExist)
+		}
+		cur = xboxfs.Join(cur, found)
+	}
+	b.cwd = cur
+	return nil
+}
+
+// runBatchOps executes ops on an already-open session.
+func (m *Manager) runBatchOps(fs xboxfs.FS, ops []BatchOp) []BatchResult {
+	results := make([]BatchResult, len(ops))
+	cwd := &batchCwd{fs: fs, cwd: "/"}
+	fail := func(i int, err error) { results[i] = BatchResult{OK: false, Error: err.Error()} }
+	ok := func(i int, data interface{}) { results[i] = BatchResult{OK: true, Data: data} }
+
+	for i, op := range ops {
+		raw := op.Path
+		if raw == "" {
+			raw = op.RemotePath
+		}
+		p := cwd.resolve(raw)
 
 		switch op.Op {
 		case "list":
-			if p != "" {
-				if err := c.ChangeDir(p); err != nil {
-					results[i] = BatchResult{OK: false, Error: fmt.Sprintf("CWD %s: %v", p, err)}
-					continue
-				}
-			}
-			entries, err := c.List("")
-			if err != nil {
-				results[i] = BatchResult{OK: false, Error: err.Error()}
+			if entries, err := fs.List(p); err != nil {
+				fail(i, err)
 			} else {
-				de := make([]DirEntry, 0, len(entries))
-				for _, e := range entries {
-					t := "file"
-					if e.Type == goftp.EntryTypeFolder {
-						t = "dir"
-					}
-					de = append(de, DirEntry{Name: e.Name, Type: t, Size: int64(e.Size)})
-				}
-				results[i] = BatchResult{OK: true, Data: de}
+				ok(i, dirEntries(entries))
 			}
 
 		case "size":
-			sz, err := c.FileSize(p)
-			if err != nil {
-				results[i] = BatchResult{OK: false, Error: err.Error()}
+			if sz, err := fs.Size(p); err != nil {
+				fail(i, err)
 			} else {
-				results[i] = BatchResult{OK: true, Data: sz}
+				ok(i, sz)
 			}
 
 		case "download":
-			// Download to local filesystem path
-			dir := filepath.Dir(op.LocalPath)
-			os.MkdirAll(dir, 0755)
-			f, err := os.Create(op.LocalPath)
-			if err != nil {
-				results[i] = BatchResult{OK: false, Error: err.Error()}
-				continue
-			}
-			resp, err := RetrExisting(c, p)
-			if err != nil {
-				f.Close()
-				results[i] = BatchResult{OK: false, Error: err.Error()}
+			if err := downloadFile(fs, p, op.LocalPath, nil); err != nil {
+				fail(i, err)
 			} else {
-				_, cpErr := io.Copy(f, resp)
-				resp.Close()
-				f.Close()
-				if cpErr != nil {
-					results[i] = BatchResult{OK: false, Error: cpErr.Error()}
-				} else {
-					results[i] = BatchResult{OK: true}
-				}
+				ok(i, nil)
 			}
 
 		case "download_base64":
-			resp, err := RetrExisting(c, p)
-			if err != nil {
-				results[i] = BatchResult{OK: false, Error: err.Error()}
+			if buf, err := xboxfs.ReadFile(fs, p); err != nil {
+				fail(i, err)
 			} else {
-				buf, rdErr := io.ReadAll(resp)
-				resp.Close()
-				if rdErr != nil {
-					results[i] = BatchResult{OK: false, Error: rdErr.Error()}
-				} else {
-					results[i] = BatchResult{OK: true, Data: base64.StdEncoding.EncodeToString(buf)}
-				}
+				ok(i, base64.StdEncoding.EncodeToString(buf))
 			}
 
 		case "upload":
-			f, err := os.Open(op.LocalPath)
-			if err != nil {
-				results[i] = BatchResult{OK: false, Error: err.Error()}
-				continue
-			}
-			err = c.Stor(p, f)
-			f.Close()
-			if err != nil {
-				results[i] = BatchResult{OK: false, Error: err.Error()}
+			if err := uploadFile(fs, op.LocalPath, p, nil); err != nil {
+				fail(i, err)
 			} else {
-				results[i] = BatchResult{OK: true}
+				ok(i, nil)
 			}
 
 		case "upload_base64":
 			data, err := base64.StdEncoding.DecodeString(op.Data)
 			if err != nil {
-				results[i] = BatchResult{OK: false, Error: "base64 decode: " + err.Error()}
+				fail(i, fmt.Errorf("base64 decode: %v", err))
 				continue
 			}
-			r := strings.NewReader(string(data))
-			if err := c.Stor(p, r); err != nil {
-				results[i] = BatchResult{OK: false, Error: err.Error()}
-			} else if verr := VerifyRemoteSize(c, p, int64(len(data))); verr != nil {
-				results[i] = BatchResult{OK: false, Error: verr.Error()}
+			if err := xboxfs.WriteFile(fs, p, data); err != nil {
+				fail(i, err)
+			} else if err := verifyRemoteSize(fs, p, int64(len(data))); err != nil {
+				fail(i, err)
 			} else {
-				results[i] = BatchResult{OK: true}
+				ok(i, nil)
 			}
 
 		case "ensure_dir":
-			MkdirAll(c, p)
-			results[i] = BatchResult{OK: true}
+			// Errors were never reported here; the op that follows does.
+			_ = xboxfs.MkdirAll(fs, p)
+			ok(i, nil)
 
 		case "remove":
-			if err := c.Delete(p); err != nil {
-				results[i] = BatchResult{OK: false, Error: err.Error()}
+			if err := fs.Remove(p); err != nil {
+				fail(i, err)
 			} else {
-				results[i] = BatchResult{OK: true}
+				ok(i, nil)
 			}
 
 		case "remove_dir":
-			if err := m.removeDirRecursive(c, p); err != nil {
-				results[i] = BatchResult{OK: false, Error: err.Error()}
+			if err := xboxfs.RemoveAll(fs, p); err != nil {
+				fail(i, err)
 			} else {
-				results[i] = BatchResult{OK: true}
+				ok(i, nil)
 			}
 
 		case "cd":
-			if err := c.ChangeDir(p); err != nil {
-				results[i] = BatchResult{OK: false, Error: err.Error()}
+			if err := cwd.cd(raw); err != nil {
+				fail(i, err)
 			} else {
-				results[i] = BatchResult{OK: true}
+				ok(i, nil)
 			}
 
 		case "pwd":
-			dir, err := c.CurrentDir()
-			if err != nil {
-				results[i] = BatchResult{OK: false, Error: err.Error()}
-			} else {
-				results[i] = BatchResult{OK: true, Data: dir}
-			}
+			ok(i, cwd.cwd)
 
 		default:
-			results[i] = BatchResult{OK: false, Error: "unknown batch op: " + op.Op}
+			fail(i, fmt.Errorf("unknown batch op: %s", op.Op))
 		}
 	}
 	return results
@@ -601,660 +515,417 @@ func (m *Manager) runBatchOps(c *goftp.ServerConn, ops []BatchOp) []BatchResult 
 
 // ── Async jobs ────────────────────────────────────────────────────────
 
-// Upload starts an async job that uploads local files/folders to a remote path.
-// Returns the job IDs immediately.
+// openTransfer opens a bulk-transfer session for a job, recording failure.
+func (m *Manager) openTransfer(ip string, j *ManagerJob) (xboxfs.FS, bool) {
+	fs, err := m.FTP.Broker.Open(ip, xboxfs.Transfer, 0)
+	if err != nil {
+		j.fail(err)
+		return nil, false
+	}
+	return fs, true
+}
+
+// Upload starts an async job per local file/folder, uploading it into a
+// remote directory. Returns the jobs immediately.
 func (m *Manager) Upload(ip string, localPaths []string, remotePath string) []*ManagerJob {
 	var jobs []*ManagerJob
 	for _, lp := range localPaths {
-		id := m.nextJobID()
 		name := filepath.Base(lp)
-		j := &ManagerJob{
-			ID:         id,
-			Name:       name,
-			RemotePath: remotePath + "/" + name,
-			State:      JobQueued,
-			CreatedAt:  time.Now(),
-		}
-		m.storeJob(j)
+		j := m.newJob(name, remotePath+"/"+name)
 		jobs = append(jobs, j)
-
 		go m.doUpload(ip, lp, remotePath+"/"+name, j)
 	}
 	return jobs
 }
 
 func (m *Manager) doUpload(ip, localPath, remotePath string, j *ManagerJob) {
-	j.State = JobProcessing
-	c, err := m.connect(ip)
-	if err != nil {
-		j.State = JobError
-		j.Error = err.Error()
-		return
-	}
-	defer m.FTP.QuitConn(c)
-
+	j.set(func(j *ManagerJob) { j.State = JobProcessing })
 	info, err := os.Stat(localPath)
 	if err != nil {
-		j.State = JobError
-		j.Error = err.Error()
+		j.fail(err)
 		return
 	}
+	fs, ok := m.openTransfer(ip, j)
+	if !ok {
+		return
+	}
+	defer fs.Close()
 
 	if info.IsDir() {
-		if err := m.uploadDirRecursive(c, localPath, remotePath, j); err != nil {
-			j.State = JobError
-			j.Error = err.Error()
-			return
-		}
+		err = uploadTree(fs, localPath, remotePath, &progress{job: j, max: 100})
 	} else {
-		// Single file upload with progress
-		f, err := os.Open(localPath)
-		if err != nil {
-			j.State = JobError
-			j.Error = err.Error()
-			return
-		}
-		defer f.Close()
-
-		// Ensure parent dir exists
-		parent := remotePath[:strings.LastIndex(remotePath, "/")]
-		if parent != "" {
-			MkdirAll(c, parent)
-		}
-
-		pr := &managerProgressReader{
-			reader: f,
-			total:  info.Size(),
-			job:    j,
-		}
-		if err := c.Stor(remotePath, pr); err != nil {
-			j.State = JobError
-			j.Error = err.Error()
-			return
-		}
+		parent, _ := xboxfs.Split(remotePath)
+		_ = xboxfs.MkdirAll(fs, parent)
+		err = uploadFile(fs, localPath, remotePath, &progress{job: j, total: info.Size(), max: 100})
 	}
-	j.State = JobReady
-	j.Progress = 100
+	if err != nil {
+		j.fail(err)
+		return
+	}
+	j.done()
 }
 
-// uploadDirRecursive uploads a local directory tree to a remote path.
-func (m *Manager) uploadDirRecursive(c *goftp.ServerConn, localDir, remoteDir string, j *ManagerJob) error {
-	MkdirAll(c, remoteDir)
-
-	// First pass: count total size
-	var totalSize int64
-	filepath.Walk(localDir, func(_ string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() {
-			totalSize += info.Size()
-		}
-		return nil
-	})
-
-	var uploaded int64
-	return filepath.Walk(localDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-		rel, _ := filepath.Rel(localDir, path)
-		rel = strings.ReplaceAll(rel, "\\", "/")
-		remote := remoteDir + "/" + rel
-		if info.IsDir() {
-			c.MakeDir(remote)
-			return nil
-		}
-
-		f, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-
-		pr := &managerProgressReader{
-			reader:    f,
-			total:     info.Size(),
-			job:       j,
-			baseBytes: uploaded,
-			totalAll:  totalSize,
-		}
-		if err := c.Stor(remote, pr); err != nil {
-			return err
-		}
-		uploaded += info.Size()
-		if totalSize > 0 {
-			j.Progress = int(float64(uploaded) / float64(totalSize) * 100)
-		}
-		return nil
-	})
-}
-
-// Copy starts an async job that copies a remote file/directory to a new location
-// (download to temp + reupload - Xbox FTP has no server-side copy).
+// Copy starts an async job that copies a remote file/directory to a new
+// location. Consoles have no server-side copy, so it downloads to a temp
+// folder and uploads again.
 func (m *Manager) Copy(ip, src, dst string, isDir bool) *ManagerJob {
-	id := m.nextJobID()
-	j := &ManagerJob{
-		ID:         id,
-		Name:       fmt.Sprintf("Copy: %s → %s", filepath.Base(src), dst),
-		RemotePath: dst,
-		State:      JobQueued,
-		CreatedAt:  time.Now(),
-	}
-	m.storeJob(j)
+	j := m.newJob(fmt.Sprintf("Copy: %s → %s", filepath.Base(src), dst), dst)
 	go m.doCopy(ip, src, dst, isDir, j)
 	return j
 }
 
 func (m *Manager) doCopy(ip, src, dst string, isDir bool, j *ManagerJob) {
-	j.State = JobProcessing
-	j.Detail = "Connecting…"
+	j.set(func(j *ManagerJob) { j.State = JobProcessing })
+	j.set(func(j *ManagerJob) { j.Detail = "Connecting…" })
 
 	tmpDir := filepath.Join(m.App.ToolsDir, "Temp", fmt.Sprintf("godsend-ftp-copy-%d", time.Now().UnixNano()))
 	os.MkdirAll(tmpDir, 0755)
 	defer os.RemoveAll(tmpDir)
 
-	c, err := m.connect(ip)
-	if err != nil {
-		j.State = JobError
-		j.Error = err.Error()
+	fs, ok := m.openTransfer(ip, j)
+	if !ok {
 		return
 	}
-	defer m.FTP.QuitConn(c)
+	defer fs.Close()
 
+	j.set(func(j *ManagerJob) { j.Detail = "Scanning size…" })
+	var total int64
 	if isDir {
-		// Measure remote size for accurate progress
-		j.Detail = "Scanning size…"
-		totalBytes := m.remoteDirSize(c, src)
-
-		// Phase 1: Download (0-50%)
-		j.Progress = 0
-		j.Detail = "Downloading from Xbox…"
-		localDir := filepath.Join(tmpDir, filepath.Base(src))
-		var downloaded int64
-		if err := m.downloadDirTracked(c, src, localDir, j, 0, 50, &totalBytes, &downloaded); err != nil {
-			j.State = JobError
-			j.Error = "download: " + err.Error()
-			return
-		}
-
-		// Phase 2: Upload (50-100%)
-		j.Progress = 50
-		j.Detail = "Uploading to Xbox…"
-		j.Speed = ""
-		if err := m.uploadDirTracked(c, localDir, dst, j, 50, 100); err != nil {
-			j.State = JobError
-			j.Error = "upload: " + err.Error()
-			return
-		}
+		total, _ = xboxfs.DirSize(fs, src)
 	} else {
-		// Single file - measure size for progress
-		j.Detail = "Scanning size…"
-		fileSize := m.remoteFileSize(c, src)
-		totalBytes := fileSize
-
-		// Phase 1: Download (0-50%)
-		j.Progress = 0
-		j.Detail = "Downloading " + filepath.Base(src)
-		localFile := filepath.Join(tmpDir, filepath.Base(src))
-		var downloaded int64
-		if err := m.downloadSingleFileTracked(c, src, localFile, j, 0, 50, &totalBytes, &downloaded); err != nil {
-			j.State = JobError
-			j.Error = "download: " + err.Error()
-			return
-		}
-
-		// Phase 2: Upload (50-100%)
-		j.Progress = 50
-		j.Detail = "Uploading " + filepath.Base(src)
-		j.Speed = ""
-		f, err := os.Open(localFile)
-		if err != nil {
-			j.State = JobError
-			j.Error = err.Error()
-			return
-		}
-		pr := &managerProgressReader{
-			reader:       f,
-			total:        fileSize,
-			job:          j,
-			baseProgress: 50,
-			maxProgress:  100,
-		}
-		err = c.Stor(dst, pr)
-		f.Close()
-		if err != nil {
-			j.State = JobError
-			j.Error = "upload: " + err.Error()
-			return
-		}
+		total, _ = fs.Size(src)
 	}
-	j.State = JobReady
-	j.Progress = 100
-	j.Detail = "Done"
-	j.Speed = ""
+	local := filepath.Join(tmpDir, filepath.Base(src))
+
+	j.set(func(j *ManagerJob) { j.Progress = 0 })
+	j.set(func(j *ManagerJob) { j.Detail = "Downloading from Xbox…" })
+	down := &progress{job: j, total: total, max: 50}
+	var err error
+	if isDir {
+		err = downloadTree(fs, src, local, down)
+	} else {
+		err = downloadFile(fs, src, local, down)
+	}
+	if err != nil {
+		j.fail(fmt.Errorf("download: %v", err))
+		return
+	}
+
+	j.set(func(j *ManagerJob) { j.Progress = 50 })
+	j.set(func(j *ManagerJob) { j.Detail = "Uploading to Xbox…" })
+	j.set(func(j *ManagerJob) { j.Speed = "" })
+	up := &progress{job: j, total: total, base: 50, max: 100}
+	if isDir {
+		err = uploadTree(fs, local, dst, up)
+	} else {
+		err = uploadFile(fs, local, dst, up)
+	}
+	if err != nil {
+		j.fail(fmt.Errorf("upload: %v", err))
+		return
+	}
+	j.done()
 }
 
 // MoveGame starts an async job that moves a game between Xbox drives.
-// Tries FTP RENAME first (same-drive); falls back to download+upload+delete (cross-drive).
+// Tries a rename first (same drive); falls back to download, upload and
+// delete (cross drive).
 func (m *Manager) MoveGame(ip, gameName, srcDrive, directory, targetDrive string) *ManagerJob {
-	dirNorm := strings.ReplaceAll(directory, "\\", "/")
-	dirNorm = strings.TrimLeft(dirNorm, "/")
+	dirNorm := strings.TrimLeft(strings.ReplaceAll(directory, "\\", "/"), "/")
 	srcPath := "/" + srcDrive + "/" + dirNorm
 	dstDriveClean := strings.TrimSuffix(targetDrive, ":")
 	dstPath := "/" + dstDriveClean + "/" + dirNorm
 
-	id := m.nextJobID()
-	j := &ManagerJob{
-		ID:         id,
-		Name:       fmt.Sprintf("Move: %s → %s", gameName, dstDriveClean),
-		RemotePath: dstPath,
-		State:      JobQueued,
-		CreatedAt:  time.Now(),
-	}
-	m.storeJob(j)
+	j := m.newJob(fmt.Sprintf("Move: %s → %s", gameName, dstDriveClean), dstPath)
 	go m.doMoveGame(ip, gameName, srcPath, dstPath, j)
 	return j
 }
 
 func (m *Manager) doMoveGame(ip, gameName, srcPath, dstPath string, j *ManagerJob) {
-	j.State = JobProcessing
-	j.Detail = "Connecting…"
-	m.App.Logf("FTP MOVE %s: connecting to %s", gameName, ip)
+	j.set(func(j *ManagerJob) { j.State = JobProcessing })
+	j.set(func(j *ManagerJob) { j.Detail = "Connecting…" })
+	m.App.Logf("XBOX MOVE %s: connecting to %s", gameName, ip)
 
-	c, err := m.connect(ip)
-	if err != nil {
-		j.State = JobError
-		j.Error = err.Error()
-		m.App.Logf("FTP MOVE %s: connect failed: %v", gameName, err)
+	fs, ok := m.openTransfer(ip, j)
+	if !ok {
+		m.App.Logf("XBOX MOVE %s: connect failed: %s", gameName, j.Snapshot().Error)
 		return
 	}
-	defer m.FTP.QuitConn(c)
+	defer func() { fs.Close() }()
 
-	// Ensure destination parent exists
-	dstParent := dstPath[:strings.LastIndex(dstPath, "/")]
-	if dstParent != "" {
-		MkdirAll(c, dstParent)
-	}
+	dstParent, _ := xboxfs.Split(dstPath)
+	_ = xboxfs.MkdirAll(fs, dstParent)
 
-	// Try FTP RENAME (works for same-drive moves)
-	j.Detail = "Attempting same-drive rename…"
-	m.App.Logf("FTP MOVE %s: attempting rename %s → %s", gameName, srcPath, dstPath)
-	if err := c.Rename(srcPath, dstPath); err == nil {
-		j.State = JobReady
-		j.Progress = 100
-		j.Detail = "Done"
-		j.Speed = ""
-		m.App.Logf("FTP MOVE %s: rename succeeded - done", gameName)
+	j.set(func(j *ManagerJob) { j.Detail = "Attempting same-drive rename…" })
+	m.App.Logf("XBOX MOVE %s: attempting rename %s → %s", gameName, srcPath, dstPath)
+	if err := fs.Rename(srcPath, dstPath); err == nil {
+		j.done()
+		m.App.Logf("XBOX MOVE %s: rename succeeded - done", gameName)
 		return
 	}
-	m.App.Logf("FTP MOVE %s: rename not supported cross-drive, falling back to download+reupload", gameName)
+	m.App.Logf("XBOX MOVE %s: rename not possible (cross-drive?), copying instead", gameName)
 
-	// Measure remote directory size for accurate progress
-	j.Detail = "Scanning game size…"
-	totalBytes := m.remoteDirSize(c, srcPath)
-	m.App.Logf("FTP MOVE %s: total size = %d bytes", gameName, totalBytes)
+	j.set(func(j *ManagerJob) { j.Detail = "Scanning game size…" })
+	total, _ := xboxfs.DirSize(fs, srcPath)
+	m.App.Logf("XBOX MOVE %s: total size = %d bytes", gameName, total)
 
-	// Fallback: download → upload → delete source
 	tmpDir := filepath.Join(m.App.ToolsDir, "Temp", fmt.Sprintf("godsend-move-%d", time.Now().UnixNano()))
 	os.MkdirAll(tmpDir, 0755)
 	defer os.RemoveAll(tmpDir)
 
-	// Phase 1: Download (progress 0-45%)
-	j.Progress = 0
-	j.Detail = "Downloading from Xbox…"
+	j.set(func(j *ManagerJob) { j.Progress = 0 })
+	j.set(func(j *ManagerJob) { j.Detail = "Downloading from Xbox…" })
 	localDir := filepath.Join(tmpDir, filepath.Base(srcPath))
-	m.App.Logf("FTP MOVE %s: downloading from %s to temp", gameName, srcPath)
-	var downloaded int64
-	if err := m.downloadDirTracked(c, srcPath, localDir, j, 0, 45, &totalBytes, &downloaded); err != nil {
-		j.State = JobError
-		j.Error = "download: " + err.Error()
-		m.App.Logf("FTP MOVE %s: download failed: %v", gameName, err)
+	if err := downloadTree(fs, srcPath, localDir, &progress{job: j, total: total, max: 45}); err != nil {
+		j.fail(fmt.Errorf("download: %v", err))
+		m.App.Logf("XBOX MOVE %s: download failed: %v", gameName, err)
 		return
 	}
 
-	j.Progress = 45
-	j.Detail = "Reconnecting for upload…"
-	j.Speed = ""
-	m.App.Logf("FTP MOVE %s: uploading to %s", gameName, dstPath)
-
-	// Re-connect in case the download took a long time
-	m.FTP.QuitConn(c)
-	c, err = m.connect(ip)
-	if err != nil {
-		j.State = JobError
-		j.Error = "reconnect for upload: " + err.Error()
+	// A long download may have outlived the session; start a fresh one.
+	j.set(func(j *ManagerJob) { j.Progress = 45 })
+	j.set(func(j *ManagerJob) { j.Detail = "Reconnecting for upload…" })
+	j.set(func(j *ManagerJob) { j.Speed = "" })
+	fs.Close()
+	if fs, ok = m.openTransfer(ip, j); !ok {
+		fs = closedFS{}
 		return
 	}
 
-	// Phase 2: Upload (progress 45-90%)
-	j.Detail = "Uploading to Xbox…"
-	if err := m.uploadDirTracked(c, localDir, dstPath, j, 45, 90); err != nil {
-		j.State = JobError
-		j.Error = "upload: " + err.Error()
-		m.App.Logf("FTP MOVE %s: upload failed: %v", gameName, err)
+	j.set(func(j *ManagerJob) { j.Detail = "Uploading to Xbox…" })
+	if err := uploadTree(fs, localDir, dstPath, &progress{job: j, total: total, base: 45, max: 90}); err != nil {
+		j.fail(fmt.Errorf("upload: %v", err))
+		m.App.Logf("XBOX MOVE %s: upload failed: %v", gameName, err)
 		return
 	}
 
-	// Phase 3: Cleanup (progress 90-100%)
-	j.Progress = 90
-	j.Detail = "Removing source files…"
-	j.Speed = ""
-	m.App.Logf("FTP MOVE %s: removing source %s", gameName, srcPath)
-	if err := m.removeDirRecursive(c, srcPath); err != nil {
-		m.App.Logf("FTP MOVE %s: WARNING: could not remove source: %v", gameName, err)
+	j.set(func(j *ManagerJob) { j.Progress = 90 })
+	j.set(func(j *ManagerJob) { j.Detail = "Removing source files…" })
+	j.set(func(j *ManagerJob) { j.Speed = "" })
+	if err := xboxfs.RemoveAll(fs, srcPath); err != nil {
+		m.App.Logf("XBOX MOVE %s: WARNING: could not remove source: %v", gameName, err)
 	}
-
-	j.State = JobReady
-	j.Progress = 100
-	j.Detail = "Done"
-	j.Speed = ""
-	m.App.Logf("FTP MOVE %s: complete", gameName)
+	j.done()
+	m.App.Logf("XBOX MOVE %s: complete", gameName)
 }
 
 // UploadScripts uploads Aurora scripts to the Xbox with state.lua patching.
 func (m *Manager) UploadScripts(ip, scriptsDir, remotePath, serverIP, serverPort string) *ManagerJob {
-	id := m.nextJobID()
-	j := &ManagerJob{
-		ID:         id,
-		Name:       "Upload Aurora Scripts",
-		RemotePath: remotePath,
-		State:      JobQueued,
-		CreatedAt:  time.Now(),
-	}
-	m.storeJob(j)
+	j := m.newJob("Upload Aurora Scripts", remotePath)
 	go m.doUploadScripts(ip, scriptsDir, remotePath, serverIP, serverPort, j)
 	return j
 }
 
 func (m *Manager) doUploadScripts(ip, scriptsDir, remotePath, serverIP, serverPort string, j *ManagerJob) {
-	j.State = JobProcessing
-	m.App.Logf("FTP SCRIPTS: uploading from %s to %s:%s", scriptsDir, ip, remotePath)
-
-	c, err := m.connect(ip)
-	if err != nil {
-		j.State = JobError
-		j.Error = err.Error()
-		return
-	}
-	defer m.FTP.QuitConn(c)
-
-	MkdirAll(c, remotePath)
+	j.set(func(j *ManagerJob) { j.State = JobProcessing })
+	m.App.Logf("XBOX SCRIPTS: uploading from %s to %s:%s", scriptsDir, ip, remotePath)
 
 	entries, err := os.ReadDir(scriptsDir)
 	if err != nil {
-		j.State = JobError
-		j.Error = "read scripts dir: " + err.Error()
+		j.fail(fmt.Errorf("read scripts dir: %v", err))
 		return
 	}
+	fs, ok := m.openTransfer(ip, j)
+	if !ok {
+		return
+	}
+	defer fs.Close()
+	_ = xboxfs.MkdirAll(fs, remotePath)
 
-	total := len(entries)
 	for i, entry := range entries {
 		localFile := filepath.Join(scriptsDir, entry.Name())
-
-		if entry.IsDir() {
-			if err := m.uploadDirSimple(c, localFile, remotePath+"/"+entry.Name()); err != nil {
-				j.State = JobError
-				j.Error = fmt.Sprintf("upload %s: %v", entry.Name(), err)
-				return
-			}
-		} else {
-			// For state.lua, patch BRAIN_IP and PORT before uploading
-			if entry.Name() == "state.lua" && serverIP != "" {
-				if err := m.uploadPatchedStateLua(c, localFile, remotePath+"/state.lua", serverIP, serverPort); err != nil {
-					j.State = JobError
-					j.Error = "patch state.lua: " + err.Error()
-					return
-				}
-			} else {
-				f, err := os.Open(localFile)
-				if err != nil {
-					j.State = JobError
-					j.Error = fmt.Sprintf("open %s: %v", entry.Name(), err)
-					return
-				}
-				err = c.Stor(remotePath+"/"+entry.Name(), f)
-				f.Close()
-				if err != nil {
-					j.State = JobError
-					j.Error = fmt.Sprintf("upload %s: %v", entry.Name(), err)
-					return
-				}
-			}
+		remote := remotePath + "/" + entry.Name()
+		switch {
+		case entry.IsDir():
+			err = uploadTree(fs, localFile, remote, nil)
+		case entry.Name() == "state.lua" && serverIP != "":
+			// Point the script at this server before it lands on the console.
+			err = uploadPatchedStateLua(fs, localFile, remote, serverIP, serverPort)
+		default:
+			err = uploadFile(fs, localFile, remote, nil)
 		}
-		j.Progress = int(float64(i+1) / float64(total) * 100)
+		if err != nil {
+			j.fail(fmt.Errorf("upload %s: %v", entry.Name(), err))
+			return
+		}
+		j.set(func(j *ManagerJob) { j.Progress = int(float64(i+1) / float64(len(entries)) * 100) })
 	}
-
-	j.State = JobReady
-	j.Progress = 100
-	m.App.Logf("FTP SCRIPTS: upload complete to %s:%s", ip, remotePath)
+	j.done()
+	m.App.Logf("XBOX SCRIPTS: upload complete to %s:%s", ip, remotePath)
 }
 
-// uploadPatchedStateLua reads state.lua, patches BRAIN_IP and PORT, and uploads.
-func (m *Manager) uploadPatchedStateLua(c *goftp.ServerConn, localPath, remotePath, serverIP, serverPort string) error {
+// uploadPatchedStateLua patches BRAIN_IP and PORT in state.lua and uploads it.
+func uploadPatchedStateLua(fs xboxfs.FS, localPath, remotePath, serverIP, serverPort string) error {
 	data, err := os.ReadFile(localPath)
 	if err != nil {
 		return err
 	}
-	content := string(data)
-
-	// Patch BRAIN_IP = "..."
-	if serverIP != "" {
-		lines := strings.Split(content, "\n")
-		for i, line := range lines {
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "BRAIN_IP") && strings.Contains(trimmed, "=") {
-				lines[i] = fmt.Sprintf(`BRAIN_IP = "%s"`, serverIP)
-			}
-			if strings.HasPrefix(trimmed, "PORT") && strings.Contains(trimmed, "=") && !strings.HasPrefix(trimmed, "PORT_") {
-				lines[i] = fmt.Sprintf(`PORT = "%s"`, serverPort)
-			}
+	lines := strings.Split(string(data), "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "BRAIN_IP") && strings.Contains(trimmed, "=") {
+			lines[i] = fmt.Sprintf(`BRAIN_IP = "%s"`, serverIP)
 		}
-		content = strings.Join(lines, "\n")
-	}
-
-	return c.Stor(remotePath, strings.NewReader(content))
-}
-
-// ── Internal directory helpers ────────────────────────────────────────
-
-// remoteDirSize walks a remote directory tree and returns total file bytes.
-func (m *Manager) remoteDirSize(c *goftp.ServerConn, remotePath string) int64 {
-	var total int64
-	if err := c.ChangeDir(remotePath); err != nil {
-		return 0
-	}
-	entries, err := c.List("")
-	if err != nil {
-		return 0
-	}
-	for _, e := range entries {
-		if e.Name == "." || e.Name == ".." {
-			continue
-		}
-		if e.Type == goftp.EntryTypeFolder {
-			total += m.remoteDirSize(c, remotePath+"/"+e.Name)
-		} else {
-			total += int64(e.Size)
+		if strings.HasPrefix(trimmed, "PORT") && strings.Contains(trimmed, "=") && !strings.HasPrefix(trimmed, "PORT_") {
+			lines[i] = fmt.Sprintf(`PORT = "%s"`, serverPort)
 		}
 	}
-	return total
+	return xboxfs.WriteFile(fs, remotePath, []byte(strings.Join(lines, "\n")))
 }
 
-// remoteFileSize returns the size of a single remote file via FTP SIZE/LIST.
-func (m *Manager) remoteFileSize(c *goftp.ServerConn, remotePath string) int64 {
-	sz, err := c.FileSize(remotePath)
-	if err == nil {
-		return sz
-	}
-	// Fallback: list parent and find by name
-	parent := remotePath[:strings.LastIndex(remotePath, "/")]
-	name := remotePath[strings.LastIndex(remotePath, "/")+1:]
-	if parent == "" {
-		parent = "/"
-	}
-	if err := c.ChangeDir(parent); err != nil {
-		return 0
-	}
-	entries, err := c.List("")
-	if err != nil {
-		return 0
-	}
-	for _, e := range entries {
-		if e.Name == name {
-			return int64(e.Size)
-		}
-	}
-	return 0
+// ── Tree copy helpers ─────────────────────────────────────────────────
+
+// progress maps bytes moved onto a job's progress range [base, max] and
+// keeps a rolling speed. A nil *progress means untracked.
+type progress struct {
+	job       *ManagerJob
+	total     int64 // bytes expected across the whole operation (0 = unknown)
+	done      int64
+	base, max int
+
+	lastUpdate  time.Time
+	windowStart time.Time
+	windowBytes int64
 }
 
-// downloadDirTracked downloads a remote directory tree with streaming progress.
-func (m *Manager) downloadDirTracked(c *goftp.ServerConn, remotePath, localDir string, j *ManagerJob, baseProgress, maxProgress int, totalBytes *int64, downloaded *int64) error {
-	os.MkdirAll(localDir, 0755)
-
-	if err := c.ChangeDir(remotePath); err != nil {
-		return fmt.Errorf("CWD %s: %v", remotePath, err)
+func (p *progress) add(n int) {
+	if p == nil {
+		return
 	}
-	entries, err := c.List("")
-	if err != nil {
-		return fmt.Errorf("LIST %s: %v", remotePath, err)
-	}
-
-	for _, e := range entries {
-		if e.Name == "." || e.Name == ".." {
-			continue
-		}
-		remoteChild := remotePath + "/" + e.Name
-		localChild := filepath.Join(localDir, e.Name)
-
-		if e.Type == goftp.EntryTypeFolder {
-			if err := m.downloadDirTracked(c, remoteChild, localChild, j, baseProgress, maxProgress, totalBytes, downloaded); err != nil {
-				return err
-			}
-		} else {
-			j.Detail = "Downloading " + e.Name
-			if err := m.downloadSingleFileTracked(c, remoteChild, localChild, j, baseProgress, maxProgress, totalBytes, downloaded); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// downloadSingleFileTracked downloads one file with streaming progress updates.
-func (m *Manager) downloadSingleFileTracked(c *goftp.ServerConn, remotePath, localPath string, j *ManagerJob, baseProgress, maxProgress int, totalBytes *int64, downloaded *int64) error {
-	dir := filepath.Dir(localPath)
-	os.MkdirAll(dir, 0755)
-
-	f, err := os.Create(localPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	resp, err := RetrExisting(c, remotePath)
-	if err != nil {
-		return fmt.Errorf("RETR %s: %v", remotePath, err)
-	}
-	defer resp.Close()
-
-	pw := &progressWriter{
-		writer:       f,
-		job:          j,
-		downloaded:   downloaded,
-		totalBytes:   *totalBytes,
-		baseProgress: baseProgress,
-		maxProgress:  maxProgress,
-	}
-	_, err = io.Copy(pw, resp)
-	return err
-}
-
-// progressWriter wraps an io.Writer and updates job progress/speed on writes.
-type progressWriter struct {
-	writer       io.Writer
-	job          *ManagerJob
-	downloaded   *int64
-	totalBytes   int64
-	baseProgress int
-	maxProgress  int
-	lastUpdate   time.Time
-	windowStart  time.Time
-	windowBytes  int64
-}
-
-func (pw *progressWriter) Write(p []byte) (int, error) {
-	n, err := pw.writer.Write(p)
-	*pw.downloaded += int64(n)
-	pw.windowBytes += int64(n)
-
+	p.done += int64(n)
+	p.windowBytes += int64(n)
 	now := time.Now()
-	if pw.windowStart.IsZero() {
-		pw.windowStart = now
+	if p.windowStart.IsZero() {
+		p.windowStart = now
 	}
+	if now.Sub(p.lastUpdate) < 500*time.Millisecond {
+		return
+	}
+	if p.total > 0 {
+		frac := float64(p.done) / float64(p.total)
+		if frac > 1 {
+			frac = 1
+		}
+		pct := p.base + int(frac*float64(p.max-p.base))
+		p.job.set(func(j *ManagerJob) { j.Progress = pct })
+	}
+	if elapsed := now.Sub(p.windowStart).Seconds(); elapsed > 0.5 {
+		speed := formatSpeed(float64(p.windowBytes) / elapsed)
+		p.job.set(func(j *ManagerJob) { j.Speed = speed })
+		p.windowBytes = 0
+		p.windowStart = now
+	}
+	p.lastUpdate = now
+}
 
-	if now.Sub(pw.lastUpdate) >= 500*time.Millisecond {
-		if pw.totalBytes > 0 {
-			frac := float64(*pw.downloaded) / float64(pw.totalBytes)
-			span := pw.maxProgress - pw.baseProgress
-			pw.job.Progress = pw.baseProgress + int(frac*float64(span))
-		}
-		elapsed := now.Sub(pw.windowStart).Seconds()
-		if elapsed > 0.5 {
-			bps := float64(pw.windowBytes) / elapsed
-			pw.job.Speed = formatSpeed(bps)
-			pw.windowBytes = 0
-			pw.windowStart = now
-		}
-		pw.lastUpdate = now
+func (p *progress) detail(s string) {
+	if p != nil {
+		p.job.set(func(j *ManagerJob) { j.Detail = s })
 	}
+}
+
+type countingReader struct {
+	r io.Reader
+	p *progress
+}
+
+func (c countingReader) Read(b []byte) (int, error) {
+	n, err := c.r.Read(b)
+	c.p.add(n)
 	return n, err
 }
 
-// uploadDirTracked uploads a local directory tree with streaming progress.
-func (m *Manager) uploadDirTracked(c *goftp.ServerConn, localDir, remoteDir string, j *ManagerJob, baseProgress, maxProgress int) error {
-	MkdirAll(c, remoteDir)
+type countingWriter struct {
+	w io.Writer
+	p *progress
+}
 
-	var totalSize int64
-	filepath.Walk(localDir, func(_ string, info os.FileInfo, err error) error {
-		if err == nil && !info.IsDir() {
-			totalSize += info.Size()
-		}
-		return nil
-	})
+func (c countingWriter) Write(b []byte) (int, error) {
+	n, err := c.w.Write(b)
+	c.p.add(n)
+	return n, err
+}
 
-	var uploaded int64
+func uploadFile(fs xboxfs.FS, localPath, remotePath string, p *progress) error {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return fmt.Errorf("open %s: %v", localPath, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	p.detail("Uploading " + info.Name())
+	return fs.Create(remotePath, countingReader{f, p}, info.Size())
+}
+
+func downloadFile(fs xboxfs.FS, remotePath, localPath string, p *progress) error {
+	if err := os.MkdirAll(filepath.Dir(localPath), 0755); err != nil {
+		return fmt.Errorf("create local dir: %v", err)
+	}
+	r, err := fs.Open(remotePath)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	f, err := os.Create(localPath)
+	if err != nil {
+		return fmt.Errorf("create local file: %v", err)
+	}
+	defer f.Close()
+	_, name := xboxfs.Split(remotePath)
+	p.detail("Downloading " + name)
+	_, err = io.Copy(countingWriter{f, p}, r)
+	return err
+}
+
+// uploadTree uploads a local directory tree into remoteDir.
+func uploadTree(fs xboxfs.FS, localDir, remoteDir string, p *progress) error {
+	if err := xboxfs.MkdirAll(fs, remoteDir); err != nil {
+		return err
+	}
+	if p != nil && p.total == 0 {
+		_, p.total = localTreeSize(localDir)
+	}
 	return filepath.Walk(localDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil
 		}
 		rel, _ := filepath.Rel(localDir, path)
-		rel = strings.ReplaceAll(rel, "\\", "/")
-		remote := remoteDir + "/" + rel
-		if info.IsDir() {
-			c.MakeDir(remote)
+		if rel == "." {
 			return nil
 		}
+		remote := remoteDir + "/" + filepath.ToSlash(rel)
+		if info.IsDir() {
+			return fs.Mkdir(remote)
+		}
+		return uploadFile(fs, path, remote, p)
+	})
+}
 
-		j.Detail = "Uploading " + info.Name()
-
-		f, err := os.Open(path)
+// downloadTree downloads a remote directory tree into localDir.
+func downloadTree(fs xboxfs.FS, remoteDir, localDir string, p *progress) error {
+	if err := os.MkdirAll(localDir, 0755); err != nil {
+		return err
+	}
+	entries, err := fs.List(remoteDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		remote := xboxfs.Join(remoteDir, e.Name)
+		local := filepath.Join(localDir, e.Name)
+		if e.Dir {
+			err = downloadTree(fs, remote, local, p)
+		} else {
+			err = downloadFile(fs, remote, local, p)
+		}
 		if err != nil {
 			return err
 		}
-		defer f.Close()
-
-		pr := &managerProgressReader{
-			reader:       f,
-			total:        info.Size(),
-			job:          j,
-			baseBytes:    uploaded,
-			totalAll:     totalSize,
-			baseProgress: baseProgress,
-			maxProgress:  maxProgress,
-		}
-		if err := c.Stor(remote, pr); err != nil {
-			return err
-		}
-		uploaded += info.Size()
-		return nil
-	})
+	}
+	return nil
 }
 
 func formatSpeed(bytesPerSec float64) string {
@@ -1266,131 +937,4 @@ func formatSpeed(bytesPerSec float64) string {
 	default:
 		return fmt.Sprintf("%.0f B/s", bytesPerSec)
 	}
-}
-
-// downloadDirRecursive downloads a remote directory tree to a local path.
-func (m *Manager) downloadDirRecursive(c *goftp.ServerConn, remotePath, localDir string) error {
-	os.MkdirAll(localDir, 0755)
-
-	if err := c.ChangeDir(remotePath); err != nil {
-		return fmt.Errorf("CWD %s: %v", remotePath, err)
-	}
-	entries, err := c.List("")
-	if err != nil {
-		return fmt.Errorf("LIST %s: %v", remotePath, err)
-	}
-
-	for _, e := range entries {
-		if e.Name == "." || e.Name == ".." {
-			continue
-		}
-		remoteChild := remotePath + "/" + e.Name
-		localChild := filepath.Join(localDir, e.Name)
-
-		if e.Type == goftp.EntryTypeFolder {
-			if err := m.downloadDirRecursive(c, remoteChild, localChild); err != nil {
-				return err
-			}
-		} else {
-			if err := m.downloadSingleFile(c, remoteChild, localChild); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// downloadSingleFile downloads one file from FTP to a local path.
-func (m *Manager) downloadSingleFile(c *goftp.ServerConn, remotePath, localPath string) error {
-	dir := filepath.Dir(localPath)
-	os.MkdirAll(dir, 0755)
-
-	f, err := os.Create(localPath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	resp, err := RetrExisting(c, remotePath)
-	if err != nil {
-		return fmt.Errorf("RETR %s: %v", remotePath, err)
-	}
-	defer resp.Close()
-	_, err = io.Copy(f, resp)
-	return err
-}
-
-// uploadDirSimple uploads a local directory tree without progress tracking.
-func (m *Manager) uploadDirSimple(c *goftp.ServerConn, localDir, remoteDir string) error {
-	MkdirAll(c, remoteDir)
-	return filepath.Walk(localDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-		rel, _ := filepath.Rel(localDir, path)
-		rel = strings.ReplaceAll(rel, "\\", "/")
-		remote := remoteDir + "/" + rel
-		if info.IsDir() {
-			c.MakeDir(remote)
-			return nil
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		return c.Stor(remote, f)
-	})
-}
-
-// ── Progress reader for async uploads ─────────────────────────────────
-
-type managerProgressReader struct {
-	reader       io.Reader
-	total        int64
-	written      int64
-	job          *ManagerJob
-	lastLog      time.Time
-	baseBytes    int64 // bytes already counted from prior files in a multi-file upload
-	totalAll     int64 // total bytes across all files (0 = single file mode)
-	baseProgress int   // progress range start (default 0)
-	maxProgress  int   // progress range end (default 100)
-	windowStart  time.Time
-	windowBytes  int64
-}
-
-func (r *managerProgressReader) Read(p []byte) (int, error) {
-	n, err := r.reader.Read(p)
-	r.written += int64(n)
-	r.windowBytes += int64(n)
-
-	now := time.Now()
-	if r.windowStart.IsZero() {
-		r.windowStart = now
-	}
-
-	maxP := r.maxProgress
-	if maxP == 0 {
-		maxP = 100
-	}
-	baseP := r.baseProgress
-
-	if now.Sub(r.lastLog) >= 500*time.Millisecond {
-		if r.totalAll > 0 {
-			overall := r.baseBytes + r.written
-			frac := float64(overall) / float64(r.totalAll)
-			r.job.Progress = baseP + int(frac*float64(maxP-baseP))
-		} else if r.total > 0 {
-			frac := float64(r.written) / float64(r.total)
-			r.job.Progress = baseP + int(frac*float64(maxP-baseP))
-		}
-		elapsed := now.Sub(r.windowStart).Seconds()
-		if elapsed > 0.5 {
-			bps := float64(r.windowBytes) / elapsed
-			r.job.Speed = formatSpeed(bps)
-			r.windowBytes = 0
-			r.windowStart = now
-		}
-		r.lastLog = now
-	}
-	return n, err
 }

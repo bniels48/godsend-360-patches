@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"godsend/app"
+	"godsend/infrastructure/xboxfs"
 	"godsend/models"
 	"godsend/services/content"
 )
@@ -290,14 +291,15 @@ func (d *Deps) scanXboxIndexTitle(work xboxIndexWork) bool {
 	if d.App == nil || d.FTP == nil || d.Pipeline == nil {
 		return false
 	}
-	// Readiness probe: if the lock is held by a transfer, do not queue behind
-	// it. The scan itself acquires the lock blocking, so checking first is
-	// what keeps a scan from parking on a multi-minute upload.
-	probe, err := d.FTP.TryConnectToXboxFTP(work.IP, xboxIndexProbeWait)
+	// Readiness probe: if every way into the console is held (a transfer on
+	// xbdm and something else on FTP), do not queue behind it. The scan
+	// itself waits for a session, so checking first is what keeps a scan
+	// from parking on a multi-minute upload.
+	probe, err := d.FTP.Broker.Open(work.IP, xboxfs.Background, xboxIndexProbeWait)
 	if err != nil {
 		return false
 	}
-	d.FTP.QuitConn(probe)
+	probe.Close()
 
 	contentSvc := &content.Service{App: d.App, FTP: d.FTP, Torrent: d.Pipeline.Torrent}
 	report, err := contentSvc.ScanInstalledContent(work.IP, work.Drive, work.TitleID)

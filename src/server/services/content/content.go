@@ -2,7 +2,6 @@
 package content
 
 import (
-	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -24,10 +23,9 @@ import (
 	"godsend/infrastructure/ftp"
 	"godsend/infrastructure/helpers"
 	"godsend/infrastructure/torrent"
+	"godsend/infrastructure/xboxfs"
 	"godsend/models"
 	"godsend/utils"
-
-	goftp "github.com/jlaffaye/ftp"
 )
 
 // Service handles DLC/TU discovery, scanning, and queueing.
@@ -55,31 +53,23 @@ const godsendMarkerName = ".godsend.json"
 // content folder is a partial or mis-delivered write, not installed content.
 const minXboxPackageSize = 0x400
 
-// ftpReadFile downloads a small remote file via an open FTP connection.
-func (s *Service) ftpReadFile(conn *goftp.ServerConn, path string) ([]byte, error) {
-	r, err := ftp.RetrExisting(conn, path)
-	if err != nil {
-		return nil, err
-	}
-	defer r.Close()
-	return io.ReadAll(r)
+// readFile downloads a small remote file over an open session.
+func (s *Service) readFile(conn xboxfs.FS, path string) ([]byte, error) {
+	return xboxfs.ReadFile(conn, path)
 }
 
-// ftpReadHeader downloads the start of a remote package: enough for the
+// readHeader downloads the start of a remote package: enough for the
 // content type, title ID, and the English display name and description.
 // It used to read 1 KB, which stops just short of the display name at 0x411.
-func (s *Service) ftpReadHeader(conn *goftp.ServerConn, path string) ([]byte, error) {
-	r, err := ftp.RetrExisting(conn, path)
+func (s *Service) readHeader(conn xboxfs.FS, path string) ([]byte, error) {
+	buf, err := conn.ReadHead(path, packageTextEnd)
 	if err != nil {
 		return nil, err
 	}
-	defer r.Close()
-	buf := make([]byte, packageTextEnd)
-	n, _ := io.ReadFull(r, buf)
-	if n < 0x368 {
+	if len(buf) < 0x368 {
 		return nil, fmt.Errorf("header too short")
 	}
-	return buf[:n], nil
+	return buf, nil
 }
 
 // Offsets of the first-locale (English) strings in a LIVE/PIRS/CON header.
@@ -129,8 +119,9 @@ var packageTextCache sync.Map // map[string][2]string
 
 // packageText reads a remote package's display name and description. Small
 // packages are read whole rather than cut off after the header, so no
-// transfer is aborted midway - Aurora's FTP server is touchy about that.
-func (s *Service) packageText(conn *goftp.ServerConn, path string, size int64) (string, string) {
+// transfer is aborted midway - Aurora's FTP server is touchy about that,
+// and over xbdm an early stop costs a reconnect.
+func (s *Service) packageText(conn xboxfs.FS, path string, size int64) (string, string) {
 	key := fmt.Sprintf("%s|%d", strings.ToLower(path), size)
 	if v, ok := packageTextCache.Load(key); ok {
 		pair := v.([2]string)
@@ -139,9 +130,9 @@ func (s *Service) packageText(conn *goftp.ServerConn, path string, size int64) (
 	var h []byte
 	var err error
 	if size > 0 && size <= 512<<10 {
-		h, err = s.ftpReadFile(conn, path)
+		h, err = s.readFile(conn, path)
 	} else {
-		h, err = s.ftpReadHeader(conn, path)
+		h, err = s.readHeader(conn, path)
 	}
 	if err != nil {
 		return "", ""
@@ -153,10 +144,10 @@ func (s *Service) packageText(conn *goftp.ServerConn, path string, size int64) (
 
 // writeContentMarker creates or updates the .godsend.json marker in the
 // Xbox content directory so ScanInstalledContent can recover rich metadata.
-func (s *Service) writeContentMarker(conn *goftp.ServerConn, basePath string, item models.ContentItem) error {
+func (s *Service) writeContentMarker(conn xboxfs.FS, basePath string, item models.ContentItem) error {
 	markerPath := joinFtpPath(basePath, godsendMarkerName)
 	var existing []contentMarker
-	if data, err := s.ftpReadFile(conn, markerPath); err == nil {
+	if data, err := s.readFile(conn, markerPath); err == nil {
 		_ = json.Unmarshal(data, &existing)
 	}
 
@@ -188,16 +179,16 @@ func (s *Service) writeContentMarker(conn *goftp.ServerConn, basePath string, it
 	if err != nil {
 		return err
 	}
-	if err := conn.Stor(markerPath, bytes.NewReader(data)); err != nil {
+	if err := xboxfs.WriteFile(conn, markerPath, data); err != nil {
 		return err
 	}
-	// The read above used to be a bare RETR, which on a first install fails
-	// with 550 and leaves its data connection queued on Aurora's passive port.
-	// Every later transfer in the session then received the previous one's
-	// bytes: this marker stored nothing and the package stored this JSON.
-	// ftpReadFile now checks existence first; verifying here catches anything
-	// else that shifts a session.
-	return ftp.VerifyRemoteSize(conn, markerPath, int64(len(data)))
+	// A shifted Aurora session (see xboxfs ftp Open) once stored this marker
+	// empty and the package as JSON. Verifying catches anything that still
+	// shifts a session.
+	if got, err := conn.Size(markerPath); err == nil && got != int64(len(data)) {
+		return fmt.Errorf("console reports %d bytes for %s, expected %d", got, markerPath, len(data))
+	}
+	return nil
 }
 
 // ContentTypeNames maps Xbox content type hex to human-readable names.
@@ -264,25 +255,19 @@ func joinFtpPath(parts ...string) string {
 // ScanInstalledContent lists all DLC and TUs already present on the Xbox
 // under /{drive}/Content/0000000000000000/{titleID}/.
 func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.InstalledContentReport, error) {
-	conn, err := s.FTP.ConnectWithRetry(xboxIP)
+	conn, err := s.FTP.Broker.OpenRetry(xboxIP, xboxfs.Read)
 	if err != nil {
 		return nil, err
 	}
-	// Closure so a mid-scan reconnect (see below) still cleans up the
-	// currently-held conn on return - `defer s.FTP.QuitConn(conn)` would
-	// capture the original pointer and leak the replacement.
-	defer func() { s.FTP.QuitConn(conn) }()
+	// Closure so a mid-scan reconnect (see below) still closes the session
+	// held at return, not the first one.
+	defer func() { conn.Close() }()
 
 	driveClean := strings.TrimSuffix(drive, ":")
 	base := fmt.Sprintf("/%s/Content/0000000000000000/%s", driveClean, strings.ToUpper(titleID))
-	s.App.Logf("CONTENT SCAN: drive=%s base=%s", drive, base)
+	s.App.Logf("CONTENT SCAN (%s): drive=%s base=%s", conn.Backend(), drive, base)
 
-	// Xbox FTP servers may ignore absolute paths in List(); navigate first.
-	if err := conn.ChangeDir(base); err != nil {
-		s.App.Logf("CONTENT SCAN: ChangeDir error for %s: %v", base, err)
-		return &models.InstalledContentReport{TitleID: strings.ToUpper(titleID)}, nil
-	}
-	entries, err := conn.List("")
+	entries, err := conn.List(base)
 	if err != nil {
 		s.App.Logf("CONTENT SCAN: list error for %s: %v", base, err)
 		return &models.InstalledContentReport{TitleID: strings.ToUpper(titleID)}, nil
@@ -294,11 +279,11 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
 		// Aurora's FTP server has been observed to stall when consecutive
 		// data-channel (PASV) opens happen too quickly. Give the server a
 		// brief breather between subfolder lists.
-		if idx > 0 {
+		if idx > 0 && conn.Backend() == "ftp" {
 			time.Sleep(150 * time.Millisecond)
 		}
 		s.App.Logf("CONTENT SCAN: processing entry %s", e.Name)
-		if e.Type != goftp.EntryTypeFolder {
+		if !e.Dir {
 			s.App.Logf("CONTENT SCAN: skipping non-folder %s", e.Name)
 			continue
 		}
@@ -307,42 +292,36 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
 			s.App.Logf("CONTENT SCAN: skipping non-hex folder %s", e.Name)
 			continue
 		}
-		if err := conn.ChangeDir(joinFtpPath(base, e.Name)); err != nil {
-			s.App.Logf("CONTENT SCAN: ChangeDir error for %s: %v", joinFtpPath(base, e.Name), err)
-			continue
-		}
-		// Bounded-time List so a stalled subfolder cannot hang the whole scan.
-		subFiles, listErr := listWithTimeout(conn, 8*time.Second)
-		if listErr != nil {
+		folder := joinFtpPath(base, e.Name)
+		subFiles, listErr := conn.List(folder)
+		if listErr != nil && !xboxfs.IsNotExist(listErr) {
 			// Aurora's FTP server intermittently stalls on consecutive PASV
-			// data-channel opens within the same session. Drop the poisoned
-			// conn and retry the subfolder once with a fresh connection - the
-			// first List on a brand-new conn reliably succeeds.
-			s.App.Logf("CONTENT SCAN: List timeout for %s - reconnecting and retrying", e.Name)
-			s.FTP.QuitConn(conn)
-			newConn, rerr := s.FTP.ConnectWithRetry(xboxIP)
+			// data-channel opens within one session; the backend aborts a
+			// stalled LIST. Retry the folder once on a fresh session - the
+			// first List on a new session reliably succeeds.
+			s.App.Logf("CONTENT SCAN: List failed for %s (%v) - reconnecting and retrying", e.Name, listErr)
+			conn.Close()
+			newConn, rerr := s.FTP.Broker.OpenRetry(xboxIP, xboxfs.Read)
 			if rerr != nil {
 				s.App.Logf("CONTENT SCAN: reconnect failed: %v", rerr)
-				conn = nil
+				conn = closedSession{}
 				break
 			}
 			conn = newConn
-			if err := conn.ChangeDir(joinFtpPath(base, e.Name)); err != nil {
-				s.App.Logf("CONTENT SCAN: ChangeDir after reconnect failed for %s: %v", e.Name, err)
-				continue
+			subFiles, listErr = conn.List(folder)
+			if listErr == nil {
+				s.App.Logf("CONTENT SCAN: reconnect recovered %s (%d entries)", e.Name, len(subFiles))
 			}
-			subFiles, listErr = listWithTimeout(conn, 8*time.Second)
-			if listErr != nil {
-				s.App.Logf("CONTENT SCAN: List still failed after reconnect for %s: %v", e.Name, listErr)
-				continue
-			}
-			s.App.Logf("CONTENT SCAN: reconnect recovered %s (%d entries)", e.Name, len(subFiles))
+		}
+		if listErr != nil {
+			s.App.Logf("CONTENT SCAN: List failed for %s: %v", folder, listErr)
+			continue
 		}
 		var size int64
 		var fileNames []string
 		var hasMarker bool
 		for _, sf := range subFiles {
-			if sf.Type == goftp.EntryTypeFile {
+			if !sf.Dir {
 				// Skip GODsend marker files; Xbox ignores them.
 				if strings.EqualFold(sf.Name, godsendMarkerName) {
 					hasMarker = true
@@ -374,8 +353,8 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
 		// subfolder just to learn the file is missing.
 		markersByFile := map[string]contentMarker{}
 		if hasMarker {
-			markerPath := joinFtpPath(".", godsendMarkerName)
-			if data, err := s.ftpReadFile(conn, markerPath); err == nil {
+			markerPath := joinFtpPath(folder, godsendMarkerName)
+			if data, err := s.readFile(conn, markerPath); err == nil {
 				var markers []contentMarker
 				if json.Unmarshal(data, &markers) == nil {
 					for _, m := range markers {
@@ -391,19 +370,13 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
 			}
 		}
 
-		// Change back to base directory for next iteration
-		if err := conn.ChangeDir(base); err != nil {
-			s.App.Logf("CONTENT SCAN: failed to change back to base: %v", err)
-			// Continue anyway - next iteration will try to change dir and likely fail
-		}
-
 		// Determine true content type: trust folder name for known types, but
 		// read file header when the folder name is an unknown / non-DLC/TU type.
 		s.App.Logf("CONTENT SCAN: determining true CT for folder %s (ct=%s)", e.Name, ct)
 		trueCT := ct
 		if item.FileName != "" && ct != "00000002" && ct != "00000001" && !isTUContentType(ct) {
 			headerPath := joinFtpPath(base, e.Name, item.FileName)
-			if h, err := s.ftpReadHeader(conn, headerPath); err == nil {
+			if h, err := s.readHeader(conn, headerPath); err == nil {
 				_, headerCT := parseXboxHeaderBytes(h)
 				if headerCT != "" {
 					s.App.Logf("CONTENT SCAN: header says ct=%s for folder %s", headerCT, ct)
@@ -431,7 +404,7 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
 			// filename via tuMetaFromFiles so a single-file folder produces a
 			// clean "Title Update vN" label.
 			for _, sf := range subFiles {
-				if sf.Type != goftp.EntryTypeFile {
+				if sf.Dir {
 					continue
 				}
 				if strings.EqualFold(sf.Name, godsendMarkerName) ||
@@ -448,7 +421,7 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
 				}
 				bare := strings.TrimSuffix(sf.Name, ".disabled")
 				active := !strings.HasSuffix(strings.ToLower(sf.Name), ".disabled")
-				display, _ := tuMetaFromFiles([]*goftp.Entry{{Name: bare, Type: goftp.EntryTypeFile, Size: sf.Size}})
+				display, _ := tuMetaFromFiles([]xboxfs.Entry{{Name: bare, Size: sf.Size}})
 				tuItem := models.ContentItem{
 					TitleID:     strings.ToUpper(titleID),
 					ContentType: trueCT,
@@ -483,7 +456,7 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
 			// 00009000 is a non-standard content type seen in some Minerva/
 			// No-Intro DLC archives - the file header confirms it.
 			for _, sf := range subFiles {
-				if sf.Type != goftp.EntryTypeFile {
+				if sf.Dir {
 					continue
 				}
 				if strings.EqualFold(sf.Name, godsendMarkerName) ||
@@ -551,35 +524,40 @@ func (s *Service) ScanInstalledContent(xboxIP, drive, titleID string) (*models.I
 // filename is "inactive". When activating, every other non-disabled sibling
 // in the same folder is renamed to `.disabled` so only one TU is active.
 func (s *Service) SetTUActive(xboxIP, drive, titleID, contentType, fileName string, setActive bool) error {
-	conn, err := s.FTP.ConnectWithRetry(xboxIP)
+	conn, err := s.FTP.Broker.OpenRetry(xboxIP, xboxfs.Read)
 	if err != nil {
 		return err
 	}
-	// Closure so a reconnect below still quits the live connection - a plain
-	// defer evaluated the original pointer and leaked the reconnected slot.
-	defer func() { s.FTP.QuitConn(conn) }()
+	defer func() { conn.Close() }()
 	if err := s.setTUActiveWithConn(conn, drive, titleID, contentType, fileName, setActive); err == nil {
 		return nil
 	}
-	// One reconnect retry on a stalled session (Aurora FTP failure mode).
-	s.FTP.QuitConn(conn)
-	retry, rerr := s.FTP.ConnectWithRetry(xboxIP)
+	// One retry on a fresh session (Aurora FTP stalls).
+	conn.Close()
+	retry, rerr := s.FTP.Broker.OpenRetry(xboxIP, xboxfs.Read)
 	if rerr != nil {
+		conn = closedSession{}
 		return rerr
 	}
 	conn = retry
 	return s.setTUActiveWithConn(conn, drive, titleID, contentType, fileName, setActive)
 }
 
-// setTUActiveWithConn is the core of SetTUActive on an already-held FTP
-// session. The upload paths use it directly: they already own the console's
-// per-IP connection slot, and ConnectWithRetry would deadlock on it.
+// closedSession stands in for a session that could not be reopened, so a
+// deferred Close stays safe.
+type closedSession struct{ xboxfs.FS }
+
+func (closedSession) Close() error { return nil }
+
+// setTUActiveWithConn is the core of SetTUActive on an already-open session.
+// The upload paths use it directly: they already hold a session, and opening
+// another for the same console could wait on the slot they hold.
 // RegisterFTPHooks installs content-specific behaviour on the FTP layer so a
 // retried install behaves like a first-attempt one. Without it a title update
 // that only succeeded on retry would leave its older siblings active too.
 // Call once at startup.
 func RegisterFTPHooks(a *app.App) {
-	ftp.ContentPostTransferHook = func(conn *goftp.ServerConn, drive, titleID, contentType, fileName string) error {
+	ftp.ContentPostTransferHook = func(conn xboxfs.FS, drive, titleID, contentType, fileName string) error {
 		if !isTUContentType(contentType) {
 			return nil
 		}
@@ -609,44 +587,35 @@ func (s *Service) scheduleContentRetry(queueKey, gameDir string, req models.Cont
 	s.FTP.SchedulePendingFTP(job)
 }
 
-func (s *Service) setTUActiveWithConn(conn *goftp.ServerConn, drive, titleID, contentType, fileName string, setActive bool) error {
+func (s *Service) setTUActiveWithConn(conn xboxfs.FS, drive, titleID, contentType, fileName string, setActive bool) error {
 	driveClean := strings.TrimSuffix(drive, ":")
 	folder := fmt.Sprintf("/%s/Content/0000000000000000/%s/%s",
 		driveClean, strings.ToUpper(titleID), strings.ToLower(contentType))
+	at := func(name string) string { return joinFtpPath(folder, name) }
 
 	bare := strings.TrimSuffix(fileName, ".disabled")
 	disabled := bare + ".disabled"
 
-	// Aurora's FTP server replies "550 No such directory" to commands with
-	// absolute paths in some configurations; CD into the folder first and
-	// operate on bare filenames.
-	if err := conn.ChangeDir(folder); err != nil {
-		s.App.Logf("CONTENT SET-ACTIVE: ChangeDir %s: %v", folder, err)
-		return err
-	}
-
 	if setActive {
 		// Rename the target back to bare if it's currently disabled.
-		// (Ignore "550" / file-not-found - the user may have clicked twice.)
-		_ = conn.Rename(disabled, bare)
+		// (Ignore not-found - the user may have clicked twice.)
+		_ = conn.Rename(at(disabled), at(bare))
 
 		// Deactivate every other active TU file in this folder.
-		entries, err := listWithTimeout(conn, 8*time.Second)
+		entries, err := conn.List(folder)
 		if err != nil {
+			s.App.Logf("CONTENT SET-ACTIVE: list %s: %v", folder, err)
 			return err
 		}
 		for _, e := range entries {
-			if e.Type != goftp.EntryTypeFile {
-				continue
-			}
-			if strings.EqualFold(e.Name, bare) {
+			if e.Dir || strings.EqualFold(e.Name, bare) {
 				continue
 			}
 			lower := strings.ToLower(e.Name)
 			if strings.HasSuffix(lower, ".disabled") || strings.HasPrefix(lower, ".godsend") {
 				continue
 			}
-			if rerr := conn.Rename(e.Name, e.Name+".disabled"); rerr != nil {
+			if rerr := conn.Rename(at(e.Name), at(e.Name+".disabled")); rerr != nil {
 				s.App.Logf("CONTENT SET-ACTIVE: failed to disable sibling %s: %v", e.Name, rerr)
 			} else {
 				s.App.Logf("CONTENT SET-ACTIVE: disabled sibling %s", e.Name)
@@ -657,47 +626,22 @@ func (s *Service) setTUActiveWithConn(conn *goftp.ServerConn, drive, titleID, co
 	}
 
 	// Deactivating: rename bare → .disabled.
-	if err := conn.Rename(bare, disabled); err != nil {
+	if err := conn.Rename(at(bare), at(disabled)); err != nil {
 		return fmt.Errorf("rename to disabled failed: %v", err)
 	}
 	s.App.Logf("CONTENT SET-ACTIVE: deactivated %s in %s", bare, folder)
 	return nil
 }
 
-// listWithTimeout runs conn.List("") under a hard deadline so a stalled
-// PASV data-channel open (a known Aurora FTP failure mode after several
-// consecutive listings) can't hang the whole scan indefinitely.
-//
-// On timeout the goroutine running List may continue to leak in the
-// background until the FTP server eventually responds or the connection is
-// closed by the caller's QuitConn - both are bounded by the deferred Quit.
-func listWithTimeout(conn *goftp.ServerConn, d time.Duration) ([]*goftp.Entry, error) {
-	type result struct {
-		entries []*goftp.Entry
-		err     error
-	}
-	done := make(chan result, 1)
-	go func() {
-		e, err := conn.List("")
-		done <- result{e, err}
-	}()
-	select {
-	case r := <-done:
-		return r.entries, r.err
-	case <-time.After(d):
-		return nil, fmt.Errorf("List timed out after %s", d)
-	}
-}
-
 // tuMetaFromFiles derives a TU display name (from the highest TUxx file) and
 // whether the TU is "active" (any file present) from an already-fetched FTP
-// listing. Avoids a second ChangeDir/List on the same folder, which Aurora's
-// FTP server has been observed to stall on.
-func tuMetaFromFiles(entries []*goftp.Entry) (string, bool) {
+// listing. Avoids a second List on the same folder, which Aurora's FTP
+// server has been observed to stall on.
+func tuMetaFromFiles(entries []xboxfs.Entry) (string, bool) {
 	var bestVer int
 	var fileCount int
 	for _, e := range entries {
-		if e.Type != goftp.EntryTypeFile {
+		if e.Dir {
 			continue
 		}
 		fileCount++
@@ -1306,13 +1250,13 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn 
 			drive := strings.TrimSuffix(xboxConn.Drive, ":")
 			base := fmt.Sprintf("/%s/Content/0000000000000000/%s/%s", drive, strings.ToUpper(req.TitleID), strings.ToUpper(req.ContentType))
 			s.App.LogStatus(queueKey, "Processing", fmt.Sprintf("FTP uploading to %s…", base))
-			fc, err := s.FTP.ConnectWithRetry(xboxConn.IP)
+			fc, err := s.FTP.Broker.OpenRetry(xboxConn.IP, xboxfs.Transfer)
 			if err != nil {
 				s.scheduleContentRetry(queueKey, gameDir, req, xboxConn, err)
 				return nil
 			}
-			defer s.FTP.QuitConn(fc)
-			ftp.MkdirAll(fc, base)
+			defer fc.Close()
+			_ = xboxfs.MkdirAll(fc, base)
 			info, _ := os.Stat(localPath)
 			// Pre-upload marker (see queueViaTorrent for rationale): leaves a
 			// dedup breadcrumb if the upload stalls partway.
@@ -1330,18 +1274,18 @@ func (s *Service) QueueContentDownload(req models.ContentQueueRequest, xboxConn 
 			// under req.GameName created a second queue entry, named after the
 			// game (or blank), that never received a finished state.
 			if err := s.FTP.UploadFile(fc, localPath, base+"/"+fileName, queueKey, &xfer, info.Size(), 1, 1, time.Now(), new(float64)); err != nil {
-				// Release this console's FTP slot before the retry worker
+				// Release this console's session before the retry worker
 				// tries to take it, then hand the install to the same
 				// persisted queue that games use.
-				s.FTP.QuitConn(fc)
+				fc.Close()
 				s.scheduleContentRetry(queueKey, gameDir, req, xboxConn, err)
 				return nil
 			}
 			// A fresh TU must leave exactly one active file: disable every
 			// existing bare TU sibling so the library page doesn't show two
 			// "Active" rows (the old scan truth: any bare file = active).
-			// Uses the already-held connection - ConnectWithRetry here would
-			// deadlock on this console's per-IP FTP slot.
+			// Uses the session already held: opening another for the same
+			// console could wait on the slot this one holds.
 			if isTUContentType(req.ContentType) {
 				if aerr := s.setTUActiveWithConn(fc, drive, req.TitleID, req.ContentType, fileName, true); aerr != nil {
 					s.App.Logf("CONTENT QUEUE: post-upload TU activation failed: %v", aerr)
@@ -1442,13 +1386,13 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
 		drive := strings.TrimSuffix(xboxConn.Drive, ":")
 		base := fmt.Sprintf("/%s/Content/0000000000000000/%s/%s", drive, destTitleID, typeDir)
 		s.App.LogStatus(queueKey, "Processing", fmt.Sprintf("FTP uploading to %s…", base))
-		fc, err := s.FTP.ConnectWithRetry(xboxConn.IP)
+		fc, err := s.FTP.Broker.OpenRetry(xboxConn.IP, xboxfs.Transfer)
 		if err != nil {
 			s.App.LogStatus(queueKey, "Error", fmt.Sprintf("FTP connect: %v", err))
 			return err
 		}
-		defer s.FTP.QuitConn(fc)
-		ftp.MkdirAll(fc, base)
+		defer fc.Close()
+		_ = xboxfs.MkdirAll(fc, base)
 		info, _ := os.Stat(contentFile)
 		// Pre-upload marker - written BEFORE the bytes go up so a stalled or
 		// aborted upload still leaves a breadcrumb tying the partial file on
@@ -1480,7 +1424,7 @@ func (s *Service) queueViaTorrent(req models.ContentQueueRequest, xboxConn *mode
 			Size:        info.Size(),
 		})
 		// Same single-active guarantee for the torrent path (Minerva TUs),
-		// reusing the held connection (per-IP slot is already taken).
+		// reusing the held session.
 		if isTUContentType(typeDir) {
 			if aerr := s.setTUActiveWithConn(fc, drive, destTitleID, typeDir, finalName, true); aerr != nil {
 				s.App.Logf("CONTENT QUEUE: post-upload TU activation failed: %v", aerr)
@@ -1668,12 +1612,12 @@ func (s *Service) installFromArchive(req models.ContentQueueRequest, xboxConn *m
 	}
 
 	drive := strings.TrimSuffix(xboxConn.Drive, ":")
-	fc, err := s.FTP.ConnectWithRetry(xboxConn.IP)
+	fc, err := s.FTP.Broker.OpenRetry(xboxConn.IP, xboxfs.Transfer)
 	if err != nil {
 		s.App.LogStatus(queueKey, "Error", fmt.Sprintf("FTP connect: %v", err))
 		return err
 	}
-	defer s.FTP.QuitConn(fc)
+	defer fc.Close()
 	for n, pkg := range packages {
 		name := filepath.Base(pkg.path)
 		// The header says which game a package belongs to; that is where the
@@ -1687,7 +1631,7 @@ func (s *Service) installFromArchive(req models.ContentQueueRequest, xboxConn *m
 		}
 		base := fmt.Sprintf("/%s/Content/0000000000000000/%s/%s", drive, destTitleID, pkg.typeDir)
 		s.App.LogStatus(queueKey, "Processing", fmt.Sprintf("FTP uploading %d/%d to %s…", n+1, len(packages), base))
-		ftp.MkdirAll(fc, base)
+		_ = xboxfs.MkdirAll(fc, base)
 		info, _ := os.Stat(pkg.path)
 		item := models.ContentItem{
 			TitleID: destTitleID, ContentType: pkg.typeDir, FileName: name,

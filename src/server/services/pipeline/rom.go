@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"godsend/app"
 	ftppkg "godsend/infrastructure/ftp"
@@ -89,19 +88,9 @@ func (s *Service) ProcessROM(gameName, sysid string) {
 		drive := strings.TrimSuffix(xboxConn.Drive, ":")
 		remotePath := "/" + drive + "/" + strings.ReplaceAll(xboxROMPath, "\\", "/")
 
-		fc, err := s.FTP.ConnectWithRetry(xboxConn.IP)
+		err := s.FTP.UploadFiles(xboxConn.IP, []ftppkg.Upload{{Local: romFile, Remote: remotePath + romFileName}}, gameName)
 		if err != nil {
-			s.App.LogStatus(gameName, "Error", fmt.Sprintf("FTP: %v", err))
-			return
-		}
-		defer s.FTP.QuitConn(fc)
-		ftppkg.MkdirAll(fc, strings.TrimSuffix(remotePath, "/"))
-
-		info, _ := os.Stat(romFile)
-		var xfer int64
-		if err := s.FTP.UploadFile(fc, romFile, remotePath+romFileName, gameName,
-			&xfer, info.Size(), 1, 1, time.Now(), new(float64)); err != nil {
-			s.App.LogStatus(gameName, "Error", fmt.Sprintf("FTP upload: %v", err))
+			s.App.LogStatus(gameName, "Error", fmt.Sprintf("Transfer: %v", err))
 		} else {
 			os.RemoveAll(gameDir)
 			s.App.LogStatus(gameName, "Ready", "FTP Transfer Complete!")
