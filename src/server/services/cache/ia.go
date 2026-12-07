@@ -35,6 +35,7 @@ func (s *IAService) SaveCacheToDisk(platform string, games []string, entries map
 		Games:       games,
 		GameEntries: entries,
 		BuildTime:   time.Now(),
+		Collections: append([]string(nil), app.IACollections[platform]...),
 	}
 	data, err := json.MarshalIndent(pc, "", "  ")
 	if err != nil {
@@ -46,6 +47,67 @@ func (s *IAService) SaveCacheToDisk(platform string, games []string, entries map
 		return
 	}
 	s.App.Logf("CACHE: Saved %s (%d games) to disk", platform, len(games))
+}
+
+// missingCollections lists the platform's collections that a loaded cache does
+// not cover: ones absent from the saved list, or, for a cache saved before the
+// list was recorded, ones with no cached entries at all.
+func missingCollections(pc models.PlatformCache, current []string) []string {
+	have := map[string]bool{}
+	for _, c := range pc.Collections {
+		have[c] = true
+	}
+	if len(pc.Collections) == 0 {
+		for _, e := range pc.GameEntries {
+			have[e.CollectionID] = true
+		}
+	}
+	var missing []string
+	for _, c := range current {
+		if !have[c] {
+			missing = append(missing, c)
+		}
+	}
+	return missing
+}
+
+// addMissingCollections fetches only the collections a cached platform lacks
+// (for example one added in an update) and merges them in, instead of
+// rebuilding every collection.
+func (s *IAService) addMissingCollections(platform string, missing []string) {
+	s.App.Logf("CACHE: %s is missing %d collection(s) (%s) - fetching them", platform, len(missing), strings.Join(missing, ", "))
+	newEntries := map[string]models.IAGameEntry{}
+	var names []string
+	for _, coll := range missing {
+		entries, err := s.FetchIACollectionEntries(coll)
+		if err != nil {
+			s.App.Logf("CACHE WARN [%s]: %v", platform, err)
+			return // keep the old cache file as it is; the next start tries again
+		}
+		for _, e := range entries {
+			name := strings.TrimSuffix(e.FileName, filepath.Ext(e.FileName))
+			newEntries[strings.ToLower(name)] = e
+			names = append(names, name)
+		}
+		s.App.Logf("CACHE [%s]: %s added (%d files)", platform, coll, len(entries))
+	}
+	s.App.IAGameCacheMu.Lock()
+	games := append(append([]string(nil), s.App.IAGameCache[platform]...), names...)
+	sort.Strings(games)
+	s.App.IAGameCache[platform] = games
+	s.App.IAGameCacheMu.Unlock()
+	s.App.GameEntryMapMu.Lock()
+	for k, v := range newEntries {
+		s.App.GameEntryMap[k] = v
+	}
+	merged := map[string]models.IAGameEntry{}
+	for _, g := range games {
+		if e, ok := s.App.GameEntryMap[strings.ToLower(g)]; ok {
+			merged[strings.ToLower(g)] = e
+		}
+	}
+	s.App.GameEntryMapMu.Unlock()
+	s.SaveCacheToDisk(platform, games, merged)
 }
 
 // LoadCacheFromDisk returns true if a usable cache was loaded.
@@ -73,6 +135,9 @@ func (s *IAService) LoadCacheFromDisk(platform string) bool {
 	s.App.GameEntryMapMu.Unlock()
 
 	s.SetBuildState(platform, "ready", int32(len(pc.Games)), int32(len(pc.Games)))
+	if missing := missingCollections(pc, app.IACollections[platform]); len(missing) > 0 {
+		go s.addMissingCollections(platform, missing)
+	}
 	return true
 }
 

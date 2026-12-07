@@ -23,6 +23,9 @@ type PlatformCache struct {
 	Games       []string               `json:"games"`
 	GameEntries map[string]IAGameEntry `json:"game_entries"` // lower(name) -> entry
 	BuildTime   time.Time              `json:"build_time"`
+	// Collections is the collection list this cache was built from, so a cache
+	// made before a collection was added is rebuilt instead of reused.
+	Collections []string `json:"collections,omitempty"`
 }
 
 // BuildState tracks live progress of a cache build.

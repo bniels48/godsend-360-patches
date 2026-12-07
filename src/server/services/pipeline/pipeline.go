@@ -79,8 +79,7 @@ func (s *Service) ProcessLocalISO(gameName, isoPath string) {
 				s.FTP.SchedulePendingFTP(job)
 				return
 			}
-			os.RemoveAll(gameDir)
-			s.App.LogFTPComplete(gameName, "", xboxConn.IP)
+			s.completeXEX(gameName, xexDir, gameDir, folderName, xboxConn)
 		} else {
 			partName := fmt.Sprintf("%s_Part1.7z", safeName)
 			if err := utils.CreateZipFromDir(xexDir, filepath.Join(gameDir, partName)); err != nil {
@@ -174,6 +173,7 @@ func (s *Service) ProcessGame(gameName, platform string) {
 		s.App.LogStatus(gameName, "Error", fmt.Sprintf("Download: %v", err))
 		return
 	}
+	s.keepOriginal(gameName, archivePath, entry.FileName)
 
 	installType := s.App.LookupInstallType(gameName)
 
@@ -213,8 +213,7 @@ func (s *Service) ProcessGame(gameName, platform string) {
 				}
 				s.FTP.SchedulePendingFTP(job)
 			} else {
-				os.RemoveAll(gameDir)
-				s.App.LogFTPComplete(gameName, "", xboxConn.IP)
+				s.completeXEX(gameName, xexFolder, gameDir, folderName, xboxConn)
 			}
 		} else {
 			partName := fmt.Sprintf("%s_Part1.7z", safeName)
@@ -298,9 +297,7 @@ func (s *Service) finalizeGODNamed(gameName, safeName, gameDir, godDir, titleID,
 			s.FTP.SchedulePendingFTP(job)
 			return
 		}
-		os.RemoveAll(godDir)
-		os.RemoveAll(gameDir)
-		s.App.LogFTPComplete(gameName, titleID, xboxConn.IP)
+		s.completeGOD(gameName, godDir, gameDir, titleID, mediaID, resolvedName, xboxConn)
 	} else {
 		s.App.LogStatus(gameName, "Processing", "Archiving for HTTP transfer...")
 		titleID, mediaID, err := helpers.BucketAndZip(s.App, godDir, gameDir, gameName, safeName)

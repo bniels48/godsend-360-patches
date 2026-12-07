@@ -16,6 +16,7 @@ import (
 	httpintf "godsend/interfaces/http"
 	"godsend/models"
 	"godsend/services/cache"
+	"godsend/services/content"
 	"godsend/services/local"
 	"godsend/services/pipeline"
 )
@@ -39,6 +40,9 @@ func main() {
 	dlSvc := &download.Service{App: a}
 	ftpSvc := &ftp.Service{App: a}
 	ftpMgr := ftp.NewManager(a, ftpSvc)
+	// Lets a retried content install finish the job properly (activating a
+	// new title update) without the FTP layer importing the content service.
+	content.RegisterFTPHooks(a)
 	torrentSvc := &torrent.Service{
 		App:                a,
 		DarwinCandidatesFn: darwinAria2cExtraCandidates,

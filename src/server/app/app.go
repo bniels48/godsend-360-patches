@@ -20,6 +20,7 @@ type App struct {
 	GodsendExeDir    string // directory containing the godsend binary
 	TorrentTempDir   string // aria2c Minerva download staging (default ToolsDir/Temp/torrent-dl)
 	TransferDir      string // local ISO folder
+	DownloadsDir     string // copies of original downloads, next to TransferDir (GODSEND_DOWNLOADS)
 	SaveBackupDir    string // save-game backup folder
 	PendingFTPDir    string
 	ServerIP         string
@@ -98,6 +99,9 @@ type App struct {
 	GamePartsMap    sync.Map
 	XboxConnections sync.Map
 	InstallTypeMap  sync.Map
+	// KeepOriginalMap holds the games whose downloaded archive is also kept
+	// in DownloadsDir (set per request by /trigger?keep_original=1).
+	KeepOriginalMap sync.Map
 }
 
 // NewApp creates an App with initialised maps.

@@ -76,7 +76,7 @@ func (s *Service) processContentInstallFromISO(gameName, safeName, isoPath strin
 
 	if xboxConn != nil && xboxConn.Mode == "ftp" {
 		s.App.LogStatus(gameName, "Processing", "FTP Transfer starting...")
-		if err := s.FTP.TransferContent(contentDir, xboxConn, gameName, titleID); err != nil {
+		if err := s.FTP.TransferContent(contentDir, xboxConn, gameName, titleID, ""); err != nil {
 			s.App.Logf("FTP: initial content transfer failed for %s: %v - scheduling for retry", gameName, err)
 			gameDir := filepath.Join(s.App.ToolsDir, "Ready", safeName)
 			job := ftp.PendingFTPJob{
@@ -93,8 +93,7 @@ func (s *Service) processContentInstallFromISO(gameName, safeName, isoPath strin
 			s.FTP.SchedulePendingFTP(job)
 			return titleID
 		}
-		os.RemoveAll(contentDir)
-		s.App.LogFTPComplete(gameName, titleID, xboxConn.IP)
+		s.completeContent(gameName, contentDir, titleID, xboxConn)
 	} else {
 		gameDir := filepath.Join(s.App.ToolsDir, "Ready", safeName)
 		os.MkdirAll(gameDir, 0755)
@@ -152,6 +151,7 @@ func (s *Service) ProcessGenericGame(gameName string) {
 		s.App.LogStatus(gameName, "Error", fmt.Sprintf("Download: %v", err))
 		return
 	}
+	s.keepOriginal(gameName, archivePath, entry.FileName)
 	defer os.Remove(archivePath)
 
 	s.App.LogStatus(gameName, "Processing", "Extracting archive...")
@@ -191,8 +191,7 @@ func (s *Service) ProcessGenericGame(gameName string) {
 				}
 				s.FTP.SchedulePendingFTP(job)
 			} else {
-				os.RemoveAll(gameDir)
-				s.App.LogFTPComplete(gameName, "", xboxConn.IP)
+				s.completeXEX(gameName, xexFolder, gameDir, folderName, xboxConn)
 			}
 		} else {
 			partName := fmt.Sprintf("%s_Part1.7z", safeName)
@@ -389,6 +388,7 @@ func (s *Service) ProcessDigital(gameName, platform string) {
 		s.App.LogStatus(gameName, "Error", fmt.Sprintf("Download: %v", err))
 		return
 	}
+	s.keepOriginal(gameName, archivePath, entry.FileName)
 	defer os.Remove(archivePath)
 
 	s.App.LogStatus(gameName, "Processing", "Extracting...")

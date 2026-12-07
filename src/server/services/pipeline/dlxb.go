@@ -107,6 +107,7 @@ func (s *Service) ProcessDlxbGame(gameName string, entry models.DlxbEntry, platf
 				s.App.LogStatus(gameName, "Error", fmt.Sprintf("Disc %d download failed: %v", d.number, err))
 				return
 			}
+			s.keepOriginal(gameName, path, filepath.Base(path))
 			paths = append(paths, path)
 		}
 		if len(paths) == 0 {
@@ -687,8 +688,7 @@ func (s *Service) transferXEXFolderNamed(gameName, safeName, gameDir, xexFolder,
 			s.FTP.SchedulePendingFTP(job)
 			return true
 		}
-		os.RemoveAll(gameDir)
-		s.App.LogFTPComplete(gameName, "", xboxConn.IP)
+		s.completeXEX(gameName, xexFolder, gameDir, folderName, xboxConn)
 		return false
 	}
 	partName := fmt.Sprintf("%s_Part1.7z", safeName)

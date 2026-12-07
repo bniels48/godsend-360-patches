@@ -1,4 +1,4 @@
-// ini.go - game manifest (INI) writing and GOD folder naming helpers.
+// ini.go - game manifest (INI) writing helpers.
 package pipeline
 
 import (
@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"godsend/infrastructure/helpers"
 	"godsend/services"
 )
 
@@ -123,12 +122,4 @@ func (s *Service) updateGameINI_ROM(gameDir, gameName, archiveName, romPath stri
 // Iso2GodResolveDisplayTitle maps Title ID → display string for the LIVE CON header.
 func Iso2GodResolveDisplayTitle(titleID uint32) string {
 	return services.LookupTitleName(fmt.Sprintf("%08X", titleID))
-}
-
-// GodFolderName returns the directory name to use inside the GOD folder.
-func GodFolderName(titleID string) string {
-	if name := services.LookupTitleName(titleID); name != "" {
-		return helpers.SanitizeFilename(name) + " - " + titleID
-	}
-	return "Title - " + titleID
 }

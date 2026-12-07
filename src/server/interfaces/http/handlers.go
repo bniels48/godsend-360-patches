@@ -362,6 +362,11 @@ func (d *Deps) handleTrigger(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		installType = "god"
 	}
 	d.App.InstallTypeMap.Store(gameName, installType)
+	if v := strings.TrimSpace(r.URL.Query().Get("keep_original")); v == "1" || strings.EqualFold(v, "true") {
+		d.App.KeepOriginalMap.Store(gameName, true)
+	} else {
+		d.App.KeepOriginalMap.Delete(gameName)
+	}
 	d.App.SuppressedJobs.Delete(gameName)
 
 	if status, exists := d.App.JobQueue.Load(gameName); exists {

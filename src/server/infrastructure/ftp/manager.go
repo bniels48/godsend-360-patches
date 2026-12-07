@@ -292,7 +292,7 @@ func (m *Manager) DownloadFile(ip, remotePath, localPath string) error {
 		return fmt.Errorf("create local file: %v", err)
 	}
 	defer f.Close()
-	resp, err := c.Retr(remotePath)
+	resp, err := RetrExisting(c, remotePath)
 	if err != nil {
 		return fmt.Errorf("RETR %s: %v", remotePath, err)
 	}
@@ -501,7 +501,7 @@ func (m *Manager) runBatchOps(c *goftp.ServerConn, ops []BatchOp) []BatchResult 
 				results[i] = BatchResult{OK: false, Error: err.Error()}
 				continue
 			}
-			resp, err := c.Retr(p)
+			resp, err := RetrExisting(c, p)
 			if err != nil {
 				f.Close()
 				results[i] = BatchResult{OK: false, Error: err.Error()}
@@ -517,7 +517,7 @@ func (m *Manager) runBatchOps(c *goftp.ServerConn, ops []BatchOp) []BatchResult 
 			}
 
 		case "download_base64":
-			resp, err := c.Retr(p)
+			resp, err := RetrExisting(c, p)
 			if err != nil {
 				results[i] = BatchResult{OK: false, Error: err.Error()}
 			} else {
@@ -553,6 +553,8 @@ func (m *Manager) runBatchOps(c *goftp.ServerConn, ops []BatchOp) []BatchResult 
 			r := strings.NewReader(string(data))
 			if err := c.Stor(p, r); err != nil {
 				results[i] = BatchResult{OK: false, Error: err.Error()}
+			} else if verr := VerifyRemoteSize(c, p, int64(len(data))); verr != nil {
+				results[i] = BatchResult{OK: false, Error: verr.Error()}
 			} else {
 				results[i] = BatchResult{OK: true}
 			}
@@ -1146,7 +1148,7 @@ func (m *Manager) downloadSingleFileTracked(c *goftp.ServerConn, remotePath, loc
 		return err
 	}
 	defer f.Close()
-	resp, err := c.Retr(remotePath)
+	resp, err := RetrExisting(c, remotePath)
 	if err != nil {
 		return fmt.Errorf("RETR %s: %v", remotePath, err)
 	}
@@ -1308,7 +1310,7 @@ func (m *Manager) downloadSingleFile(c *goftp.ServerConn, remotePath, localPath 
 		return err
 	}
 	defer f.Close()
-	resp, err := c.Retr(remotePath)
+	resp, err := RetrExisting(c, remotePath)
 	if err != nil {
 		return fmt.Errorf("RETR %s: %v", remotePath, err)
 	}

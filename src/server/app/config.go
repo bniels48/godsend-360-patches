@@ -123,6 +123,9 @@ var IACollections = map[string][]string{
 		"XBOX_360_DLC_1", "XBOX_360_DLC_2", "XBOX_360_DLC_3",
 		"XBOX_360_DLC_4", "XBOX_360_DLC_5", "XBOX_360_DLC_6",
 		"XBOX_360_XBLA_DLC",
+		// Login-gated: per-game DLC packs as RAR files (Microsoft Xbox 360 -
+		// Game Collection [DLC]). Needs an Internet Archive sign-in.
+		"msx360gcdlc",
 	},
 	"xblig": {
 		"XBOX_360_XBLIG_1", "XBOX_360_XBLIG_2",
@@ -326,6 +329,16 @@ func (a *App) SetupPaths() error {
 	}
 	if err := os.MkdirAll(a.TransferDir, 0755); err != nil {
 		return err
+	}
+
+	a.DownloadsDir = filepath.Join(filepath.Dir(a.TransferDir), "Downloads")
+	if v := strings.TrimSpace(os.Getenv("GODSEND_DOWNLOADS")); v != "" {
+		abs, err := filepath.Abs(v)
+		if err != nil {
+			return fmt.Errorf("GODSEND_DOWNLOADS: %w", err)
+		}
+		a.DownloadsDir = abs
+		a.Logf("[INFO] Downloads folder (GODSEND_DOWNLOADS): %s", a.DownloadsDir)
 	}
 
 	a.SaveBackupDir = a.TransferDir // default: same as transfer folder

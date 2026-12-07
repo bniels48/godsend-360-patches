@@ -42,6 +42,7 @@ func (s *Service) ProcessMinervaGame(gameName string, entry models.MinervaEntry,
 		s.App.LogStatus(gameName, "Error", fmt.Sprintf("Minerva torrent: %v", err))
 		return
 	}
+	s.keepOriginal(gameName, archivePath, filepath.Base(archivePath))
 
 	installType := s.App.LookupInstallType(gameName)
 	s.processDownloadedArchive(gameName, safeName, archivePath, installType, xboxConn, nil)
@@ -73,6 +74,7 @@ func (s *Service) ProcessMinervaGenericGame(gameName string, entry models.Minerv
 		s.App.LogStatus(gameName, "Error", fmt.Sprintf("Minerva torrent: %v", err))
 		return
 	}
+	s.keepOriginal(gameName, archivePath, filepath.Base(archivePath))
 
 	s.App.LogStatus(gameName, "Processing", "Extracting archive...")
 	extDir := filepath.Join(s.App.ToolsDir, "Temp", safeName+"_mgext")
@@ -128,8 +130,7 @@ func (s *Service) ProcessMinervaGenericGame(gameName string, entry models.Minerv
 			}
 			s.FTP.SchedulePendingFTP(job)
 		} else {
-			os.RemoveAll(gameDir)
-			s.App.LogFTPComplete(gameName, "", xboxConn.IP)
+			s.completeXEX(gameName, xexFolder, gameDir, folderName, xboxConn)
 		}
 	} else {
 		partName := fmt.Sprintf("%s_Part1.7z", safeName)
@@ -169,6 +170,7 @@ func (s *Service) ProcessMinervaDigital(gameName string, entry models.MinervaEnt
 		s.App.LogStatus(gameName, "Error", fmt.Sprintf("Minerva torrent: %v", err))
 		return
 	}
+	s.keepOriginal(gameName, archivePath, filepath.Base(archivePath))
 
 	s.App.LogStatus(gameName, "Processing", "Extracting...")
 	extDir := filepath.Join(s.App.ToolsDir, "Temp", safeName+"_mdext")
