@@ -2,7 +2,7 @@
 # Weekly GODsend-360 release refresh.
 #
 # Rebuilds the version currently in package.json, uploads all 12 release
-# artifacts to Cloudflare R2, repoints the download links in readme.md +
+# artifacts to Cloudflare R2, repoints the download links in
 # docs/headless-setup.md + docs/index.html (the site's platform cards), pushes,
 # and deletes the older R2 versions and the local dist/.
 #
@@ -190,10 +190,10 @@ for f in "${FILES[@]}"; do
 done
 
 # --- 4. Repoint the download links -----------------------------------------------
-python3 -I scripts/patch-release-links.py "$LINKS" readme.md docs/headless-setup.md docs/index.html
+python3 -I scripts/patch-release-links.py "$LINKS" docs/headless-setup.md docs/index.html
 
 # --- 5. Commit + push ------------------------------------------------------------
-if git diff --quiet -- readme.md docs/headless-setup.md docs/index.html; then
+if git diff --quiet -- docs/headless-setup.md docs/index.html; then
   log "download links already current - nothing to commit"
 else
   git commit -q -m "docs: publish ${V} downloads to Cloudflare R2
@@ -201,7 +201,7 @@ else
 One host, versioned keys: the links stay valid until the next version, so no
 weekly mirror refresh is needed any more.
 
-Co-Authored-By: Claude Code <noreply@anthropic.com>" -- readme.md docs/headless-setup.md docs/index.html
+Co-Authored-By: Claude Code <noreply@anthropic.com>" -- docs/headless-setup.md docs/index.html
   git push -q github main || die "git push failed - links are committed locally but not published"
   log "pushed refreshed ${V} links"
 fi

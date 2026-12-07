@@ -7,6 +7,16 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [2.16.5] - 2026-12-07
+
+### Changed
+- New `README.md` written for this project. It replaces the copied readme, so
+  the original's donation badges, Discord invite, download table and links are
+  gone. Credit and license notices stay in a Credits section.
+- `scripts/refresh-release-links.sh` no longer patches the readme.
+
+---
+
 ## [2.16.4] - 2026-12-07
 
 ### Removed
