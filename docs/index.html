@@ -1,629 +1,99 @@
-<!doctype html>
-<html lang="en" class="scroll-smooth">
+<!DOCTYPE html>
+<html lang="en">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="theme-color" content="#020617" />
-
-  <title>GODsend 360 - Xbox 360 game manager for Aurora · Free, no account</title>
-  <meta name="description" content="GODsend 360 is a free, open-source Xbox 360 game manager for Aurora. Browse Minerva Archive and Internet Archive, convert ISO to GOD on the fly, push DLC, Title Updates, and save backups over FTP - all from one desktop app. Windows, macOS, and Linux." />
-  <meta name="keywords" content="Xbox 360, Aurora dashboard, RGH, JTAG, ISO to GOD, GOD format, Xbox 360 homebrew, BadUpdate, BadAvatar, Minerva Archive, Xbox 360 FTP, Xbox 360 DLC, Xbox 360 title updates, Xbox 360 save backup, GODsend, GODsend 360" />
-  <meta name="author" content="ghosty99" />
-  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
-  <meta name="color-scheme" content="dark" />
-
-  <meta name="google-site-verification" content="Q90_T8LAnz_gisT6M1_0dTO8Uq3RZCZl7ID3rXvo1qw" />
-  <link rel="canonical" href="https://ghostyshell.github.io/GODSend-360/" />
-  <link rel="icon" href="/GODSend-360/site/logo.svg" type="image/svg+xml" />
-  <link rel="apple-touch-icon" href="/GODSend-360/site/icon.png" />
-  <link rel="manifest" href="/GODSend-360/site/site.webmanifest" />
-  <link rel="sitemap" type="application/xml" href="/GODSend-360/sitemap.xml" />
-
-  <!-- Open Graph -->
-  <meta property="og:type" content="website" />
-  <meta property="og:site_name" content="GODsend 360" />
-  <meta property="og:title" content="GODsend 360 - Xbox 360 game manager for Aurora" />
-  <meta property="og:description" content="Free, open-source Xbox 360 game manager. Convert ISO to GOD on the fly, push DLC, Title Updates, and save backups to your console - no account needed." />
-  <meta property="og:url" content="https://ghostyshell.github.io/GODSend-360/" />
-  <meta property="og:image" content="https://ghostyshell.github.io/GODSend-360/site/og-image.jpg" />
-  <meta property="og:image:alt" content="GODsend 360 hero - neon green Xbox 360 game manager on a synthwave grid" />
-  <meta property="og:image:width" content="1200" />
-  <meta property="og:image:height" content="630" />
-  <meta property="og:locale" content="en_US" />
-
-  <!-- Twitter Card -->
-  <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="GODsend 360 - Xbox 360 game manager for Aurora" />
-  <meta name="twitter:description" content="Free, open-source Xbox 360 game manager. Convert ISO to GOD on the fly, push DLC, Title Updates, and save backups - no account needed." />
-  <meta name="twitter:image" content="https://ghostyshell.github.io/GODSend-360/site/og-image.jpg" />
-  <meta name="twitter:image:alt" content="GODsend 360 hero artwork" />
-
-  <!-- Performance hints -->
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="dns-prefetch" href="https://github.com" />
-  <link rel="dns-prefetch" href="https://covers.debrid.in" />
-
-  <!-- Fonts -->
-  <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Russo+One&family=Chakra+Petch:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Russo+One&family=Chakra+Petch:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" />
-
-  <!-- Compiled Tailwind, built from this file by scripts/build-site-css.sh.
-       A prebuilt stylesheet instead of the Play CDN: no in-browser compiler,
-       no third-party runtime dependency, no flash of unstyled content. -->
-  <link rel="stylesheet" href="/GODSend-360/site/tailwind.css" />
-  <noscript><style>
-    @media (max-width: 1023px) {
-      #nav-toggle { display: none; }
-      /* The header row is pinned at 64px; let it grow when the links wrap.
-         !important because Tailwind's h-16 and flex utilities out-specify this. */
-      header nav { height: auto !important; flex-wrap: wrap !important; row-gap: 4px; padding-top: 12px; padding-bottom: 12px; }
-      #primary-nav { display: flex; position: static; flex-direction: row; flex-wrap: wrap; gap: 14px; padding: 8px 0 0; width: 100%; }
-    }
-  </style></noscript>
-
-  <!-- JSON-LD: SoftwareApplication -->
-  <script type="application/ld+json">
-  {
-    "@context": "https://schema.org",
-    "@type": "SoftwareApplication",
-    "name": "GODsend 360",
-    "alternateName": "GODsend-360",
-    "applicationCategory": "GameApplication",
-    "applicationSubCategory": "Game Management",
-    "operatingSystem": "Windows, macOS, Linux",
-    "url": "https://ghostyshell.github.io/GODSend-360/",
-    "downloadUrl": "https://github.com/ghostyshell/GODSend-360",
-    "softwareVersion": "2.14.5",
-    "license": "https://github.com/ghostyshell/GODSend-360/blob/main/LICENSE",
-    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
-    "author": { "@type": "Person", "name": "ghosty99", "url": "https://github.com/ghostyshell" },
-    "description": "A free, open-source Xbox 360 game manager for the Aurora dashboard. Browse Minerva Archive and Internet Archive, convert ISO to GOD on the fly, and push DLC, Title Updates, and save backups to a console over FTP.",
-    "image": "https://ghostyshell.github.io/GODSend-360/site/og-image.jpg",
-    "featureList": [
-      "ISO to GOD conversion (pure Go, no external tools)",
-      "Minerva Archive BitTorrent source - no account required",
-      "Internet Archive parallel HTTP source",
-      "DLC and Title Update management with active-TU toggle",
-      "Save game browse, restore, and bulk profile backup",
-      "Xbox Library viewer with cover art and drive management",
-      "FTP Manager - full Xbox filesystem browser",
-      "BadAvatar USB builder for the BadUpdate exploit",
-      "Aurora Asset Editor (RXEA cover/background/banner/icon)"
-    ]
-  }
-  </script>
-
-  <!-- JSON-LD: FAQ -->
-  <script type="application/ld+json">
-  {
-    "@context": "https://schema.org",
-    "@type": "FAQPage",
-    "mainEntity": [
-      {
-        "@type": "Question",
-        "name": "Do I need an account to use GODsend 360?",
-        "acceptedAnswer": { "@type": "Answer", "text": "No. Minerva Archive works over BitTorrent with no login. An Internet Archive account is optional - only useful as a fallback for titles Minerva does not carry." }
-      },
-      {
-        "@type": "Question",
-        "name": "What Xbox 360 hardware do I need?",
-        "acceptedAnswer": { "@type": "Answer", "text": "A console running the Aurora dashboard with its FTP server enabled. That typically means an RGH or JTAG console, or a stock console with a hardware-free exploit such as BadUpdate (see the BadAvatar USB tool below)." }
-      },
-      {
-        "@type": "Question",
-        "name": "Does it run on macOS and Linux?",
-        "acceptedAnswer": { "@type": "Answer", "text": "Yes. GODsend 360 ships as a Windows installer, a portable Windows .exe, Apple Silicon and Intel DMGs, and Linux AppImages for x64 and arm64. The Go backend can also run headlessly on a NAS or home server." }
-      },
-      {
-        "@type": "Question",
-        "name": "Where do my downloads go before transfer?",
-        "acceptedAnswer": { "@type": "Answer", "text": "Into a writable runtime folder (Transfer / Ready / Temp / cache) under your user data directory. ISOs are converted to GOD in Temp, staged in Ready, and FTP'd to the Xbox. If the console goes offline mid-transfer, jobs are persisted and retried automatically." }
-      },
-      {
-        "@type": "Question",
-        "name": "Can I back up profiles and save games?",
-        "acceptedAnswer": { "@type": "Answer", "text": "Yes. Settings → Save Game Backup pulls every profile package and every per-game save for every profile on the connected console into a local archive folder, organised by gamertag." }
-      },
-      {
-        "@type": "Question",
-        "name": "Is the source code open?",
-        "acceptedAnswer": { "@type": "Answer", "text": "Yes. The code lives at github.com/ghostyshell/GODSend-360 under an open-source licence. Contributions, issues, and discussion are welcome." }
-      }
-    ]
-  }
-  </script>
-
-  <!-- JSON-LD: Organization / Project -->
-  <script type="application/ld+json">
-  {
-    "@context": "https://schema.org",
-    "@type": "WebSite",
-    "name": "GODsend 360",
-    "url": "https://ghostyshell.github.io/GODSend-360/",
-    "publisher": { "@type": "Person", "name": "ghosty99", "url": "https://github.com/ghostyshell" }
-  }
-  </script>
-
-    <style>
-    /* Base colors so the page stays legible if the Tailwind CDN is blocked or slow. */
-    /* Heading scale fallback; utility classes still win when Tailwind loads. */
-    h1 { font-size: clamp(2.25rem, 5vw, 3.75rem); line-height: 1.1; }
-    h2 { font-size: clamp(1.875rem, 3vw, 2.25rem); line-height: 1.2; }
-    h3 { font-size: 1.25rem; line-height: 1.3; }
-    html, body { background: #020617; color: #F1F5F9; }
-    /* Skip-link & a11y */
-    .sr-only-focusable:not(:focus) { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
-
-    /* Synthwave grid background */
-    .grid-bg {
-      background-image: linear-gradient(to bottom, rgba(2,6,23,0) 0%, rgba(2,6,23,0.92) 78%, #020617 100%);
-    }
-
-    /* Neon text glow */
-    .neon-green  { color: #22C55E; }
-    .neon-magenta{ color: #A855F7; }
-
-    /* Solid accent on the hero headline */
-    .sweep {
-      color: #22C55E;
-    }
-
-    /* Card hover lift */
-    .lift { transition: transform .25s ease, box-shadow .25s ease, border-color .25s ease; }
-    .lift:hover { transform: translateY(-4px); border-color: rgba(34,197,94,0.45); box-shadow: 0 14px 40px -18px rgba(0,0,0,0.65); }
-
-    /* Mock browser frame (used for "screenshot" placeholders) */
-    .mock-frame { background: linear-gradient(180deg, #0B1120 0%, #050912 100%); }
-    .mock-dot   { width: 10px; height: 10px; border-radius: 999px; display: inline-block; }
-
-    /* Mobile navigation: a disclosure panel under the header. */
-    @media (max-width: 1023px) {
-      #primary-nav.open {
-        display: flex; flex-direction: column; align-items: stretch; gap: 0;
-        position: absolute; top: 100%; left: 0; right: 0; z-index: 30;
-        background: #020617; border-bottom: 1px solid rgba(255,255,255,.08);
-        padding: 8px 20px 14px; box-shadow: 0 24px 48px -24px #000;
-      }
-      #primary-nav.open li a { display: block; padding: 11px 2px; font-size: 15px; border-top: 1px solid rgba(255,255,255,.06); }
-      #primary-nav.open li:first-child a { border-top: 0; }
-    }
-    #nav-toggle span { transition: transform .18s ease, opacity .18s ease; }
-    #nav-toggle[aria-expanded="true"] span:nth-child(1) { transform: translateY(7px) rotate(45deg); }
-    #nav-toggle[aria-expanded="true"] span:nth-child(2) { opacity: 0; }
-    #nav-toggle[aria-expanded="true"] span:nth-child(3) { transform: translateY(-7px) rotate(-45deg); }
-
-    /* Keyboard focus and sticky-header anchor offset. */
-    :focus-visible { outline: 2px solid #22C55E; outline-offset: 3px; border-radius: 4px; }
-    section[id], main [id] { scroll-margin-top: 80px; }
-
-    /* Reduce motion */
-    @media (prefers-reduced-motion: reduce) {
-      html, html.scroll-smooth { scroll-behavior: auto !important; }
-      .sweep { animation: none; background-position: 0 0; }
-      * { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
-    }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GODsend 360: a self-hosted game manager for RGH and JTAG Xbox 360</title>
+<meta name="description" content="Self-hosted Xbox 360 game manager with a built-in web console. Installs games over xbdm or FTP, and manages DLC, title updates and saves.">
+<link rel="canonical" href="https://bniels48.github.io/godsend-360-patches/">
+<link rel="icon" type="image/svg+xml" href="site/favicon.svg">
+<style>
+:root{--bg:#0b1210;--panel:#121c18;--line:#1f2f29;--text:#e6efe9;--dim:#9db0a7;--accent:#3ddc84}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+a{color:var(--accent)}
+.wrap{max-width:960px;margin:0 auto;padding:0 20px}
+header{border-bottom:1px solid var(--line)}
+header .wrap{display:flex;align-items:center;justify-content:space-between;height:60px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;text-decoration:none;color:var(--text)}
+.brand img{width:28px;height:28px}
+nav a{margin-left:18px;color:var(--dim);text-decoration:none}
+nav a:hover{color:var(--accent)}
+.hero{padding:72px 0 48px}
+h1{font-size:clamp(2rem,5vw,3.2rem);line-height:1.15;margin:0 0 16px}
+.hero p{font-size:1.15rem;color:var(--dim);max-width:640px;margin:0 0 28px}
+.btn{display:inline-block;padding:12px 22px;border-radius:8px;background:var(--accent);color:#06130c;font-weight:700;text-decoration:none;margin-right:10px}
+.btn.alt{background:none;color:var(--text);border:1px solid var(--line)}
+section{padding:40px 0}
+h2{font-size:1.6rem;margin:0 0 20px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px}
+.card h3{margin:0 0 8px;font-size:1.05rem;color:var(--accent)}
+.card p{margin:0;color:var(--dim)}
+ol{padding-left:22px}li{margin-bottom:10px}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;overflow-x:auto;font-size:.9rem}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+footer{border-top:1px solid var(--line);padding:28px 0;color:var(--dim);font-size:.9rem}
+.skip{position:absolute;left:-999px}.skip:focus{left:10px;top:10px;background:var(--accent);color:#000;padding:6px 10px}
+</style>
 </head>
-
-<body class="bg-ink-950 text-slate-100 font-body antialiased selection:bg-neon-green/30 selection:text-white">
-
-  <a href="#main" class="sr-only-focusable absolute z-50 top-3 left-3 bg-neon-green text-ink-950 px-3 py-2 rounded font-display tracking-wide">Skip to content</a>
-
-  <!-- NAV -->
-  <header class="sticky top-0 z-40 backdrop-blur bg-ink-950/70 border-b border-white/5">
-    <nav aria-label="Primary" class="max-w-7xl mx-auto px-5 md:px-8 h-16 flex items-center justify-between">
-      <a href="#" class="flex items-center gap-3 group">
-        <img src="/GODSend-360/site/icon.png" alt="" width="36" height="36" class="w-9 h-9" decoding="async" />
-        <span class="font-display tracking-wider text-lg">GODsend <span class="neon-green">360</span></span>
-      </a>
-      <ul id="primary-nav" class="hidden lg:flex items-center gap-7 text-sm">
-        <li><a href="#features" class="hover:text-neon-green transition">Features</a></li>
-        <li><a href="#how" class="hover:text-neon-green transition">How it works</a></li>
-        <li><a href="#downloads" class="hover:text-neon-green transition">Downloads</a></li>
-        <li><a href="#faq" class="hover:text-neon-green transition">FAQ</a></li>
-        <li><a href="video-guides.html" class="hover:text-neon-green transition">Video guides</a></li>
-        <li class="lg:hidden"><a href="https://github.com/ghostyshell/GODSend-360" rel="noopener" class="hover:text-neon-green transition">Source on GitHub</a></li>
-      </ul>
-      <div class="flex items-center gap-3">
-        <button id="nav-toggle" type="button" aria-expanded="false" aria-controls="primary-nav" aria-label="Menu"
-          class="lg:hidden inline-flex flex-col justify-center gap-[5px] w-10 h-10 px-[10px] rounded-md border border-white/10 bg-white/5">
-          <span class="block h-0.5 w-full rounded bg-slate-100"></span>
-          <span class="block h-0.5 w-full rounded bg-slate-100"></span>
-          <span class="block h-0.5 w-full rounded bg-slate-100"></span>
-        </button>
-        <a href="https://github.com/ghostyshell/GODSend-360" rel="noopener" class="hidden lg:inline-flex items-center gap-2 text-sm text-slate-300 hover:text-white transition">
-          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.7.5.5 5.7.5 12c0 5.1 3.3 9.4 7.9 10.9.6.1.8-.3.8-.6v-2c-3.2.7-3.9-1.5-3.9-1.5-.5-1.3-1.3-1.7-1.3-1.7-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.7 1.3 3.4 1 .1-.8.4-1.3.8-1.6-2.6-.3-5.3-1.3-5.3-5.8 0-1.3.5-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.1 0 0 1-.3 3.2 1.2.9-.3 1.9-.4 2.9-.4s2 .1 2.9.4c2.2-1.5 3.2-1.2 3.2-1.2.6 1.6.2 2.8.1 3.1.7.8 1.2 1.8 1.2 3.1 0 4.5-2.7 5.5-5.3 5.8.4.4.8 1.1.8 2.2v3.2c0 .3.2.7.8.6 4.6-1.5 7.9-5.8 7.9-10.9C23.5 5.7 18.3.5 12 .5z"/></svg>
-          <span>Source</span>
-        </a>
-        <a href="#downloads" class="inline-flex items-center gap-2 bg-neon-green text-ink-950 font-display tracking-wide px-4 py-2 rounded-md shadow-neon-green hover:brightness-110 transition">
-          Download
-        </a>
-      </div>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header>
+  <div class="wrap">
+    <a class="brand" href="./"><img src="site/favicon.svg" alt="">GODsend 360</a>
+    <nav aria-label="Main">
+      <a href="#features">Features</a>
+      <a href="#start">Get started</a>
+      <a href="https://github.com/bniels48/godsend-360-patches">GitHub</a>
     </nav>
-  </header>
-
-  <main id="main">
-
-    <!-- HERO -->
-    <section aria-labelledby="hero-title" class="relative grid-bg scanlines overflow-hidden">
-      <div class="absolute inset-0 -z-10 opacity-50" aria-hidden="true">
-        <div class="absolute -top-40 -left-32 w-[42rem] h-[42rem] rounded-full bg-neon-magenta/20 blur-3xl"></div>
-        <div class="absolute -bottom-40 -right-32 w-[42rem] h-[42rem] rounded-full bg-neon-green/20 blur-3xl"></div>
-      </div>
-
-      <div class="max-w-7xl mx-auto px-5 md:px-8 pt-20 pb-28 md:pt-28 md:pb-36">
-        <div class="grid lg:grid-cols-12 gap-10 items-center">
-          <div class="lg:col-span-7">
-            <p class="font-mono text-xs uppercase tracking-[0.3em] text-neon-green mb-5">v2.14.5 · Windows · macOS · Linux</p>
-            <h1 id="hero-title" class="font-display text-4xl md:text-6xl leading-[1.05] tracking-tight">
-              The Xbox 360 game manager <br class="hidden md:block" />
-              your <span class="sweep">Aurora dashboard</span> deserves.
-            </h1>
-            <p class="mt-6 text-lg md:text-xl text-slate-300 max-w-2xl">
-              Browse Minerva Archive and Internet Archive, convert <strong>ISO → GOD</strong> on the fly, and push DLC, Title Updates, and save backups to your console over FTP - from one open-source desktop app. <span class="text-neon-green">It runs on your own machine, with no accounts, tags or telemetry.</span>
-            </p>
-            <div class="mt-8 flex flex-wrap items-center gap-4">
-              <a href="#downloads" class="inline-flex items-center gap-2 bg-neon-green text-ink-950 font-display tracking-wide px-6 py-3 rounded-md shadow-neon-green hover:brightness-110 transition cursor-pointer">
-                <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
-                Download GODsend 360
-              </a>
-              <a href="https://github.com/ghostyshell/GODSend-360" rel="noopener" class="inline-flex items-center gap-2 border border-white/15 hover:border-neon-magenta px-6 py-3 rounded-md font-display tracking-wide hover:text-white transition cursor-pointer">
-                <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.7.5.5 5.7.5 12c0 5.1 3.3 9.4 7.9 10.9.6.1.8-.3.8-.6v-2c-3.2.7-3.9-1.5-3.9-1.5-.5-1.3-1.3-1.7-1.3-1.7-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.7 1.3 3.4 1 .1-.8.4-1.3.8-1.6-2.6-.3-5.3-1.3-5.3-5.8 0-1.3.5-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.1 0 0 1-.3 3.2 1.2.9-.3 1.9-.4 2.9-.4s2 .1 2.9.4c2.2-1.5 3.2-1.2 3.2-1.2.6 1.6.2 2.8.1 3.1.7.8 1.2 1.8 1.2 3.1 0 4.5-2.7 5.5-5.3 5.8.4.4.8 1.1.8 2.2v3.2c0 .3.2.7.8.6 4.6-1.5 7.9-5.8 7.9-10.9C23.5 5.7 18.3.5 12 .5z"/></svg>
-                Star on GitHub
-              </a>
-            </div>
-            <dl class="mt-12 grid grid-cols-3 gap-4 md:gap-8 max-w-2xl">
-              <div class="border-l-2 border-neon-green/50 pl-4">
-                <dt class="font-mono text-[11px] uppercase tracking-widest text-slate-400">Libraries</dt>
-                <dd class="font-display text-2xl mt-1">25k+</dd>
-                <p class="text-xs text-slate-400 mt-1">Minerva + IA combined</p>
-              </div>
-              <div class="border-l-2 border-neon-magenta/50 pl-4">
-                <dt class="font-mono text-[11px] uppercase tracking-widest text-slate-400">Tools</dt>
-                <dd class="font-display text-2xl mt-1">0</dd>
-                <p class="text-xs text-slate-400 mt-1">External binaries required</p>
-              </div>
-              <div class="border-l-2 border-neon-cyan/50 pl-4" style="border-color:rgba(34,211,238,0.5)">
-                <dt class="font-mono text-[11px] uppercase tracking-widest text-slate-400">Cost</dt>
-                <dd class="font-display text-2xl mt-1">$0</dd>
-                <p class="text-xs text-slate-400 mt-1">Free &amp; open-source</p>
-              </div>
-            </dl>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- TRUST BAR -->
-    <section aria-label="At a glance" class="border-y border-white/5 bg-ink-900/60">
-      <div class="max-w-7xl mx-auto px-5 md:px-8 py-6 grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
-        <div class="flex items-center gap-3">
-          <span class="font-display text-neon-green">●</span>
-          <span><strong class="font-display">Zero account</strong> for Minerva</span>
-        </div>
-        <div class="flex items-center gap-3">
-          <span class="font-display text-neon-magenta">●</span>
-          <span><strong class="font-display">Pure-Go</strong> ISO → GOD</span>
-        </div>
-        <div class="flex items-center gap-3">
-          <span class="font-display" style="color:#22D3EE">●</span>
-          <span><strong class="font-display">FTP-resilient</strong> retries</span>
-        </div>
-        <div class="flex items-center gap-3">
-          <span class="font-display text-neon-green">●</span>
-          <span><strong class="font-display">Open source</strong>, MIT-spirited</span>
-        </div>
-      </div>
-    </section>
-
-    <!-- FEATURES -->
-    <section id="features" aria-labelledby="features-title" class="max-w-7xl mx-auto px-5 md:px-8 py-24">
-      <header class="max-w-3xl">
-        <p class="font-mono text-xs uppercase tracking-[0.3em] text-neon-magenta">Features</p>
-        <h2 id="features-title" class="font-display text-3xl md:text-5xl mt-3">Everything an Aurora console needs, in one window.</h2>
-        <p class="mt-4 text-slate-300">No dual-booting between iso2god, FTP clients, asset editors, and save tools. GODsend 360 bundles the entire flow - download → convert → install → patch → back up - and runs the same way on Windows, macOS, and Linux.</p>
-      </header>
-
-      <ul role="list" class="mt-12 grid md:grid-cols-2 lg:grid-cols-3 gap-5">
-        <li class="lift bg-ink-900/70 border border-white/10 rounded-xl p-6">
-          <div class="w-10 h-10 rounded-lg bg-neon-green/15 text-neon-green flex items-center justify-center mb-4" aria-hidden="true">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 8-2 9a2 2 0 0 1-2 1.6H7A2 2 0 0 1 5 17l-2-9"/><path d="M3 8h18"/><path d="m9 5 1.5-2h3L15 5"/></svg>
-          </div>
-          <h3 class="font-display text-lg">ISO → GOD, natively</h3>
-          <p class="mt-2 text-slate-300 text-sm">Pure-Go converter built in. No iso2god-rs binary, no Wine, no third-party tools. Probe disc metadata, convert, and FTP the result in one job.</p>
-        </li>
-        <li class="lift bg-ink-900/70 border border-white/10 rounded-xl p-6">
-          <div class="w-10 h-10 rounded-lg bg-neon-magenta/15 text-neon-magenta flex items-center justify-center mb-4" aria-hidden="true">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0Z"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18"/><path d="M12 3a14 14 0 0 0 0 18"/></svg>
-          </div>
-          <h3 class="font-display text-lg">Minerva Archive - no account</h3>
-          <p class="mt-2 text-slate-300 text-sm">BitTorrent via bundled aria2c. Pulls only the file you asked for. Internet Archive stays available as a chunked-HTTP fallback for missing titles.</p>
-        </li>
-        <li class="lift bg-ink-900/70 border border-white/10 rounded-xl p-6">
-          <div class="w-10 h-10 rounded-lg bg-neon-green/15 text-neon-green flex items-center justify-center mb-4" aria-hidden="true">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v6H4z"/><path d="M4 14h16v6H4z"/><path d="M8 7h.01"/><path d="M8 17h.01"/></svg>
-          </div>
-          <h3 class="font-display text-lg">FTP that survives a reboot</h3>
-          <p class="mt-2 text-slate-300 text-sm">Per-IP semaphores, stall watchdog, TCP keepalive, and persistent pending-FTP queue. If the console disappears mid-transfer, the job comes back - no re-downloads.</p>
-        </li>
-        <li class="lift bg-ink-900/70 border border-white/10 rounded-xl p-6">
-          <div class="w-10 h-10 rounded-lg bg-neon-magenta/15 text-neon-magenta flex items-center justify-center mb-4" aria-hidden="true">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/><path d="M9 21V9"/></svg>
-          </div>
-          <h3 class="font-display text-lg">DLC &amp; Title Updates</h3>
-          <p class="mt-2 text-slate-300 text-sm">Browse Minerva / IA / XboxUnity sources side-by-side with what's already installed. One-click activate-a-TU swaps siblings to <code class="font-mono text-xs text-neon-green">.disabled</code> automatically.</p>
-        </li>
-        <li class="lift bg-ink-900/70 border border-white/10 rounded-xl p-6">
-          <div class="w-10 h-10 rounded-lg bg-neon-green/15 text-neon-green flex items-center justify-center mb-4" aria-hidden="true">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"/><path d="M17 21v-8H7v8"/><path d="M7 3v5h8"/></svg>
-          </div>
-          <h3 class="font-display text-lg">Save backup, profile-first</h3>
-          <p class="mt-2 text-slate-300 text-sm">One click bulk-pulls every profile package and every save for every profile on the console - organised by gamertag, with names resolved via XboxUnity → XboxDB → embedded list.</p>
-        </li>
-        <li class="lift bg-ink-900/70 border border-white/10 rounded-xl p-6">
-          <div class="w-10 h-10 rounded-lg bg-neon-magenta/15 text-neon-magenta flex items-center justify-center mb-4" aria-hidden="true">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v16H4z"/><path d="M4 9h16"/><circle cx="8" cy="14" r="2"/></svg>
-          </div>
-          <h3 class="font-display text-lg">BadAvatar USB builder</h3>
-          <p class="mt-2 text-slate-300 text-sm">Format a large FAT32 USB (no 32 GB Windows ceiling) and stage the BadStick BadUpdate payload - Proto, FreestyleDash, and Aurora XeUnshackle - in one Toolbox flow.</p>
-        </li>
-        <li class="lift bg-ink-900/70 border border-white/10 rounded-xl p-6">
-          <div class="w-10 h-10 rounded-lg bg-neon-green/15 text-neon-green flex items-center justify-center mb-4" aria-hidden="true">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 12h18"/><path d="M12 3v18"/></svg>
-          </div>
-          <h3 class="font-display text-lg">Xbox Library viewer</h3>
-          <p class="mt-2 text-slate-300 text-sm">Live cover-art grid from Aurora's <code class="font-mono text-xs">content.db</code>. Sort, search, filter to favourites or multi-disc, and move games between drives without leaving the page.</p>
-        </li>
-        <li class="lift bg-ink-900/70 border border-white/10 rounded-xl p-6">
-          <div class="w-10 h-10 rounded-lg bg-neon-magenta/15 text-neon-magenta flex items-center justify-center mb-4" aria-hidden="true">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 9 4-9 4-9-4 9-4Z"/><path d="m3 11 9 4 9-4"/><path d="m3 16 9 4 9-4"/></svg>
-          </div>
-          <h3 class="font-display text-lg">Aurora Asset Editor</h3>
-          <p class="mt-2 text-slate-300 text-sm">Search XboxUnity / Xbox CDN or drop your own art. Encodes to RXEA <code class="font-mono text-xs">.asset</code> (DXT5 Xenos textures) and uploads to <code class="font-mono text-xs">Aurora/Data/GameData/</code> - visible without a rescan.</p>
-        </li>
-        <li class="lift bg-ink-900/70 border border-white/10 rounded-xl p-6">
-          <div class="w-10 h-10 rounded-lg bg-neon-green/15 text-neon-green flex items-center justify-center mb-4" aria-hidden="true">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h18"/><path d="M3 12h18"/><path d="M3 17h12"/></svg>
-          </div>
-          <h3 class="font-display text-lg">Headless &amp; scriptable</h3>
-          <p class="mt-2 text-slate-300 text-sm">The Go backend runs standalone on Windows / macOS / Linux - perfect for a NAS, a Pi, or a tucked-away home server. Configured via plain env vars.</p>
-        </li>
-      </ul>
-    </section>
-
-    <!-- HOW IT WORKS -->
-    <section id="how" aria-labelledby="how-title" class="relative bg-ink-900/60 border-y border-white/5">
-      <div class="max-w-7xl mx-auto px-5 md:px-8 py-24">
-        <header class="max-w-3xl">
-          <p class="font-mono text-xs uppercase tracking-[0.3em] text-neon-cyan/80" style="color:#22D3EE">Pipeline</p>
-          <h2 id="how-title" class="font-display text-3xl md:text-5xl mt-3">From "I want this game" to <span class="neon-green">launched on the Xbox</span> in one flow.</h2>
-        </header>
-
-        <ol role="list" class="mt-12 grid md:grid-cols-2 lg:grid-cols-4 gap-5">
-          <li class="bg-ink-800/60 border border-white/10 rounded-xl p-6">
-            <span class="font-display text-3xl text-neon-green">01</span>
-            <h3 class="font-display mt-2 text-lg">Pick it on the Xbox</h3>
-            <p class="text-sm text-slate-300 mt-2">The Aurora script lists Minerva and IA libraries directly inside the dashboard. Pick a title, drive, and install type - that's all the console does.</p>
-          </li>
-          <li class="bg-ink-800/60 border border-white/10 rounded-xl p-6">
-            <span class="font-display text-3xl text-neon-magenta">02</span>
-            <h3 class="font-display mt-2 text-lg">Backend fetches</h3>
-            <p class="text-sm text-slate-300 mt-2">Local Transfer → Minerva (BitTorrent) → Internet Archive (chunked HTTP). The first available source wins.</p>
-          </li>
-          <li class="bg-ink-800/60 border border-white/10 rounded-xl p-6">
-            <span class="font-display text-3xl" style="color:#22D3EE">03</span>
-            <h3 class="font-display mt-2 text-lg">Convert in-place</h3>
-            <p class="text-sm text-slate-300 mt-2">ISO → GOD, XBLA extract, or DLC unpack - natively in Go. Title IDs resolved via XboxUnity → XboxDB → embedded list.</p>
-          </li>
-          <li class="bg-ink-800/60 border border-white/10 rounded-xl p-6">
-            <span class="font-display text-3xl text-neon-green">04</span>
-            <h3 class="font-display mt-2 text-lg">FTP to the console</h3>
-            <p class="text-sm text-slate-300 mt-2">Streamed straight to <code class="font-mono text-xs">GOD\</code>, <code class="font-mono text-xs">Content\</code>, or <code class="font-mono text-xs">XEX\</code>. If the console drops, the job parks and resumes.</p>
-          </li>
-        </ol>
-
-        <pre aria-hidden="true" class="mt-12 overflow-x-auto rounded-xl border border-white/10 bg-ink-950/80 p-6 text-xs font-mono leading-relaxed text-slate-300"><span class="text-neon-magenta">[Aurora script]</span> ──HTTP──▶ <span class="text-neon-green">[Go backend]</span> ──FTP──▶ <span class="text-neon-cyan" style="color:#22D3EE">[Xbox HDD / USB]</span>
-                              │     ▲
-                  ┌───────────┴─────┴────┐
-            Minerva Archive       Internet Archive
-            (BitTorrent · aria2c) (chunked parallel HTTP)
-                              │
-                  Local Transfer folder
-                  (your ISOs - highest priority)</pre>
-      </div>
-    </section>
-
-    <!-- DOWNLOADS -->
-    <section id="downloads" aria-labelledby="dl-title" class="relative bg-ink-900/60 border-y border-white/5">
-      <div class="max-w-7xl mx-auto px-5 md:px-8 py-24">
-        <header class="max-w-3xl">
-          <p class="font-mono text-xs uppercase tracking-[0.3em] text-neon-magenta">Downloads</p>
-          <h2 id="dl-title" class="font-display text-3xl md:text-5xl mt-3">Pick your platform.</h2>
-          <p class="mt-4 text-slate-300">All builds carry the same Go backend. Need a headless server? See the README for backend-only binaries.</p>
-        </header>
-
-        <div class="mt-12 grid md:grid-cols-2 lg:grid-cols-3 gap-5">
-          <article class="lift bg-ink-800/70 border border-white/10 rounded-xl p-6">
-            <div class="flex items-center gap-3">
-              <span class="grid place-items-center w-11 h-11 rounded-lg bg-white/5 ring-1 ring-inset ring-white/10 shrink-0"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="currentColor" class="text-sky-300"><path d="M0,0H11.377V11.372H0ZM12.623,0H24V11.372H12.623ZM0,12.623H11.377V24H0Zm12.623,0H24V24H12.623"/></svg></span>
-              <h3 class="font-display text-lg">Windows</h3>
-            </div>
-            <p class="mt-3 text-xs text-slate-400">Windows 10 and 11, x64.</p>
-            <ul class="mt-4 space-y-2 text-sm">
-              <li><a href="https://covers.debrid.in/godsend-360/releases/2.14.5/godsend-Setup-2.14.5.exe" rel="noopener" data-artifact="godsend-Setup-2.14.5.exe" class="flex justify-between gap-3 hover:text-neon-green transition"><span>godsend-Setup-2.14.5.exe</span><span class="font-mono text-xs text-slate-400">installer</span></a></li>
-              <li><a href="https://covers.debrid.in/godsend-360/releases/2.14.5/godsend-Portable-2.14.5.exe" rel="noopener" data-artifact="godsend-Portable-2.14.5.exe" class="flex justify-between gap-3 hover:text-neon-green transition"><span>godsend-Portable-2.14.5.exe</span><span class="font-mono text-xs text-slate-400">portable</span></a></li>
-            </ul>
-            <p class="mt-4 text-xs text-slate-400">Includes BadAvatar USB large-volume FAT32 formatter (Ridgecrop fat32format).</p>
-          </article>
-          <article class="lift bg-ink-800/70 border border-white/10 rounded-xl p-6">
-            <div class="flex items-center gap-3">
-              <span class="grid place-items-center w-11 h-11 rounded-lg bg-white/5 ring-1 ring-inset ring-white/10 shrink-0"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="currentColor" class="text-slate-100"><path d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg></span>
-              <h3 class="font-display text-lg">macOS</h3>
-            </div>
-            <p class="mt-3 text-xs text-slate-400">macOS 12 or newer.</p>
-            <ul class="mt-4 space-y-2 text-sm">
-              <li><a href="https://covers.debrid.in/godsend-360/releases/2.14.5/godsend-2.14.5-arm64.dmg" rel="noopener" data-artifact="godsend-2.14.5-arm64.dmg" class="flex justify-between gap-3 hover:text-neon-green transition"><span>godsend-2.14.5-arm64.dmg</span><span class="font-mono text-xs text-slate-400">Apple Silicon</span></a></li>
-              <li><a href="https://covers.debrid.in/godsend-360/releases/2.14.5/godsend-2.14.5-x64.dmg" rel="noopener" data-artifact="godsend-2.14.5-x64.dmg" class="flex justify-between gap-3 hover:text-neon-green transition"><span>godsend-2.14.5-x64.dmg</span><span class="font-mono text-xs text-slate-400">Intel</span></a></li>
-            </ul>
-            <p class="mt-4 text-xs text-slate-400">First-launch Gatekeeper override required - see README.</p>
-          </article>
-          <article class="lift bg-ink-800/70 border border-white/10 rounded-xl p-6">
-            <div class="flex items-center gap-3">
-              <span class="grid place-items-center w-11 h-11 rounded-lg bg-white/5 ring-1 ring-inset ring-white/10 shrink-0"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="currentColor" class="text-amber-300"><path d="M12.504 0c-.155 0-.315.008-.48.021-4.226.333-3.105 4.807-3.17 6.298-.076 1.092-.3 1.953-1.05 3.02-.885 1.051-2.127 2.75-2.716 4.521-.278.832-.41 1.684-.287 2.489a.424.424 0 00-.11.135c-.26.268-.45.6-.663.839-.199.199-.485.267-.797.4-.313.136-.658.269-.864.68-.09.189-.136.394-.132.602 0 .199.027.4.055.536.058.399.116.728.04.97-.249.68-.28 1.145-.106 1.484.174.334.535.47.94.601.81.2 1.91.135 2.774.6.926.466 1.866.67 2.616.47.526-.116.97-.464 1.208-.946.587-.003 1.23-.269 2.26-.334.699-.058 1.574.267 2.577.2.025.134.063.198.114.333l.003.003c.391.778 1.113 1.132 1.884 1.071.771-.06 1.592-.536 2.257-1.306.631-.765 1.683-1.084 2.378-1.503.348-.199.629-.469.649-.853.023-.4-.2-.811-.714-1.376v-.097l-.003-.003c-.17-.2-.25-.535-.338-.926-.085-.401-.182-.786-.492-1.046h-.003c-.059-.054-.123-.067-.188-.135a.357.357 0 00-.19-.064c.431-1.278.264-2.55-.173-3.694-.533-1.41-1.465-2.638-2.175-3.483-.796-1.005-1.576-1.957-1.56-3.368.026-2.152.236-6.133-3.544-6.139zm.529 3.405h.013c.213 0 .396.062.584.198.19.135.33.332.438.533.105.259.158.459.166.724 0-.02.006-.04.006-.06v.105a.086.086 0 01-.004-.021l-.004-.024a1.807 1.807 0 01-.15.706.953.953 0 01-.213.335.71.71 0 00-.088-.042c-.104-.045-.198-.064-.284-.133a1.312 1.312 0 00-.22-.066c.05-.06.146-.133.183-.198.053-.128.082-.264.088-.402v-.02a1.21 1.21 0 00-.061-.4c-.045-.134-.101-.2-.183-.333-.084-.066-.167-.132-.267-.132h-.016c-.093 0-.176.03-.262.132a.8.8 0 00-.205.334 1.18 1.18 0 00-.09.4v.019c.002.089.008.179.02.267-.193-.067-.438-.135-.607-.202a1.635 1.635 0 01-.018-.2v-.02a1.772 1.772 0 01.15-.768c.082-.22.232-.406.43-.533a.985.985 0 01.594-.2zm-2.962.059h.036c.142 0 .27.048.399.135.146.129.264.288.344.465.09.199.14.4.153.667v.004c.007.134.006.2-.002.266v.08c-.03.007-.056.018-.083.024-.152.055-.274.135-.393.2.012-.09.013-.18.003-.267v-.015c-.012-.133-.04-.2-.082-.333a.613.613 0 00-.166-.267.248.248 0 00-.183-.064h-.021c-.071.006-.13.04-.186.132a.552.552 0 00-.12.27.944.944 0 00-.023.33v.015c.012.135.037.2.08.334.046.134.098.2.166.268.01.009.02.018.034.024-.07.057-.117.07-.176.136a.304.304 0 01-.131.068 2.62 2.62 0 01-.275-.402 1.772 1.772 0 01-.155-.667 1.759 1.759 0 01.08-.668 1.43 1.43 0 01.283-.535c.128-.133.26-.2.418-.2zm1.37 1.706c.332 0 .733.065 1.216.399.293.2.523.269 1.052.468h.003c.255.136.405.266.478.399v-.131a.571.571 0 01.016.47c-.123.31-.516.643-1.063.842v.002c-.268.135-.501.333-.775.465-.276.135-.588.292-1.012.267a1.139 1.139 0 01-.448-.067 3.566 3.566 0 01-.322-.198c-.195-.135-.363-.332-.612-.465v-.005h-.005c-.4-.246-.616-.512-.686-.71-.07-.268-.005-.47.193-.6.224-.135.38-.271.483-.336.104-.074.143-.102.176-.131h.002v-.003c.169-.202.436-.47.839-.601.139-.036.294-.065.466-.065zm2.8 2.142c.358 1.417 1.196 3.475 1.735 4.473.286.534.855 1.659 1.102 3.024.156-.005.33.018.513.064.646-1.671-.546-3.467-1.089-3.966-.22-.2-.232-.335-.123-.335.59.534 1.365 1.572 1.646 2.757.13.535.16 1.104.021 1.67.067.028.135.06.205.067 1.032.534 1.413.938 1.23 1.537v-.043c-.06-.003-.12 0-.18 0h-.016c.151-.467-.182-.825-1.065-1.224-.915-.4-1.646-.336-1.77.465-.008.043-.013.066-.018.135-.068.023-.139.053-.209.064-.43.268-.662.669-.793 1.187-.13.533-.17 1.156-.205 1.869v.003c-.02.334-.17.838-.319 1.35-1.5 1.072-3.58 1.538-5.348.334a2.645 2.645 0 00-.402-.533 1.45 1.45 0 00-.275-.333c.182 0 .338-.03.465-.067a.615.615 0 00.314-.334c.108-.267 0-.697-.345-1.163-.345-.467-.931-.995-1.788-1.521-.63-.4-.986-.87-1.15-1.396-.165-.534-.143-1.085-.015-1.645.245-1.07.873-2.11 1.274-2.763.107-.065.037.135-.408.974-.396.751-1.14 2.497-.122 3.854a8.123 8.123 0 01.647-2.876c.564-1.278 1.743-3.504 1.836-5.268.048.036.217.135.289.202.218.133.38.333.59.465.21.201.477.335.876.335.039.003.075.006.11.006.412 0 .73-.134.997-.268.29-.134.52-.334.74-.4h.005c.467-.135.835-.402 1.044-.7zm2.185 8.958c.037.6.343 1.245.882 1.377.588.134 1.434-.333 1.791-.765l.211-.01c.315-.007.577.01.847.268l.003.003c.208.199.305.53.391.876.085.4.154.78.409 1.066.486.527.645.906.636 1.14l.003-.007v.018l-.003-.012c-.015.262-.185.396-.498.595-.63.401-1.746.712-2.457 1.57-.618.737-1.37 1.14-2.036 1.191-.664.053-1.237-.2-1.574-.898l-.005-.003c-.21-.4-.12-1.025.056-1.69.176-.668.428-1.344.463-1.897.037-.714.076-1.335.195-1.814.12-.465.308-.797.641-.984l.045-.022zm-10.814.049h.01c.053 0 .105.005.157.014.376.055.706.333 1.023.752l.91 1.664.003.003c.243.533.754 1.064 1.189 1.637.434.598.77 1.131.729 1.57v.006c-.057.744-.48 1.148-1.125 1.294-.645.135-1.52.002-2.395-.464-.968-.536-2.118-.469-2.857-.602-.369-.066-.61-.2-.723-.4-.11-.2-.113-.602.123-1.23v-.004l.002-.003c.117-.334.03-.752-.027-1.118-.055-.401-.083-.71.043-.94.16-.334.396-.4.69-.533.294-.135.64-.202.915-.47h.002v-.002c.256-.268.445-.601.668-.838.19-.201.38-.336.663-.336zm7.159-9.074c-.435.201-.945.535-1.488.535-.542 0-.97-.267-1.28-.466-.154-.134-.28-.268-.373-.335-.164-.134-.144-.333-.074-.333.109.016.129.134.199.2.096.066.215.2.36.333.292.2.68.467 1.167.467.485 0 1.053-.267 1.398-.466.195-.135.445-.334.648-.467.156-.136.149-.267.279-.267.128.016.034.134-.147.332a8.097 8.097 0 01-.69.468zm-1.082-1.583V5.64c-.006-.02.013-.042.029-.05.074-.043.18-.027.26.004.063 0 .16.067.15.135-.006.049-.085.066-.135.066-.055 0-.092-.043-.141-.068-.052-.018-.146-.008-.163-.065zm-.551 0c-.02.058-.113.049-.166.066-.047.025-.086.068-.14.068-.05 0-.13-.02-.136-.068-.01-.066.088-.133.15-.133.08-.031.184-.047.259-.005.019.009.036.03.03.05v.02h.003z"/></svg></span>
-              <h3 class="font-display text-lg">Linux</h3>
-            </div>
-            <p class="mt-3 text-xs text-slate-400">x64 and arm64 AppImages.</p>
-            <ul class="mt-4 space-y-2 text-sm">
-              <li><a href="https://covers.debrid.in/godsend-360/releases/2.14.5/godsend-2.14.5-x86_64.AppImage" rel="noopener" data-artifact="godsend-2.14.5-x86_64.AppImage" class="flex justify-between gap-3 hover:text-neon-green transition"><span>godsend-2.14.5-x86_64.AppImage</span><span class="font-mono text-xs text-slate-400">x64</span></a></li>
-              <li><a href="https://covers.debrid.in/godsend-360/releases/2.14.5/godsend-2.14.5-arm64.AppImage" rel="noopener" data-artifact="godsend-2.14.5-arm64.AppImage" class="flex justify-between gap-3 hover:text-neon-green transition"><span>godsend-2.14.5-arm64.AppImage</span><span class="font-mono text-xs text-slate-400">arm64</span></a></li>
-            </ul>
-            <p class="mt-4 text-xs text-slate-400"><code class="font-mono">chmod +x</code> then run; may need <code class="font-mono">libfuse2</code>.</p>
-          </article>
-        </div>
-
-        <p class="mt-8 text-sm text-slate-400">
-          Each link goes straight to the file on Cloudflare R2, the same host the
-          <a href="https://github.com/ghostyshell/GODSend-360" rel="noopener" class="text-neon-green hover:underline">README</a> lists.
-          The headless backend binaries live there too, and every link stays
-          valid until the next release.
-          The project is free, open source, and ships without telemetry.
-        </p>
-      </div>
-    </section>
-
-    <!-- FAQ -->
-    <section id="faq" aria-labelledby="faq-title" class="max-w-5xl mx-auto px-5 md:px-8 py-24">
-      <header class="max-w-3xl">
-        <p class="font-mono text-xs uppercase tracking-[0.3em] text-neon-green">FAQ</p>
-        <h2 id="faq-title" class="font-display text-3xl md:text-5xl mt-3">Quick answers.</h2>
-      </header>
-
-      <div class="mt-10 divide-y divide-white/10 border border-white/10 rounded-xl bg-ink-900/60">
-        <details class="group p-5 open:bg-white/5">
-          <summary class="flex justify-between items-center cursor-pointer list-none">
-            <span class="font-display text-lg">Do I need an account to use GODsend 360?</span>
-            <span class="ml-4 text-neon-green transition group-open:rotate-45" aria-hidden="true">+</span>
-          </summary>
-          <p class="mt-3 text-slate-300">No. Minerva Archive works over BitTorrent with no login. An Internet Archive account is optional - only useful as a fallback for titles Minerva does not carry.</p>
-        </details>
-        <details class="group p-5 open:bg-white/5">
-          <summary class="flex justify-between items-center cursor-pointer list-none">
-            <span class="font-display text-lg">What Xbox 360 hardware do I need?</span>
-            <span class="ml-4 text-neon-green transition group-open:rotate-45" aria-hidden="true">+</span>
-          </summary>
-          <p class="mt-3 text-slate-300">A console running the Aurora dashboard with its FTP server enabled. That typically means an RGH or JTAG console, or a stock console with a hardware-free exploit such as BadUpdate (see the BadAvatar USB tool above).</p>
-        </details>
-        <details class="group p-5 open:bg-white/5">
-          <summary class="flex justify-between items-center cursor-pointer list-none">
-            <span class="font-display text-lg">Does it run on macOS and Linux?</span>
-            <span class="ml-4 text-neon-green transition group-open:rotate-45" aria-hidden="true">+</span>
-          </summary>
-          <p class="mt-3 text-slate-300">Yes - Windows installer, portable Windows .exe, Apple Silicon and Intel DMGs, and Linux AppImages for x64 and arm64. The Go backend can also run headlessly on a NAS or home server.</p>
-        </details>
-        <details class="group p-5 open:bg-white/5">
-          <summary class="flex justify-between items-center cursor-pointer list-none">
-            <span class="font-display text-lg">Where do my downloads go before transfer?</span>
-            <span class="ml-4 text-neon-green transition group-open:rotate-45" aria-hidden="true">+</span>
-          </summary>
-          <p class="mt-3 text-slate-300">Into a writable runtime folder (Transfer / Ready / Temp / cache) under your user-data directory. ISOs are converted to GOD in Temp, staged in Ready, and FTP'd to the Xbox. If the console goes offline mid-transfer, jobs are persisted to disk and retried automatically.</p>
-        </details>
-        <details class="group p-5 open:bg-white/5">
-          <summary class="flex justify-between items-center cursor-pointer list-none">
-            <span class="font-display text-lg">Can I back up profiles and save games?</span>
-            <span class="ml-4 text-neon-green transition group-open:rotate-45" aria-hidden="true">+</span>
-          </summary>
-          <p class="mt-3 text-slate-300">Yes - Settings → Save Game Backup pulls every profile package and every per-game save for every profile on the connected console into a local archive folder, organised by gamertag with per-title display names resolved automatically.</p>
-        </details>
-        <details class="group p-5 open:bg-white/5">
-          <summary class="flex justify-between items-center cursor-pointer list-none">
-            <span class="font-display text-lg">Is the source code open?</span>
-            <span class="ml-4 text-neon-green transition group-open:rotate-45" aria-hidden="true">+</span>
-          </summary>
-          <p class="mt-3 text-slate-300">Yes - the repository lives at <a class="text-neon-green hover:underline" rel="noopener" href="https://github.com/ghostyshell/GODSend-360">github.com/ghostyshell/GODSend-360</a> under an open-source licence. Issues and discussion are welcome.</p>
-        </details>
-      </div>
-    </section>
-
-    <!-- FINAL CTA -->
-    <section aria-labelledby="cta-title" class="relative overflow-hidden">
-      <div class="absolute inset-0 -z-10" aria-hidden="true">
-        <div class="absolute top-0 left-1/2 -translate-x-1/2 w-[60rem] h-[60rem] rounded-full blur-3xl" style="background:conic-gradient(from 90deg at 50% 50%, rgba(168,85,247,0.12), rgba(34,197,94,0.12), rgba(34,211,238,0.10), rgba(168,85,247,0.12));"></div>
-      </div>
-      <div class="max-w-5xl mx-auto px-5 md:px-8 py-24 text-center">
-        <h2 id="cta-title" class="font-display text-3xl md:text-5xl">
-          <span class="sweep">Modern tooling</span> for a 20-year-old console.
-        </h2>
-        <p class="mt-4 text-slate-300 max-w-2xl mx-auto">Free, open source, and built by someone who wanted their Aurora workflow to stop being a stack of three terminals and an FTP client.</p>
-        <div class="mt-8 flex flex-wrap justify-center gap-3">
-          <a href="https://github.com/ghostyshell/GODSend-360" rel="noopener" class="inline-flex items-center gap-2 bg-neon-green text-ink-950 font-display tracking-wide px-6 py-3 rounded-md shadow-neon-green hover:brightness-110 transition cursor-pointer">Get it on GitHub</a>
-          <a href="https://ko-fi.com/ghosty99" rel="noopener" class="inline-flex items-center gap-2 border border-white/15 hover:border-neon-magenta px-6 py-3 rounded-md font-display tracking-wide hover:text-white transition cursor-pointer">Support on Ko-fi</a>
-          <a href="ethereum:0xbBef115aD853236a350EaF04777a2AdB2e7c0317" rel="noopener" class="inline-flex items-center gap-2 border border-white/15 hover:border-neon-magenta px-6 py-3 rounded-md font-display tracking-wide hover:text-white transition cursor-pointer">Donate ETH</a>
-        </div>
-        <p class="mt-3 text-xs text-slate-400">ETH: <code class="text-slate-200">0xbBef115aD853236a350EaF04777a2AdB2e7c0317</code></p>
-      </div>
-    </section>
-  </main>
-
-  <footer class="border-t border-white/5 bg-ink-950">
-    <div class="max-w-7xl mx-auto px-5 md:px-8 py-12 grid md:grid-cols-4 gap-8 text-sm">
-      <div class="md:col-span-2">
-        <div class="flex items-center gap-3">
-          <img src="/GODSend-360/site/icon.png" alt="" width="36" height="36" class="w-9 h-9" loading="lazy" decoding="async" />
-          <span class="font-display tracking-wider text-lg">GODsend <span class="neon-green">360</span></span>
-        </div>
-        <p class="mt-3 text-slate-400 max-w-md">Open-source Xbox 360 game manager for Aurora. Convert, install, patch, and back up - from one window, on the OS you actually use.</p>
-      </div>
-      <div>
-        <h3 class="font-display text-slate-200 text-base">Project</h3>
-        <ul class="mt-3 space-y-2 text-slate-400">
-          <li><a class="hover:text-neon-green transition" rel="noopener" href="https://github.com/ghostyshell/GODSend-360">GitHub repository</a></li>
-          <li><a class="hover:text-neon-green transition" rel="noopener" href="https://github.com/ghostyshell/GODSend-360/blob/main/CHANGELOG.md">Changelog</a></li>
-          <li><a class="hover:text-neon-green transition" rel="noopener" href="https://github.com/ghostyshell/GODSend-360/blob/main/docs/features.md">Feature list</a></li>
-          <li><a class="hover:text-neon-green transition" rel="noopener" href="https://github.com/ghostyshell/GODSend-360/issues">Issue tracker</a></li>
-        </ul>
-      </div>
-      <div>
-        <h3 class="font-display text-slate-200 text-base">Reference</h3>
-        <ul class="mt-3 space-y-2 text-slate-400">
-          <li><a class="hover:text-neon-green transition" rel="noopener" href="https://github.com/ghostyshell/GODSend-360/blob/main/docs/api-reference.md">HTTP API</a></li>
-          <li><a class="hover:text-neon-green transition" rel="noopener" href="https://github.com/ghostyshell/GODSend-360/blob/main/docs/headless-setup.md">Headless setup</a></li>
-          <li><a class="hover:text-neon-green transition" rel="noopener" href="https://github.com/ghostyshell/GODSend-360/blob/main/docs/reference/aurora.md">Aurora Lua API</a></li>
-          <li><a class="hover:text-neon-green transition" href="/GODSend-360/privacy.html">Privacy Policy</a></li>
-          <li><a class="hover:text-neon-green transition" rel="noopener" href="https://ko-fi.com/ghosty99">Support on Ko-fi</a></li>
-          <li><a class="hover:text-neon-green transition" rel="noopener" href="ethereum:0xbBef115aD853236a350EaF04777a2AdB2e7c0317">Donate ETH</a></li>
-        </ul>
-      </div>
+  </div>
+</header>
+<main id="main">
+  <div class="wrap">
+    <div class="hero">
+      <h1>Your Xbox 360 game library, managed from a browser.</h1>
+      <p>GODsend 360 is a small server you run at home. Pick a game in its web console, and it downloads the game, converts it to Games on Demand format and installs it on your RGH or JTAG console over your network.</p>
+      <a class="btn" href="#start">Get started</a>
+      <a class="btn alt" href="https://github.com/bniels48/godsend-360-patches">View source</a>
     </div>
-    <div class="border-t border-white/5">
-      <div class="max-w-7xl mx-auto px-5 md:px-8 py-6 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-400">
-        <p>© <span id="year">2026</span> ghosty99. GODsend 360 is community software with no affiliation to Microsoft, Aurora, Minerva Archive, or Internet Archive.</p>
-        <p class="font-mono"><a href="/GODSend-360/privacy.html" class="hover:text-neon-green transition">Privacy</a> · v2.14.1 · static · zero telemetry</p>
+
+    <section id="features">
+      <h2>What it does</h2>
+      <div class="grid">
+        <div class="card"><h3>Installs games</h3><p>Browse Minerva Archive, Internet Archive, dlxbgame.com or your own Transfer folder. ISOs become GOD, XEX or content installs, multi-disc sets included.</p></div>
+        <div class="card"><h3>Two ways to reach the console</h3><p>xbdm on port 730 works on any dashboard. Aurora FTP works too. Automatic mode keeps reads responsive during a big install.</p></div>
+        <div class="card"><h3>DLC and title updates</h3><p>Search by game name, install, activate or remove content, with Internet Archive as an extra title update source.</p></div>
+        <div class="card"><h3>Save games</h3><p>Pick a game by name, back up saves from every profile, copy them between profiles, or delete them.</p></div>
+        <div class="card"><h3>Console tools</h3><p>Library view with artwork, a file manager, moving games between drives, and a job queue with live progress.</p></div>
+        <div class="card"><h3>Yours to run</h3><p>One static binary or a Docker container. Pick an accent colour in settings. No accounts, no cloud, no telemetry.</p></div>
       </div>
-    </div>
-  </footer>
+    </section>
 
-  <script>
-    document.getElementById('year').textContent = new Date().getFullYear();
+    <section id="start">
+      <h2>Get started</h2>
+      <p>There are no prebuilt releases yet, so you build it from source. You need Git, Go 1.24 or newer and Node 20 or newer.</p>
+      <ol>
+        <li>Build and install on Linux:
+<pre><code>git clone https://github.com/bniels48/godsend-360-patches.git
+cd godsend-360-patches
+sudo scripts/godsend-deploy.sh --home /srv/godsend --god-path Content/0000000000000000</code></pre></li>
+        <li>Open <code>http://&lt;server-ip&gt;:8080/ui/</code>, go to Configuration and enter your Xbox's IP address.</li>
+        <li>On the console, load <code>xbdm.xex</code> through DashLaunch, or run Aurora with its FTP server on.</li>
+      </ol>
+      <p>Other platforms and Docker are covered in the <a href="https://github.com/bniels48/godsend-360-patches/blob/main/docs/headless-setup.md">setup guide</a>.</p>
+    </section>
 
-    // Mobile nav: a disclosure panel instead of hiding the links.
-    (function () {
-      var btn = document.getElementById('nav-toggle');
-      var nav = document.getElementById('primary-nav');
-      if (!btn || !nav) return;
-      var set = function (open, focusToggle) {
-        btn.setAttribute('aria-expanded', String(open));
-        nav.classList.toggle('open', open);
-        if (!open && focusToggle) btn.focus();
-      };
-      btn.addEventListener('click', function () { set(btn.getAttribute('aria-expanded') !== 'true'); });
-      nav.addEventListener('click', function (e) { if (e.target.closest('a')) set(false); });
-      document.addEventListener('keydown', function (e) {
-        if (e.key === 'Escape' && btn.getAttribute('aria-expanded') === 'true') { e.preventDefault(); set(false, true); }
-      });
-      var wide = window.matchMedia('(min-width: 1024px)');
-      wide.addEventListener('change', function (e) { if (e.matches) set(false); });
-    })();
-  </script>
+    <section>
+      <h2>Good to know</h2>
+      <p>The web console has no login, so keep the server on your home network. This project is not affiliated with dlxbgame.com, Minerva Archive or Internet Archive. Only download content you have the right to use.</p>
+    </section>
+  </div>
+</main>
+<footer>
+  <div class="wrap">
+    <p>Started as a fork of <a href="https://github.com/ghostyshell/GODSend-360">GODsend 360</a> by ghostyshell and the <a href="https://github.com/alanmatiasdev/godsend-web-console">GODsend web console</a> by Alan Matias, and developed independently since. MIT licensed. <a href="privacy.html">Privacy</a></p>
+  </div>
+</footer>
 </body>
 </html>

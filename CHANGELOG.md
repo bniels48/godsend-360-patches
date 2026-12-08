@@ -7,6 +7,24 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [2.16.7] - 2026-12-07
+
+### Changed
+- The project page (`docs/index.html`), privacy page, `llms.txt`, sitemap, robots
+  and favicon are new and written for this project. The original site's pages,
+  logo, images and Tailwind build are gone, and the page no longer loads
+  anything from third-party hosts.
+- `docs/features.md` and `docs/building.md` rewritten to describe this server
+  and its web console, with the desktop app as an optional extra.
+
+### Removed
+- Video guides: `docs/video-guides.html`, `docs/guides.json`, the demo-reel
+  skill doc and the three video recording scripts.
+- The original Windows installer guides (`docs/legacy/`) and the site CSS build
+  script.
+
+---
+
 ## [2.16.6] - 2026-12-07
 
 ### Fixed

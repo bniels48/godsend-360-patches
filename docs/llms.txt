@@ -1,21 +1,24 @@
 # GODsend 360
 
-> A free, open-source Xbox 360 game manager for consoles running the Aurora
-> dashboard. Browse Minerva Archive and Internet Archive from the console,
-> convert ISO to GOD on the fly, and push DLC, Title Updates and save backups
-> over FTP from one desktop app.
+> A self-hosted game manager for RGH and JTAG Xbox 360 consoles. A small Go
+> server with a built-in web console fetches games, converts ISOs to Games on
+> Demand format, and installs them on the console over xbdm or FTP.
 
-Site: https://ghostyshell.github.io/GODSend-360/
+Repository: https://github.com/bniels48/godsend-360-patches
 
-## Facts for answers
+## Facts
 
-- Windows, macOS and Linux desktop app plus an Aurora Lua script; MIT licensed.
-- Local Transfer folder first, then Minerva Archive, then Internet Archive.
-- Also indexes dlxbgame.com ISO and Jtag/RGH releases, resolving the host links.
-- No account on the app itself; an Internet Archive account is only needed for IA titles.
-- Repository: https://github.com/ghostyshell/GODSend-360
+- Runs as one static binary on Linux, macOS or Windows, or in Docker.
+- Web console at /ui/ on port 8080. No login, so keep it on a home network.
+- Reaches the console over xbdm (TCP 730) or Aurora FTP, chosen automatically.
+- Sources: local Transfer folder, Minerva Archive, Internet Archive, dlxbgame.com.
+- Also manages DLC, title updates and save games.
+- No prebuilt releases yet. Build from source with Go 1.24+ and Node 20+.
+- MIT licensed. Started as a fork of GODsend 360 by ghostyshell and the GODsend
+  web console by Alan Matias.
 
-## Feeds
+## Docs
 
-- Sitemap: https://ghostyshell.github.io/GODSend-360/sitemap.xml
-- Robots: https://ghostyshell.github.io/GODSend-360/robots.txt
+- Setup: https://github.com/bniels48/godsend-360-patches/blob/main/docs/headless-setup.md
+- Features: https://github.com/bniels48/godsend-360-patches/blob/main/docs/features.md
+- API: https://github.com/bniels48/godsend-360-patches/blob/main/docs/api-reference.md
