@@ -9,8 +9,8 @@ There are no prebuilt releases, so you build it from source. You need Git, Go 1.
 **Linux, the easy way.** The deploy script does everything: builds the web console, runs the tests, compiles the binary, installs it as a systemd service, and rolls back if the new build does not come up.
 
 ```bash
-git clone https://github.com/bniels48/godsend-360-patches.git
-cd godsend-360-patches
+git clone https://github.com/bniels48/godsend-360-web-extended.git
+cd godsend-360-web-extended
 sudo scripts/godsend-deploy.sh --home /srv/godsend --god-path Content/0000000000000000
 ```
 
@@ -19,8 +19,8 @@ Run it with `--help` to see every option. Add `--build-only` to build without in
 **Any platform, by hand:**
 
 ```bash
-git clone https://github.com/bniels48/godsend-360-patches.git
-cd godsend-360-patches
+git clone https://github.com/bniels48/godsend-360-web-extended.git
+cd godsend-360-web-extended
 npm --prefix web ci
 npm --prefix web run build                 # writes into src/server/interfaces/http/webui
 CGO_ENABLED=0 go build -C src/server -o ../../godsend .
@@ -181,8 +181,8 @@ Good fit for an always-on NAS. The repo root has a `Dockerfile` (Alpine, backend
 The image runs as uid 1000, not root, so the bind-mounted data folder needs to be owned by that uid up front - otherwise the backend can't create `Transfer/`, `Ready/`, `Temp/`, `cache/` under it and exits on startup:
 
 ```bash
-git clone https://github.com/bniels48/godsend-360-patches.git
-cd godsend-360-patches
+git clone https://github.com/bniels48/godsend-360-web-extended.git
+cd godsend-360-web-extended
 mkdir -p data && sudo chown -R 1000:1000 data
 docker compose up -d --build
 ```

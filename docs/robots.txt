@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://bniels48.github.io/godsend-360-patches/sitemap.xml
+Sitemap: https://bniels48.github.io/godsend-360-web-extended/sitemap.xml

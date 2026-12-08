@@ -7,6 +7,14 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [2.16.8] - 2026-12-07
+
+### Changed
+- Repository renamed to `godsend-360-web-extended`. Clone commands, links, the
+  project page, sitemap and `llms.txt` use the new name.
+
+---
+
 ## [2.16.7] - 2026-12-07
 
 ### Changed

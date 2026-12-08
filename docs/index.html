@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GODsend 360: a self-hosted game manager for RGH and JTAG Xbox 360</title>
 <meta name="description" content="Self-hosted Xbox 360 game manager with a built-in web console. Installs games over xbdm or FTP, and manages DLC, title updates and saves.">
-<link rel="canonical" href="https://bniels48.github.io/godsend-360-patches/">
+<link rel="canonical" href="https://bniels48.github.io/godsend-360-web-extended/">
 <link rel="icon" type="image/svg+xml" href="site/favicon.svg">
 <style>
 :root{--bg:#0b1210;--panel:#121c18;--line:#1f2f29;--text:#e6efe9;--dim:#9db0a7;--accent:#3ddc84}
@@ -45,7 +45,7 @@ footer{border-top:1px solid var(--line);padding:28px 0;color:var(--dim);font-siz
     <nav aria-label="Main">
       <a href="#features">Features</a>
       <a href="#start">Get started</a>
-      <a href="https://github.com/bniels48/godsend-360-patches">GitHub</a>
+      <a href="https://github.com/bniels48/godsend-360-web-extended">GitHub</a>
     </nav>
   </div>
 </header>
@@ -55,7 +55,7 @@ footer{border-top:1px solid var(--line);padding:28px 0;color:var(--dim);font-siz
       <h1>Your Xbox 360 game library, managed from a browser.</h1>
       <p>GODsend 360 is a small server you run at home. Pick a game in its web console, and it downloads the game, converts it to Games on Demand format and installs it on your RGH or JTAG console over your network.</p>
       <a class="btn" href="#start">Get started</a>
-      <a class="btn alt" href="https://github.com/bniels48/godsend-360-patches">View source</a>
+      <a class="btn alt" href="https://github.com/bniels48/godsend-360-web-extended">View source</a>
     </div>
 
     <section id="features">
@@ -75,13 +75,13 @@ footer{border-top:1px solid var(--line);padding:28px 0;color:var(--dim);font-siz
       <p>There are no prebuilt releases yet, so you build it from source. You need Git, Go 1.24 or newer and Node 20 or newer.</p>
       <ol>
         <li>Build and install on Linux:
-<pre><code>git clone https://github.com/bniels48/godsend-360-patches.git
-cd godsend-360-patches
+<pre><code>git clone https://github.com/bniels48/godsend-360-web-extended.git
+cd godsend-360-web-extended
 sudo scripts/godsend-deploy.sh --home /srv/godsend --god-path Content/0000000000000000</code></pre></li>
         <li>Open <code>http://&lt;server-ip&gt;:8080/ui/</code>, go to Configuration and enter your Xbox's IP address.</li>
         <li>On the console, load <code>xbdm.xex</code> through DashLaunch, or run Aurora with its FTP server on.</li>
       </ol>
-      <p>Other platforms and Docker are covered in the <a href="https://github.com/bniels48/godsend-360-patches/blob/main/docs/headless-setup.md">setup guide</a>.</p>
+      <p>Other platforms and Docker are covered in the <a href="https://github.com/bniels48/godsend-360-web-extended/blob/main/docs/headless-setup.md">setup guide</a>.</p>
     </section>
 
     <section>

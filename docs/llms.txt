@@ -4,7 +4,7 @@
 > server with a built-in web console fetches games, converts ISOs to Games on
 > Demand format, and installs them on the console over xbdm or FTP.
 
-Repository: https://github.com/bniels48/godsend-360-patches
+Repository: https://github.com/bniels48/godsend-360-web-extended
 
 ## Facts
 
@@ -19,6 +19,6 @@ Repository: https://github.com/bniels48/godsend-360-patches
 
 ## Docs
 
-- Setup: https://github.com/bniels48/godsend-360-patches/blob/main/docs/headless-setup.md
-- Features: https://github.com/bniels48/godsend-360-patches/blob/main/docs/features.md
-- API: https://github.com/bniels48/godsend-360-patches/blob/main/docs/api-reference.md
+- Setup: https://github.com/bniels48/godsend-360-web-extended/blob/main/docs/headless-setup.md
+- Features: https://github.com/bniels48/godsend-360-web-extended/blob/main/docs/features.md
+- API: https://github.com/bniels48/godsend-360-web-extended/blob/main/docs/api-reference.md

@@ -41,8 +41,8 @@ web console embedded in it.
 compiles the binary, installs a systemd service and rolls back if the new build
 does not come up:
 
-    git clone https://github.com/bniels48/godsend-360-patches.git
-    cd godsend-360-patches
+    git clone https://github.com/bniels48/godsend-360-web-extended.git
+    cd godsend-360-web-extended
     sudo scripts/godsend-deploy.sh --home /srv/godsend --god-path Content/0000000000000000
 
 `--home` is where games, caches and settings live. `--god-path` makes GOD

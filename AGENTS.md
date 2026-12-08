@@ -256,7 +256,7 @@ git push origin HEAD
 
 ### Git remote and pushing
 
-The repository is `https://github.com/bniels48/godsend-360-patches` and the
+The repository is `https://github.com/bniels48/godsend-360-web-extended` and the
 remote is `origin`. `main` is the working branch. Push with:
 
 ```bash
