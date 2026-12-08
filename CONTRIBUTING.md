@@ -8,11 +8,11 @@ Read [`README.md`](README.md) and the [`docs/`](docs/) reference first. They cov
 
 ## Development setup
 
-**Requirements**: Go 1.21+, Node.js 18+. No external tool binaries needed.
+**Requirements**: Go 1.24+, Node.js 20+. No external tool binaries needed.
 
 ```
-git clone <repo>
-cd godsend-360
+git clone https://github.com/bniels48/godsend-360-web-extended.git
+cd godsend-360-web-extended
 npm install          # installs root + Electron devDependencies
 ```
 
