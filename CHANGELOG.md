@@ -7,6 +7,23 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [2.17.0] - 2026-12-08
+
+### Added
+- launch.ini manager page (nav entry above Configuration). Profiles are plain
+  launch.ini files kept in `Hdd:\launch_ini\`. Pick one in the dropdown and
+  press Apply to replace `Hdd:\launch.ini`; the first line records the applied
+  profile as `; godsend-profile: NAME`. The previous file is kept as
+  `launch.ini.bak`, and writes are verified by read-back.
+- Built-in editor with Save (profile or the live launch.ini), Save as new
+  profile, multi-file upload, and Delete with a confirmation dialog.
+- Optional `; godsend-relive-theme: NAME` line in a profile makes Apply set
+  `Default Theme` in `Hdd:\ReLive.ini` (for NXE and Blades modes).
+- HTTP routes `/launchini/list`, `/launchini/file`, `/launchini/save`,
+  `/launchini/apply`, `/launchini/delete` and matching MCP tools.
+
+---
+
 ## [2.16.8] - 2026-12-07
 
 ### Changed

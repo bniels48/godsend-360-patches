@@ -80,6 +80,7 @@ The backend uses a **DDD-style package layout** with an `App` struct for depende
   - `mcp.go`: MCP endpoint (`/mcp`, on by default, `GODSEND_MCP_ENABLED=0` disables, loopback-only). `mcpTools` maps one tool per route and replays calls in-process against the mux; `mcp_test.go` fails if a route is added without a tool (or an explicit exclusion). Add a tool whenever you add a route.
   - `handlers_content.go`: `/content/discover`, `/content/tu`, `/content/installed`, `/content/queue`, `/content/sources`, `/content/set-active` - DLC / Title Update management.
   - `handlers_saves.go`: `/saves/discover`, `/saves/list`, `/saves/download`, `/saves/delete`, `/saves/copy`, `/saves/backup-all`, `/saves/keyvault-status`.
+  - `handlers_launchini.go`: `/launchini/list`, `/launchini/file`, `/launchini/save`, `/launchini/apply`, `/launchini/delete` (service in `services/launchini/`).
   - `router.go`: `NewRouter()` - registers all routes on `*http.ServeMux`.
 
 #### `utils/` (`package utils`)

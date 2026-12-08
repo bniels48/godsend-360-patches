@@ -39,6 +39,10 @@ and the server handles the rest.
 - **File manager.** Browse, upload, download, copy, move, rename and delete on
   the console, with progress for long jobs.
 - **Move game to drive.** Move an installed game between drives.
+- **launch.ini manager.** Keep several launch.ini profiles (Kids, Blades, NXE,
+  Proto, Stock, whatever you like) in `Hdd:\launch_ini\`, switch with one click,
+  edit, upload and delete them. A `; godsend-relive-theme: NAME` line also sets
+  the ReLive theme. Changes take effect after a full power off and on.
 - **Job queue.** Downloads, conversions and transfers in one list with speed and
   progress. Remove finished or stuck jobs.
 

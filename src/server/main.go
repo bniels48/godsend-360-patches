@@ -17,6 +17,7 @@ import (
 	"godsend/models"
 	"godsend/services/cache"
 	"godsend/services/content"
+	"godsend/services/launchini"
 	"godsend/services/local"
 	"godsend/services/pipeline"
 	"godsend/services/saves"
@@ -73,7 +74,7 @@ func main() {
 
 	// ── Banner ──────────────────────────────────────────────────────
 	fmt.Println("╔══════════════════════════════════════════╗")
-	fmt.Println("║    GODSend Backend Server v2.16.8        ║")
+	fmt.Println("║    GODSend Backend Server v2.17.0        ║")
 	fmt.Println("║  ISO + XEX + XBLA + DLC + ROMs (EdgeEmu) ║")
 	fmt.Println("╚══════════════════════════════════════════╝")
 	fmt.Printf("[INFO] Copy Buffer: %d MB | Serve Buffer: %d KB | FTP Buffer: %d MB\n",
@@ -142,17 +143,18 @@ func main() {
 
 	// ── HTTP routes ─────────────────────────────────────────────────
 	deps := &httpintf.Deps{
-		App:      a,
-		IA:       iaSvc,
-		Minerva:  minervaSvc,
-		Dlxb:     dlxbSvc,
-		ROM:      romSvc,
-		Local:    localSvc,
-		Pipeline: pipelineSvc,
-		FTP:      ftpSvc,
-		FTPMgr:   ftpMgr,
-		Content:  contentSvc,
-		Saves:    &saves.Service{App: a, FTPMgr: ftpMgr},
+		App:       a,
+		IA:        iaSvc,
+		Minerva:   minervaSvc,
+		Dlxb:      dlxbSvc,
+		ROM:       romSvc,
+		Local:     localSvc,
+		Pipeline:  pipelineSvc,
+		FTP:       ftpSvc,
+		FTPMgr:    ftpMgr,
+		Content:   contentSvc,
+		Saves:     &saves.Service{App: a, FTPMgr: ftpMgr},
+		LaunchINI: launchini.New(ftpSvc.Broker),
 	}
 	mux := deps.NewRouter()
 

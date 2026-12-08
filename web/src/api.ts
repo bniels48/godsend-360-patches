@@ -820,3 +820,26 @@ export async function applyVPN(body: { username: string; password: string; regio
   return jsonRequest('/webui/vpn/apply', body, 'POST', 270000)
 }
 export async function signInInternetArchive(email: string, password: string): Promise<WebUISettings> { return jsonRequest('/webui/ia/login', { email, password }, 'POST', 40000) }
+
+export type LaunchIniProfile = { name: string; size: number; modified: string }
+export type LaunchIniState = { folder_exists: boolean; profiles: LaunchIniProfile[]; applied: string; live_exists: boolean; theme: string }
+export type LaunchIniApplyResult = { applied: string; theme: string; theme_changed: boolean; warnings?: string[] }
+const launchIniTimeout = 60000
+export async function getLaunchIni(ip: string): Promise<LaunchIniState> {
+  return (await request(query('/launchini/list', { ip }), undefined, apiBaseUrl, launchIniTimeout)).json()
+}
+// An empty name reads the console's live launch.ini.
+export async function getLaunchIniFile(ip: string, name: string): Promise<string> {
+  const data = await (await request(query('/launchini/file', { ip, name }), undefined, apiBaseUrl, launchIniTimeout)).json()
+  return typeof data.content === 'string' ? data.content : ''
+}
+// An empty name saves over the live launch.ini (the old one is kept as launch.ini.bak).
+export async function saveLaunchIni(ip: string, name: string, content: string, overwrite: boolean): Promise<void> {
+  await jsonRequest('/launchini/save', { ip, name, content, overwrite }, 'POST', launchIniTimeout)
+}
+export async function applyLaunchIni(ip: string, name: string): Promise<LaunchIniApplyResult> {
+  return jsonRequest('/launchini/apply', { ip, name }, 'POST', launchIniTimeout)
+}
+export async function deleteLaunchIni(ip: string, name: string): Promise<void> {
+  await jsonRequest('/launchini/delete', { ip, name }, 'POST', launchIniTimeout)
+}

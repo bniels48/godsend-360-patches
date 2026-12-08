@@ -31,6 +31,11 @@ The backend listens on port `8080` by default (configurable via Electron `Backen
 | POST | `/saves/copy` | Copy saves between profiles or drives |
 | POST | `/saves/backup-all` | Bulk-pull every profile package and per-game save for every profile on the connected Xbox into the local backup folder |
 | GET | `/saves/keyvault-status` | Report whether a usable KeyVault is present (needed to re-sign profile saves for cross-profile copy) |
+| GET | `/launchini/list` | List launch.ini profiles in `Hdd:\launch_ini`, the applied profile and the ReLive theme |
+| GET | `/launchini/file` | Read a profile, or the live launch.ini when `name` is empty |
+| POST | `/launchini/save` | Save a profile (or the live launch.ini when `name` is empty); `overwrite` required to replace |
+| POST | `/launchini/apply` | Replace launch.ini with a profile, keep `launch.ini.bak`, optionally set the ReLive theme |
+| POST | `/launchini/delete` | Delete a profile |
 | POST | `/tools/probe-iso` | Probe ISO disc metadata (title ID, media ID, disc number) without converting |
 | POST | `/tools/iso2god` | Convert a local ISO file to Games on Demand format |
 | POST | `/tools/iso2xex` | Convert a local ISO file to XEX folder format |

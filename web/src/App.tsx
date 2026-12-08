@@ -9,6 +9,7 @@ import { ContentManager, FtpManager, IsoTools, SaveManager, XboxLibrary } from '
 import { IsoUpload, WaitingQueue, Wishlist, useScheduler } from './queue'
 import { ServerTools } from './settings-tools'
 import { ServerLogs } from './logs'
+import { LaunchIniManager } from './launchini'
 import { DLXB_SETTING_EVENT, getWebUISettings, saveWebUISettings } from './api'
 
 const platforms = [
@@ -35,13 +36,13 @@ const dlxbPlatforms = [
   { id: 'dlxb_rgh', label: 'platformDlxbRgh' },
 ] satisfies { id: string; label: TranslationKey }[]
 
-type Page = 'catalog' | 'queue' | 'wishlist' | 'library' | 'ftp' | 'content' | 'saves' | 'iso' | 'logs' | 'settings'
+type Page = 'catalog' | 'queue' | 'wishlist' | 'library' | 'ftp' | 'content' | 'saves' | 'iso' | 'logs' | 'launchini' | 'settings'
 type RouteState = { page: Page; source: Source; platform: string; search: string; limit: number }
 
 function readRouteState(): RouteState {
   const params = new URLSearchParams(window.location.search)
   const requestedPage = params.get('view') as Page | null
-  const validPages: Page[] = ['catalog', 'queue', 'wishlist', 'library', 'ftp', 'content', 'saves', 'iso', 'logs', 'settings']
+  const validPages: Page[] = ['catalog', 'queue', 'wishlist', 'library', 'ftp', 'content', 'saves', 'iso', 'logs', 'launchini', 'settings']
   const requestedSource = params.get('source') as Source | null
   const validSources: Source[] = ['local', 'minerva', 'ia', 'rom', 'dlxb']
   const source = requestedSource && validSources.includes(requestedSource) ? requestedSource : 'minerva'
@@ -409,6 +410,7 @@ export default function App() {
         <button className={page === 'saves' ? 'nav-item current' : 'nav-item'} onClick={() => setPage('saves')}><span className="nav-glyph">◫</span>{t('saves')}</button>
         <button className={page === 'iso' ? 'nav-item current' : 'nav-item'} onClick={() => setPage('iso')}><span className="nav-glyph">◇</span>{t('isoTools')}</button>
         <button className={page === 'logs' ? 'nav-item current' : 'nav-item'} onClick={() => setPage('logs')}><span className="nav-glyph">≡</span>{t('serverLogs')}</button>
+        <button className={page === 'launchini' ? 'nav-item current' : 'nav-item'} onClick={() => setPage('launchini')}><span className="nav-glyph">▣</span>{t('launchIniNav')}</button>
         <button className={page === 'settings' ? 'nav-item current' : 'nav-item'} onClick={() => setPage('settings')}><span className="nav-glyph">⚙</span>{t('connection')}</button>
       </nav>
       <div className="rail-bottom">
@@ -426,7 +428,7 @@ export default function App() {
     </aside>
 
     <main className="main-content">
-      <header className="topbar"><div className="topbar-start"><button ref={menuButton} className="mobile-menu-button" aria-label={t('openNavigation')} aria-expanded={mobileMenuOpen} aria-controls="main-sidebar" onClick={() => setMobileMenuOpen(true)}><span aria-hidden="true">☰</span></button><span>GODsend / {t(page === 'catalog' ? 'catalog' : page === 'queue' ? 'queue' : page === 'wishlist' ? 'wishlist' : page === 'library' ? 'xboxLibrary' : page === 'ftp' ? 'ftpManager' : page === 'content' ? 'content' : page === 'saves' ? 'saves' : page === 'iso' ? 'isoTools' : page === 'logs' ? 'serverLogs' : 'connection')}</span></div><div className="topbar-right"><label className="language-control"><span>{t('language')}</span><select aria-label={t('language')} value={language} onChange={event => setLanguage(event.target.value as 'en' | 'pt-BR')}><option value="en">EN</option><option value="pt-BR">PT-BR</option></select></label><span className="server-label">{t('backend')}</span><span className={config ? 'server-pill online' : 'server-pill'}>{config ? t('online') : t('offline')}</span></div></header>
+      <header className="topbar"><div className="topbar-start"><button ref={menuButton} className="mobile-menu-button" aria-label={t('openNavigation')} aria-expanded={mobileMenuOpen} aria-controls="main-sidebar" onClick={() => setMobileMenuOpen(true)}><span aria-hidden="true">☰</span></button><span>GODsend / {t(page === 'catalog' ? 'catalog' : page === 'queue' ? 'queue' : page === 'wishlist' ? 'wishlist' : page === 'library' ? 'xboxLibrary' : page === 'ftp' ? 'ftpManager' : page === 'content' ? 'content' : page === 'saves' ? 'saves' : page === 'iso' ? 'isoTools' : page === 'logs' ? 'serverLogs' : page === 'launchini' ? 'launchIniNav' : 'connection')}</span></div><div className="topbar-right"><label className="language-control"><span>{t('language')}</span><select aria-label={t('language')} value={language} onChange={event => setLanguage(event.target.value as 'en' | 'pt-BR')}><option value="en">EN</option><option value="pt-BR">PT-BR</option></select></label><span className="server-label">{t('backend')}</span><span className={config ? 'server-pill online' : 'server-pill'}>{config ? t('online') : t('offline')}</span></div></header>
       {notice && <div className="toast" role="status">{t(notice)}</div>}
       {Boolean(serverError) && <div className="server-alert" role="alert">{t('serverUnavailable', { error: message(serverError, t) })} <button onClick={refreshConfig}>{t('tryAgain')}</button></div>}
 
@@ -459,6 +461,7 @@ export default function App() {
       {page === 'saves' && <SaveManager key={librarySelection?.contentId || 'manual'} xboxIp={xboxIp} drive={librarySelection?.sourceDrive || config?.default_drive || 'auto'} initialTitleId={librarySelection?.titleId} initialGameName={librarySelection?.name} />}
       {page === 'iso' && <IsoTools xboxIp={xboxIp} serverConfig={config || { default_drive: 'Hdd1:' }} />}
       {page === 'logs' && <ServerLogs serverUrl={serverUrl} />}
+      {page === 'launchini' && <LaunchIniManager xboxIp={xboxIp} />}
 
       {page === 'settings' && <div className="page-content narrow"><div className="page-intro"><span className="eyebrow">{t('localNetwork')}</span><h1>{t('connectXbox')}</h1><p>{t('ftpDescription')}</p></div><section className="settings-panel"><div className="section-heading"><div><span className="eyebrow">XBOX 360</span><h2>{t('xboxAddress')}</h2></div></div><p>{t('xboxIpInstructions')}</p><div className="settings-form"><label className="field"><span>{t('xboxIp')}</span><input inputMode="decimal" value={ipInput} onChange={event => setIpInput(event.target.value)} placeholder="192.168.1.50" /></label><button className="button primary" onClick={saveXboxIp}>{t('saveAndTest')}</button></div>{xboxState === 'checking' && <p className="connection-message">{t('testingFtp')}</p>}{xboxState === 'connected' && <p className="connection-message success">{t('ftpConnected')}</p>}{Boolean(xboxError) && <p className="inline-error">{message(xboxError, t)}</p>}<div className="settings-note"><span className="eyebrow">{t('godsendServer')}</span><strong>{effectiveServerAddress}</strong><small>{t('sameOriginApi')}</small></div><div className="server-settings"><span className="eyebrow">{t('server')}</span><h2>{t('serverAddress')}</h2><p>{t('serverAddressInstructions')}</p><div className="settings-form"><label className="field"><span>{t('serverAddress')}</span><input type="url" inputMode="url" value={serverInput} onChange={event => setServerInput(event.target.value)} placeholder={window.location.origin} /></label><button className="button primary" disabled={serverSaving} onClick={() => void saveServerAddress()}>{serverSaving ? t('connecting') : t('saveAndConnect')}</button></div><div className="server-actions"><small>{t('defaultServer', { address: window.location.origin })}</small><button className="text-button" onClick={() => void saveServerAddress('')}>{t('useDefaultServer')}</button></div>{Boolean(serverInputError) && <p className="inline-error">{message(serverInputError, t)}</p>}</div></section><ServerTools xboxIp={xboxIp} serverUrl={serverUrl} /></div>}
     </main>

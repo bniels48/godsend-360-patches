@@ -105,6 +105,18 @@ var mcpTools = []mcpTool{
 	{"saves_backup_all", "Back up every profile and save on the Xbox.", "POST", "/saves/backup-all", false, []mcpParam{pIP, pDrive}},
 	{"saves_keyvault_status", "Whether a usable KeyVault is present for re-signing saves.", "GET", "/saves/keyvault-status", true, []mcpParam{pIP}},
 
+	// launch.ini profiles
+	{"launchini_list", "launch.ini profiles on the Xbox (Hdd:\\launch_ini), which one is applied, and the ReLive theme.", "GET", "/launchini/list", true, []mcpParam{pIP}},
+	{"launchini_read", "Text of one launch.ini profile, or the live launch.ini when name is omitted.", "GET", "/launchini/file", true, []mcpParam{
+		pIP, p("name", "string", "profile file name, e.g. NXE_Mode.ini")}},
+	{"launchini_save", "Save a launch.ini profile, or replace the live launch.ini when name is omitted.", "POST", "/launchini/save", false, []mcpParam{
+		pIP, p("name", "string", "profile file name; omit to edit the live launch.ini"), req("content", "string", "full file text"),
+		p("overwrite", "boolean", "replace an existing profile of that name")}},
+	{"launchini_apply", "Make a profile the Xbox's launch.ini. Takes effect after a full power off and on.", "POST", "/launchini/apply", false, []mcpParam{
+		pIP, req("name", "string", "profile file name, e.g. NXE_Mode.ini")}},
+	{"launchini_delete", "Delete a launch.ini profile from the Xbox. Destructive.", "POST", "/launchini/delete", false, []mcpParam{
+		pIP, req("name", "string", "profile file name")}},
+
 	// ISO tools
 	{"iso_probe", "Read title ID, media ID and disc number from a local ISO.", "POST", "/tools/probe-iso", false, []mcpParam{
 		req("isoPath", "string", "local ISO path")}},

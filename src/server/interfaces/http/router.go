@@ -47,6 +47,11 @@ func (d *Deps) NewRouter() *stdhttp.ServeMux {
 	mux.HandleFunc("/saves/copy", d.wrap(d.handleSavesCopy))
 	mux.HandleFunc("/saves/backup-all", d.wrap(d.handleSavesBackupAll))
 	mux.HandleFunc("/saves/keyvault-status", d.wrap(d.handleSavesKeyvaultStatus))
+	mux.HandleFunc("/launchini/list", d.wrap(d.handleLaunchINIList))
+	mux.HandleFunc("/launchini/file", d.wrap(d.handleLaunchINIFile))
+	mux.HandleFunc("/launchini/save", d.wrap(d.handleLaunchINISave))
+	mux.HandleFunc("/launchini/apply", d.wrap(d.handleLaunchINIApply))
+	mux.HandleFunc("/launchini/delete", d.wrap(d.handleLaunchINIDelete))
 
 	// Server config
 	mux.HandleFunc("/config", d.wrap(d.handleServerConfig))

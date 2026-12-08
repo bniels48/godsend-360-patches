@@ -10,6 +10,7 @@ import (
 	"godsend/infrastructure/transfer"
 	"godsend/services/cache"
 	"godsend/services/content"
+	"godsend/services/launchini"
 	"godsend/services/local"
 	"godsend/services/pipeline"
 	"godsend/services/saves"
@@ -28,6 +29,8 @@ type Deps struct {
 	FTPMgr   *transfer.Manager
 	Content  *content.Service
 	Saves    *saves.Service
+	// LaunchINI manages launch.ini profiles on the console.
+	LaunchINI *launchini.Service
 }
 
 // saves returns the shared saves service (assembled for partial test Deps).
@@ -36,6 +39,14 @@ func (d *Deps) saves() *saves.Service {
 		return d.Saves
 	}
 	return &saves.Service{App: d.App, FTPMgr: d.FTPMgr}
+}
+
+// launchINI returns the launch.ini manager service.
+func (d *Deps) launchINI() *launchini.Service {
+	if d.LaunchINI != nil {
+		return d.LaunchINI
+	}
+	return launchini.New(d.FTP.Broker)
 }
 
 // content returns the shared content service. Tests that build a partial

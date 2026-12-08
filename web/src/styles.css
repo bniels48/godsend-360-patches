@@ -101,3 +101,9 @@ button,input,select{color:inherit}
 :root[data-accent=violet]{--lime:#ad8cf5}
 :root[data-accent=orange]{--lime:#f59e4f}
 .accent-swatch{display:inline-block;width:14px;height:14px;border-radius:50%;background:var(--lime);border:1px solid #0006;vertical-align:middle}
+.ini-editor{width:100%;min-height:360px;resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;line-height:1.5;padding:12px;border-radius:8px;border:1px solid var(--line,#33384a);background:rgba(0,0,0,.25);color:inherit;white-space:pre;overflow:auto}
+.ini-editor-wrap{display:flex;flex-direction:column;gap:6px;margin:12px 0}
+.ini-status{display:flex;gap:24px;flex-wrap:wrap;margin-bottom:12px}
+.ini-status span{display:flex;flex-direction:column;gap:2px}
+.ini-status small{opacity:.7}
+.ini-notice{margin-top:10px}
